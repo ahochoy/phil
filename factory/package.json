@@ -4,6 +4,7 @@
   "type": "module",
   "workspaces": ["worker", "web"],
   "engines": { "node": ">=22" },
+  "packageManager": "npm@11.21.3",
   "scripts": {
     "test": "npm test --workspaces --if-present",
     "test:node": "npm run test:node --workspaces --if-present"

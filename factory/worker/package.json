@@ -9,11 +9,15 @@
   "dependencies": {
     "@langchain/core": "1.5.1",
     "@langchain/langgraph": "1.7.6",
+    "@langchain/langgraph-checkpoint": "1.2.3",
     "zod": "4.6.7"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "1.10.2",
     "@cloudflare/workers-types": "5.20261201.1",
+    "@langchain/langgraph-checkpoint-validation": "1.2.1",
+    "@types/better-sqlite3": "9.6.0",
+    "better-sqlite3": "13.2.0",
     "typescript": "7.0.2",
     "vitest": "5.1.2",
     "wrangler": "4.170.0"

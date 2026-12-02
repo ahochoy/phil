@@ -1,3 +1,4 @@
+import "./langgraph-runtime";
 import { Annotation, END, MemorySaver, START, StateGraph } from "@langchain/langgraph";
 import { DurableObject } from "cloudflare:workers";
 import { z } from "zod";
