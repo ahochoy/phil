@@ -1,0 +1,34 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "phil-factory-spike",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-15",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [
+      { "name": "PHIL", "class_name": "PhilRunner" },
+      { "name": "CODE_SANDBOX", "class_name": "CodeSandbox" }
+    ]
+  },
+  "containers": [
+    {
+      "class_name": "PhilRunner",
+      "scheduling_policy": "durable_object",
+      "images": { "phil": { "dockerfile": "./images/phil/Dockerfile" } }
+    },
+    {
+      "class_name": "CodeSandbox",
+      "scheduling_policy": "durable_object",
+      "images": { "sandbox": { "dockerfile": "./images/sandbox/Dockerfile" } }
+    }
+  ],
+  "exports": {
+    "PhilRunner": { "type": "durable-object", "storage": "sqlite" },
+    "CodeSandbox": { "type": "durable-object", "storage": "sqlite" }
+  },
+  // The OpenRouter key lives in the account's Secrets Store (default_secrets_store).
+  "secrets_store_secrets": [
+    { "binding": "OPENROUTER_KEY", "store_id": "8e00846ff3a64b279337dcb9cf69c395", "secret_name": "openrouter-api-key" }
+  ],
+  "observability": { "enabled": true }
+}
