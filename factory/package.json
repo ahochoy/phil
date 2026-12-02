@@ -1,0 +1,11 @@
+{
+  "name": "phil-factory",
+  "private": true,
+  "type": "module",
+  "workspaces": ["worker", "web"],
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "npm test --workspaces --if-present",
+    "test:node": "npm run test:node --workspaces --if-present"
+  }
+}

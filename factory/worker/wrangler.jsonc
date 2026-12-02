@@ -1,0 +1,33 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "phil-factory",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-15",
+  "compatibility_flags": ["nodejs_compat"],
+  "d1_databases": [
+    { "binding": "DB", "database_name": "phil-factory", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations" }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "PROJECT_AGENT", "class_name": "ProjectAgent" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ProjectAgent"] }],
+  // Secrets live in the account's default Secrets Store.
+  "secrets_store_secrets": [
+    { "binding": "OPENROUTER_KEY", "store_id": "8e00846ff3a64b279337dcb9cf69c395", "secret_name": "openrouter-api-key" },
+    { "binding": "AI_GATEWAY_TOKEN", "store_id": "8e00846ff3a64b279337dcb9cf69c395", "secret_name": "ai-gateway-token" },
+    { "binding": "GITHUB_APP_PRIVATE_KEY", "store_id": "8e00846ff3a64b279337dcb9cf69c395", "secret_name": "github-app-private-key" },
+    { "binding": "GITHUB_WEBHOOK_SECRET", "store_id": "8e00846ff3a64b279337dcb9cf69c395", "secret_name": "github-webhook-secret" },
+    { "binding": "LINEAR_CLIENT_SECRET", "store_id": "8e00846ff3a64b279337dcb9cf69c395", "secret_name": "linear-client-secret" },
+    { "binding": "LINEAR_WEBHOOK_SECRET", "store_id": "8e00846ff3a64b279337dcb9cf69c395", "secret_name": "linear-webhook-secret" }
+  ],
+  "vars": {
+    "ACCOUNT_ID": "4e6c42ace583b6bc90ce1c949a2c1adb",
+    "AI_GATEWAY_ID": "default",
+    "GITHUB_APP_ID": "",
+    "GITHUB_APP_SLUG": "",
+    "LINEAR_APP_USER_ID": "",
+    "ACCESS_TEAM_DOMAIN": "",
+    "ACCESS_AUD": ""
+  },
+  "observability": { "enabled": true }
+}
