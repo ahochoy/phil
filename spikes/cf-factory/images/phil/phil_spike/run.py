@@ -11,8 +11,6 @@ Inputs come from the environment (ITEM, TASK, ACCEPTANCE, TEST_CMD, MODEL); the 
 
 import json
 import os
-import shlex
-import sqlite3
 import time
 import traceback
 from pathlib import Path
@@ -38,57 +36,19 @@ def main() -> None:
 
 
 def run(started: float) -> dict:
-    import deepagents.backends.filesystem as filesystem
-
-    import phil.agents.tools as tools
-    from phil.workspace.shell import ShellResult
-    from phil_spike.backend import REPO, CloudflareSandbox, SandboxFiles, bridge
-
-    item = os.environ["ITEM"]
-    files = SandboxFiles(CloudflareSandbox(item))
-    filesystem.FilesystemBackend = lambda root_dir=None, virtual_mode=False: files  # type: ignore[assignment]
-
-    def remote_command(command, cwd, timeout_s, env=None, *, bash=None):
-        began = time.monotonic()
-        # Phil runs commands without a shell; quote each word so the sandbox does the same.
-        argv = shlex.split(command)
-        answer = bridge("/exec", {"command": shlex.join(argv), "cwd": REPO, "timeout_s": int(timeout_s)})
-        return ShellResult(
-            command=command,
-            exit_code=answer["exitCode"],
-            stdout=answer["stdout"],
-            stderr=answer["stderr"],
-            timed_out=answer.get("timedOut", False),
-            duration_ms=int((time.monotonic() - began) * 1000),
-        )
-
-    tools.run_command = remote_command
-
-    from phil.agents.invoke import AgentContext, invoke_agent
+    from phil.agents.invoke import invoke_agent
     from phil.agents.registry import get_spec
-    from phil.config import PhilConfig, ShellConfig
     from phil.contracts.inputs import ImplementInput
     from phil.contracts.planning import Task
     from phil.packets import build_packet
-    from phil.store.artifacts import ArtifactStore
-    from phil.store.db import connect
+    from phil_spike.backend import REPO, bridge
+    from phil_spike.seams import agent_context, clone, install_seams
 
-    clone_s = time.monotonic()
-    cloned = bridge("/clone", {"url": os.environ["REPO_URL"]}, timeout=600)
-    clone_s = time.monotonic() - clone_s
-    if cloned["exitCode"] != 0:
-        raise RuntimeError(f"clone failed: {cloned['stderr']}")
-
+    item = os.environ["ITEM"]
+    install_seams(item)
+    clone_s = clone(os.environ["REPO_URL"])
     test_cmd = os.environ["TEST_CMD"]
-    config = PhilConfig(shell=ShellConfig(allow=[test_cmd, "git add *", "git commit *"]))
-    workdir = Path("/tmp/worktree")  # local stand-in for the permission checks' root; files live in the sandbox
-    workdir.mkdir(exist_ok=True)
-    conn: sqlite3.Connection = connect(OUT / "phil.db")
-    artifacts = ArtifactStore(OUT / "run")
-    ctx = AgentContext(
-        config=config, conn=conn, layer="run", run_id=f"spike-{item}", artifacts=artifacts, workdir=workdir,
-        repo_context="",
-    )
+    ctx, conn = agent_context(item, [test_cmd, "git add *", "git commit *"])
     task = Task(
         id="SPIKE-001",
         description=os.environ["TASK"],
@@ -111,7 +71,7 @@ def run(started: float) -> dict:
     })
     usage = [dict(row) for row in conn.execute("SELECT * FROM telemetry")]
     return {
-        "clone_s": round(clone_s, 1),
+        "clone_s": clone_s,
         "agent_s": round(agent_s, 1),
         "contract": answer.model_dump(),
         "commit": commit["stdout"][-3000:] or commit["stderr"][-3000:],

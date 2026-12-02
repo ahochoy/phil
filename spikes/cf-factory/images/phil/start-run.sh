@@ -6,5 +6,6 @@ if [ -f "$CA" ]; then
 fi
 export SSL_CERT_FILE="$(python -c 'import certifi; print(certifi.where())')"
 mkdir -p /tmp/phil
-python -m phil_spike.run > /tmp/phil/out.log 2>&1
+# RUNNER picks the spike: run (Phil implements) or handoff (Pi implements, Phil reviews).
+python -m "phil_spike.${RUNNER:-run}" > /tmp/phil/out.log 2>&1
 echo $? > /tmp/phil/exit

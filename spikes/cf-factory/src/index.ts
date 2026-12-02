@@ -16,7 +16,13 @@ const INACTIVITY_MS = 30 * 60 * 1_000;
 const ITEM_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const SANDBOX_HOSTS = ["github.com", "codeload.github.com"];
 const CA_PATH = "/etc/cloudflare/certs/cloudflare-containers-ca.crt";
-const TRUST_ENV = { GIT_SSL_CAINFO: CA_PATH, SSL_CERT_FILE: CA_PATH, CURL_CA_BUNDLE: CA_PATH, HOME: "/root" };
+const TRUST_ENV = {
+  GIT_SSL_CAINFO: CA_PATH,
+  SSL_CERT_FILE: CA_PATH,
+  CURL_CA_BUNDLE: CA_PATH,
+  NODE_EXTRA_CA_CERTS: CA_PATH, // Pi runs on Node, which keeps its own CA list
+  HOME: "/root",
+};
 
 interface Env {
   PHIL: DurableObjectNamespace<PhilRunner>;
@@ -31,6 +37,8 @@ interface RunRequest {
   acceptance: string[];
   test_cmd: string;
   model: string;
+  runner?: "run" | "handoff"; // handoff: Pi implements in the sandbox, Phil reviews
+  pi_model?: string;
 }
 
 interface CommandResult {
@@ -48,15 +56,7 @@ export class PhilOutbound extends WorkerEntrypoint<Env, { item: string }> {
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.hostname === "sandbox.internal") return this.#bridge(url.pathname, request);
-    if (url.hostname === "openrouter.ai" && url.protocol === "https:") {
-      const key = await this.env.OPENROUTER_KEY.get();
-      const headers = new Headers(request.headers);
-      headers.set("Authorization", `Bearer ${key}`);
-      const response = await fetch(new Request(request, { headers }));
-      // Never the key itself: only whether one was found, and the call's outcome.
-      console.log({ event: "phil.model.call", path: url.pathname, keyLength: key.length, status: response.status });
-      return response;
-    }
+    if (isOpenRouter(url)) return forwardToOpenRouter(this.env, request, "phil");
     console.log({ event: "phil.outbound.denied", host: url.hostname });
     return new Response(`${url.hostname} is not allowed\n`, { status: 403 });
   }
@@ -72,11 +72,14 @@ export class PhilOutbound extends WorkerEntrypoint<Env, { item: string }> {
   }
 }
 
-// ---- The sandbox's outbound handler: GitHub for the clone, nothing else.
+// ---- The sandbox's outbound handler: GitHub for the clone, and the model API for a worker agent
+// (Pi) running in the sandbox. The key is added here, so the sandbox never sees it.
 export class SandboxOutbound extends WorkerEntrypoint<Env> {
   override async fetch(request: Request): Promise<Response> {
-    const host = new URL(request.url).hostname;
+    const url = new URL(request.url);
+    const host = url.hostname;
     if (SANDBOX_HOSTS.includes(host)) return fetch(request);
+    if (isOpenRouter(url)) return forwardToOpenRouter(this.env, request, "sandbox");
     console.log({ event: "sandbox.outbound.denied", host });
     return new Response(`${host} is not allowed\n`, { status: 403 });
   }
@@ -199,6 +202,8 @@ export class PhilRunner extends DurableObject<Env> {
         ACCEPTANCE: JSON.stringify(run.acceptance),
         TEST_CMD: run.test_cmd,
         MODEL: run.model,
+        RUNNER: run.runner ?? "run",
+        PI_MODEL: run.pi_model ?? "anthropic/claude-haiku-4.5",
         OPENROUTER_API_KEY: "added-by-the-worker", // never the real key
         HOME: "/root",
       },
@@ -256,6 +261,20 @@ export default {
     return new Response("method not allowed\n", { status: 405 });
   },
 } satisfies ExportedHandler<Env>;
+
+function isOpenRouter(url: URL): boolean {
+  return url.hostname === "openrouter.ai" && url.protocol === "https:" && url.pathname.startsWith("/api/v1/");
+}
+
+// Adds the real key from Secrets Store. Logs only whether a key was found and the call's outcome.
+async function forwardToOpenRouter(env: Env, request: Request, from: "phil" | "sandbox"): Promise<Response> {
+  const key = await env.OPENROUTER_KEY.get();
+  const headers = new Headers(request.headers);
+  headers.set("Authorization", `Bearer ${key}`);
+  const response = await fetch(new Request(request, { headers }));
+  console.log({ event: "model.call", from, path: new URL(request.url).pathname, keyLength: key.length, status: response.status });
+  return response;
+}
 
 function requireContainer(ctx: DurableObjectState): Container {
   if (ctx.container === undefined) throw new Error("Container attachment is unavailable");

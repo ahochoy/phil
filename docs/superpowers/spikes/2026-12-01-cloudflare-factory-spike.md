@@ -66,3 +66,50 @@ Keep the brief's architecture:
 - Secrets stay in the Worker, added by outbound handlers.
 - In the product, both swaps become real code: a `CloudflareSandbox` backend, and a `run_command` that knows about the sandbox. They shouldn't be patched in at import time.
 - Next spikes: the durable checkpointer (spike 2), then AI Gateway (spike 3).
+
+## Spike 1b: Phil hands the ticket to Pi (option A)
+
+Date: 2026-12-01. Status: **concluded, the handoff works.** The question was whether Phil can hand a whole ticket to an external coding agent running in the code sandbox, then check and review the result, send feedback, and get a second pass, without the sandbox holding a secret.
+
+### What was built
+
+- **The sandbox image** is now `node:24-trixie-slim` plus Pi 1.7.0 (`@earendil-works/pi-coding-agent`, installed with `--ignore-scripts`).
+- **The sandbox's outbound handler** also forwards `https://openrouter.ai/api/v1/*`, adding the real key from Secrets Store, the same helper Phil's handler uses. Pi holds the dummy `OPENROUTER_API_KEY`. `NODE_EXTRA_CA_CERTS` makes Node trust the interception certificate.
+- **A new runner, `phil_spike/handoff.py`,** selected by `runner: "handoff"`:
+  - Phil writes the brief: task, acceptance criteria, check command and rules.
+  - Pi runs detached in the sandbox with `pi --mode json --provider openrouter --model …`, and Phil polls for its exit file.
+  - Phil runs the check, takes `git diff`, and runs its own `reviewer` agent on the diff.
+  - Phil sends one feedback round to Pi with `--continue`, then checks and reviews again, and commits.
+  - If the first review raises no problems, the feedback is a scripted follow-up (add a line `Reviewed by Phil`), so the resume path still runs. This run took that path.
+
+### Results (deployed run `pi-real-2`, Claude Haiku 4.5 for both Pi and Phil's reviewer)
+
+| Measure | Value |
+|---|---|
+| Outcome | Both rounds passed the check. The final diff has both lines, committed in the sandbox (`README | 2 ++`) |
+| Pi round 1 | 9.2 s, 4 tool calls, 9,617 in / 557 out, **$0.0124** |
+| Pi round 2 (feedback) | 12.3 s, 4 tool calls, 11,398 in / 489 out, **$0.0138** |
+| Phil's reviews | Round 1 approved in 4.7 s ($0.0046). Round 2's review failed its evidence contract twice ($0.0124 spent) |
+| Whole run in Phil's container | 51.8 s, including an 8.9 s clone |
+| Sandbox calls from Phil | 18 exec calls, median **32 ms** |
+| Prompt caching | None: Pi reported 0 cache reads and 0 cache writes |
+
+For comparison, Phil's own quick implementer did round 1 of the same task in spike 1 for $0.013 with 26k input tokens. Pi used about 10k input tokens per round for about the same cost, because it also spent about 250 reasoning tokens (Pi's default thinking level is `medium`).
+
+### Findings
+
+1. **Option A works with a thin adapter.** The adapter's job is: upload the brief, start the agent detached, wait for an exit file, and read its event log. Nothing about Pi leaks into Phil's reviewer or check, which see only a diff and a check result.
+2. **The secrets pattern extends to the sandbox.** The sandbox's outbound handler adds the model key exactly as Phil's does. The new risk: code in the sandbox, including the repo's own tests, can now spend on the model key through the handler, though it can never read the key. The product needs a per-item budget enforced in the handler, which can see every call.
+3. **Pi exits 0 even when every model call failed.** The real outcome is in each assistant message's `stopReason` (`stop`, `toolUse`, `error`) and `errorMessage`. Pi also retries failed calls by itself (4 attempts offline). Adapters must judge a run from the event log, never from the exit code.
+4. **Pi reports usage and cost itself** on every assistant message (`input`, `output`, `cacheRead`, `cacheWrite`, `reasoning`, and a `cost` breakdown). That gives two sources for a run's cost: the agent's own report and a count in the outbound handler. The handler count works for any agent, so it should be the budget's source of truth.
+5. **Detached launch plus an exit file is the right shape.** The bridge call returns at once, so a long agent run never holds an HTTP request open, and a crashed or killed run is visible as a missing exit file.
+6. **Resume is likely but not proven.** Round 2 used `--continue` and did the follow-up correctly. Its input tokens per call rose about 18%, which fits the round-1 conversation being carried over. The spike didn't record session IDs, so whether the same session continued isn't confirmed. Pi's session files live under `~/.pi/agent/sessions/<cwd>/`, which is on the sandbox's ephemeral disk: a sandbox restart loses them unless they're backed up.
+7. **No prompt caching through OpenRouter.** Pi reported zero cache reads and writes on both rounds, so every call paid full input price. That matters for long runs. Check whether Pi or OpenRouter needs a setting for Anthropic caching (spike 3).
+8. **A Phil problem, not a Pi one: the `reviewer` breaks its evidence contract on Haiku.** It has no tools, and its self-check cited prose ("review diff field …") as commands, so `check_evidence` rejected it. Recording the commands Phil really ran (the check and `git diff HEAD`) in the reviewer's command log didn't stop Haiku from citing prose. The full engine has the same exposure. Either the reviewer needs a stronger model, or reviewers without tools should have their evidence claims checked differently.
+
+### Still open for the product
+
+- Recovery when the sandbox restarts mid-run: back up Pi's session file, and resume, or restart from the brief (spike 2).
+- Per-item spend limits in the outbound handler.
+- Capture of the agent transcript (Pi's JSON events) as a run artifact for review and evals.
+- A second external agent, such as Claude Code or Codex, to prove the adapter stays thin.
