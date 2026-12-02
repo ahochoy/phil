@@ -4,6 +4,7 @@
 // A signed event is routed to the project covering its source and handed to that project's ProjectAgent
 // with waitUntil, so the response (202) never waits for intake: the agent's serial chain may be busy
 // with a long pass. The agent records the delivery ID itself (dedup), so this route doesn't.
+//   signed, no delivery ID  → 400 (GitHub; Linear's parser treats it as a bad signature)
 //   ignored by the parser   → 202, nothing logged
 //   no project covers it    → 202, an item-less `unrouted` event
 //   routed                  → 202, the agent handles it
@@ -13,7 +14,7 @@ import { d1Sql } from "./db/sql";
 import type { Env } from "./env";
 import { parseGithubWebhook } from "./tickets/github";
 import { linearAccessToken, linearIssueRef, parseLinearWebhook } from "./tickets/linear";
-import { BadSignatureError, type TicketEvent } from "./tickets/types";
+import { BadSignatureError, MissingDeliveryError, type TicketEvent } from "./tickets/types";
 
 const accepted = () => json(202, { ok: true });
 const unauthorized = () => errorResponse(401, "unauthorized");
@@ -43,6 +44,8 @@ export async function handleWebhook(request: Request, env: Env, ctx: ExecutionCo
     event = await parse(source, request, env);
   } catch (err) {
     if (err instanceof BadSignatureError) return unauthorized();
+    // Signed, but without the delivery ID that dedup needs.
+    if (err instanceof MissingDeliveryError) return errorResponse(400, "missing delivery id");
     // Signed, but not JSON: the sender's mistake, not worth a retry.
     if (err instanceof SyntaxError) return errorResponse(400, "invalid payload");
     throw err;

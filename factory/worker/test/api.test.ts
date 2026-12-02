@@ -25,9 +25,15 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function api(path: string, init: RequestInit & { json?: unknown } = {}): Promise<Response> {
+const ORIGIN = "https://factory.test";
+
+// Same-origin by default, as the web app's requests are; a test can override or drop Origin (null).
+async function api(path: string, init: RequestInit & { json?: unknown; origin?: string | null } = {}): Promise<Response> {
   const headers = new Headers(init.headers);
   headers.set("Cf-Access-Jwt-Assertion", await accessJwt(key));
+  const { origin, ...withoutOrigin } = init;
+  init = withoutOrigin;
+  if (origin !== null) headers.set("Origin", origin ?? ORIGIN);
   const { json, ...rest } = init;
   if (json !== undefined) headers.set("Content-Type", "application/json");
   return SELF.fetch(`https://factory.test${path}`, { ...rest, headers, body: json !== undefined ? JSON.stringify(json) : rest.body });
@@ -173,13 +179,75 @@ describe("projects", () => {
   });
 });
 
+describe("the Origin check (CSRF and cross-site WebSocket hijacking)", () => {
+  test("an unsafe method with a cross-site Origin is 403", async () => {
+    const project = await seedProject();
+    const cases = [
+      api("/api/projects", { method: "POST", json: newProject(), origin: "https://evil.example" }),
+      api(`/api/projects/${project.id}`, { method: "PATCH", json: { name: "pwned" }, origin: "https://evil.example" }),
+      api(`/api/projects/${project.id}/chats`, { method: "POST", origin: "https://evil.example" }),
+      api("/api/projects", { method: "DELETE", origin: "http://factory.test" }),
+    ];
+    for (const res of await Promise.all(cases)) {
+      expect(res.status).toBe(403);
+      expect(Object.keys((await res.json()) as object)).toEqual(["error"]);
+    }
+    expect((await getProject(db, project.id))?.name).toBe("Seeded");
+  });
+
+  test("an unsafe method with neither Origin nor Sec-Fetch-Site is 403", async () => {
+    const project = await seedProject();
+    expect((await api(`/api/projects/${project.id}/chats`, { method: "POST", origin: null })).status).toBe(403);
+    expect((await api("/api/projects", { method: "POST", json: newProject(), origin: null })).status).toBe(403);
+  });
+
+  test("Sec-Fetch-Site: cross-site is 403 without a matching Origin", async () => {
+    const project = await seedProject();
+    const res = await api(`/api/projects/${project.id}/chats`, { method: "POST", origin: null, headers: { "Sec-Fetch-Site": "cross-site" } });
+    expect(res.status).toBe(403);
+    const sameSite = await api(`/api/projects/${project.id}/chats`, { method: "POST", origin: "https://other.factory.test", headers: { "Sec-Fetch-Site": "same-site" } });
+    expect(sameSite.status).toBe(403);
+  });
+
+  test("the chat WebSocket upgrade with a foreign Origin is 403 and never reaches the agent", async () => {
+    const project = await seedProject();
+    const res = await api(`/api/projects/${project.id}/chat`, { headers: { Upgrade: "websocket" }, origin: "https://evil.example" });
+    expect(res.status).toBe(403);
+    expect(res.webSocket).toBeNull();
+    const none = await api(`/api/projects/${project.id}/chat`, { headers: { Upgrade: "websocket" }, origin: null });
+    expect(none.status).toBe(403);
+  });
+
+  test("same-origin requests pass, by Origin or by Sec-Fetch-Site", async () => {
+    const project = await seedProject();
+    expect((await api(`/api/projects/${project.id}/chats`, { method: "POST" })).status).toBe(201);
+    const bySecFetch = await api(`/api/projects/${project.id}/chats`, { method: "POST", origin: null, headers: { "Sec-Fetch-Site": "same-origin" } });
+    expect(bySecFetch.status).toBe(201);
+    const ws = await api(`/api/projects/${project.id}/chat`, { headers: { Upgrade: "websocket" } });
+    expect(ws.status).toBe(101);
+    (ws.webSocket as WebSocket).accept();
+    (ws.webSocket as WebSocket).close();
+    // Safe methods don't need an Origin.
+    expect((await api("/api/projects", { origin: null })).status).toBe(200);
+  });
+
+  test("Access is still checked first", async () => {
+    const res = await SELF.fetch("https://factory.test/api/projects", { method: "POST", headers: { Origin: "https://evil.example" }, body: "{}" });
+    expect(res.status).toBe(401);
+  });
+});
+
 describe("items and chats", () => {
   test("GET /api/projects/:id/items lists the project's items", async () => {
     const project = await seedProject();
     const { item } = await upsertItem(db, project.id, { kind: "github", externalId: "7", externalKey: "#7", externalUrl: "https://github.com/acme/shop/issues/7", title: "Seven" });
     const res = await api(`/api/projects/${project.id}/items`);
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ items: [item] });
+    const body = (await res.json()) as { items: { updatedAt: number }[] };
+    expect(body).toEqual({ items: [item] });
+    // Last activity for the queue page.
+    expect(body.items[0].updatedAt).toEqual(expect.any(Number));
+    expect(body.items[0].updatedAt).toBeGreaterThan(0);
     expect((await api(`/api/projects/${MISSING}/items`)).status).toBe(404);
   });
 
@@ -191,8 +259,9 @@ describe("items and chats", () => {
 
     const res = await api(`/api/items/${item.id}`);
     expect(res.status).toBe(200);
-    const body = (await res.json()) as { item: { id: string; costUsd: number }; events: { kind: string }[]; modelCalls: { step: string; costUsd: number }[] };
-    expect(body.item).toMatchObject({ id: item.id, costUsd: 0.001 });
+    const body = (await res.json()) as { item: { id: string; costUsd: number; updatedAt: number }; events: { kind: string }[]; modelCalls: { step: string; costUsd: number }[] };
+    expect(body.item).toMatchObject({ id: item.id, costUsd: 0.001, updatedAt: expect.any(Number) });
+    expect(body.item.updatedAt).toBeGreaterThanOrEqual(item.updatedAt);
     expect(body.events.map((e) => e.kind)).toEqual(["entered"]);
     expect(body.modelCalls).toMatchObject([{ step: "triage", model: "m", inputTokens: 10, costUsd: 0.001 }]);
     expect((await api(`/api/items/${MISSING}`)).status).toBe(404);
@@ -223,6 +292,22 @@ describe("items and chats", () => {
     const res = await SELF.fetch(`https://factory.test/api/projects/${project.id}/chat`, { headers: { Upgrade: "websocket" } });
     expect(res.status).toBe(401);
     expect(res.webSocket).toBeNull();
+  });
+
+  test("a body that isn't declared as JSON is 415", async () => {
+    const body = JSON.stringify(newProject());
+    for (const contentType of [null, "text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x", "application/jsonp"]) {
+      const headers: Record<string, string> = contentType === null ? {} : { "Content-Type": contentType };
+      // Bytes, so fetch adds no Content-Type of its own (a string body would get text/plain).
+      const res = await api("/api/projects", { method: "POST", body: new TextEncoder().encode(body), headers });
+      expect(res.status, String(contentType)).toBe(415);
+      expect(Object.keys((await res.json()) as object)).toEqual(["error"]);
+    }
+    const project = await seedProject();
+    const patch = await api(`/api/projects/${project.id}`, { method: "PATCH", body: JSON.stringify({ name: "x" }), headers: { "Content-Type": "text/plain" } });
+    expect(patch.status).toBe(415);
+    const charset = await api("/api/projects", { method: "POST", body, headers: { "Content-Type": "application/json; charset=utf-8" } });
+    expect(charset.status).toBe(201);
   });
 
   test("unknown routes and methods under /api", async () => {

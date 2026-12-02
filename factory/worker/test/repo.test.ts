@@ -136,6 +136,22 @@ test("recordModelCall adds cost and tokens to the item", async () => {
   expect(row).toEqual({ i: 20, o: 10, r: 4, w: 2 });
 });
 
+test("items carry updatedAt, and every setItem and refresh moves it forward", async () => {
+  const project = await createProject(db, projectInput({ sourceRef: "acme/updated", repo: "acme/updated" }));
+  const { item } = await upsertItem(db, project.id, ticket("6"));
+  expect(item.updatedAt).toEqual(expect.any(Number));
+  const backdate = () => db.run("UPDATE items SET updated_at = 1 WHERE id = ?", [item.id]);
+
+  for (const patch of [{ state: "waiting" as const }, { pendingSince: 5 }, { pendingSince: null }, { openQuestions: ["q"] }, { costUsd: 1 }]) {
+    await backdate();
+    await setItem(db, item.id, patch);
+    expect((await getItem(db, item.id))?.updatedAt, JSON.stringify(patch)).toBeGreaterThan(1);
+  }
+  await backdate();
+  const { item: refreshed } = await upsertItem(db, project.id, { ...ticket("6"), title: "Renamed" });
+  expect(refreshed.updatedAt).toBeGreaterThan(1);
+});
+
 test("listModelCalls returns an item's model calls in order, and only that item's", async () => {
   const project = await createProject(db, projectInput({ sourceRef: "acme/calls", repo: "acme/calls" }));
   const { item } = await upsertItem(db, project.id, ticket("4"));

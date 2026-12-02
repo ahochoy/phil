@@ -63,6 +63,21 @@ async function keyFor(teamDomain: string, kid: string): Promise<CryptoKey | null
   return cached?.keys.get(kid) ?? null;
 }
 
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+/**
+ * CSRF and cross-site WebSocket hijacking guard. Access authenticates by cookie, so a page on another
+ * site could otherwise make the browser send an authenticated write or open the chat socket. Unsafe
+ * methods and WebSocket upgrades must come from this origin: `Origin` equal to the request's own, or
+ * `Sec-Fetch-Site: same-origin`. A request with neither is refused.
+ */
+export function sameOriginAllowed(request: Request): boolean {
+  const upgrade = request.headers.get("Upgrade")?.toLowerCase() === "websocket";
+  if (SAFE_METHODS.has(request.method) && !upgrade) return true;
+  if (request.headers.get("Origin") === new URL(request.url).origin) return true;
+  return request.headers.get("Sec-Fetch-Site") === "same-origin";
+}
+
 /** True when the request carries a valid Access token for this team and application. */
 export async function verifyAccess(request: Request, env: Env): Promise<boolean> {
   const teamDomain = env.ACCESS_TEAM_DOMAIN;

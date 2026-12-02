@@ -1,8 +1,8 @@
 import type { Env } from "../env";
 import { isMention } from "./mention";
-import { BadSignatureError, type Ticket, type TicketAdapter, type TicketComment, type TicketEvent } from "./types";
+import { BadSignatureError, MissingDeliveryError, type Ticket, type TicketAdapter, type TicketComment, type TicketEvent } from "./types";
 
-export { BadSignatureError };
+export { BadSignatureError, MissingDeliveryError };
 
 const API = "https://api.github.com";
 
@@ -55,7 +55,9 @@ export async function parseGithubWebhook(request: Request, secret: string, appSl
   if (!(await verifySignature(body, request.headers.get("X-Hub-Signature-256"), secret))) throw new BadSignatureError();
 
   const eventName = request.headers.get("X-GitHub-Event");
-  const deliveryId = request.headers.get("X-GitHub-Delivery") ?? "";
+  // The dedup keys on the delivery ID, so an empty one would make every later such delivery a "repeat".
+  const deliveryId = request.headers.get("X-GitHub-Delivery")?.trim();
+  if (!deliveryId) throw new MissingDeliveryError();
   if (eventName !== "issues" && eventName !== "issue_comment") return null;
 
   const payload = JSON.parse(body) as {

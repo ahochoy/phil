@@ -93,9 +93,20 @@ function sourceError(kind: Project["sourceKind"], ref: string, parentRef: string
   return null;
 }
 
-class BadRequest extends Error {}
+class BadRequest extends Error {
+  constructor(
+    message: string,
+    readonly status = 400,
+  ) {
+    super(message);
+  }
+}
 
+// A JSON body must say so. A cross-site form can only send text/plain, urlencoded or multipart without
+// a CORS preflight, so this also backs up the Origin check.
 async function readBody(request: Request): Promise<unknown> {
+  const mediaType = request.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
+  if (mediaType !== "application/json") throw new BadRequest("Content-Type must be application/json", 415);
   const text = await request.text();
   if (text.length > MAX_BODY_BYTES) throw new BadRequest("request body too large");
   try {
@@ -122,7 +133,7 @@ export async function handleApi(request: Request, env: Env): Promise<Response> {
   try {
     return await route(request, env);
   } catch (err) {
-    if (err instanceof BadRequest) return errorResponse(400, err.message);
+    if (err instanceof BadRequest) return errorResponse(err.status, err.message);
     throw err;
   }
 }

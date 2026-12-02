@@ -47,6 +47,9 @@ export type Item = {
   // Milliseconds timestamp of the LAST waking event, reset on every event; null when nothing is
   // pending. The alarm runs the item once now >= pendingSince + COALESCE_MS.
   pendingSince: number | null;
+  // Milliseconds timestamp of the last change to the row (every setItem and upsert refresh): the
+  // queue page's "last activity".
+  updatedAt: number;
 };
 
 export type Chat = {
@@ -242,6 +245,7 @@ type ItemRow = {
   thread_id: string;
   cost_usd: number;
   pending_since: number | null;
+  updated_at: number;
 };
 
 function itemFromRow(row: ItemRow): Item {
@@ -260,6 +264,7 @@ function itemFromRow(row: ItemRow): Item {
     threadId: row.thread_id,
     costUsd: row.cost_usd,
     pendingSince: row.pending_since,
+    updatedAt: row.updated_at,
   };
 }
 

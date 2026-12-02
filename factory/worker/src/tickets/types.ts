@@ -44,6 +44,14 @@ export interface TicketAdapter {
   removeLabel(externalId: string, label: string): Promise<void>;
 }
 
+/** Thrown when a signed webhook has no delivery ID: dedup keys on it, so it can't be accepted. */
+export class MissingDeliveryError extends Error {
+  constructor(message = "missing webhook delivery id") {
+    super(message);
+    this.name = "MissingDeliveryError";
+  }
+}
+
 /** Thrown when a webhook's signature is missing or does not match. */
 export class BadSignatureError extends Error {
   constructor(message = "bad webhook signature") {

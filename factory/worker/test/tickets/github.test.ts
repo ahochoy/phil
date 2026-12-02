@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, test } from "vitest";
 import type { Env } from "../../src/env";
 import { clearInstallationTokenCache, githubAdapter, parseGithubWebhook } from "../../src/tickets/github";
-import { BadSignatureError } from "../../src/tickets/types";
+import { BadSignatureError, MissingDeliveryError } from "../../src/tickets/types";
 import issueCommentMention from "../fixtures/github/issue_comment_mention.json";
 import issueCommentOnPr from "../fixtures/github/issue_comment_on_pr.json";
 import issueCommentOtherBot from "../fixtures/github/issue_comment_other_bot.json";
@@ -50,6 +50,21 @@ describe("parseGithubWebhook", () => {
       body: JSON.stringify(issuesClosed),
     });
     await expect(parseGithubWebhook(request, SECRET, SLUG)).rejects.toBeInstanceOf(BadSignatureError);
+  });
+
+  test("a missing or empty delivery id throws MissingDeliveryError (dedup keys on it)", async () => {
+    const empty = await webhook("issues", issuesClosed, { delivery: "" });
+    await expect(parseGithubWebhook(empty, SECRET, SLUG)).rejects.toBeInstanceOf(MissingDeliveryError);
+    const body = JSON.stringify(issuesClosed);
+    const missing = new Request("https://factory.test/webhooks/github", {
+      method: "POST",
+      headers: { "X-GitHub-Event": "issues", "X-Hub-Signature-256": await sign(body) },
+      body,
+    });
+    await expect(parseGithubWebhook(missing, SECRET, SLUG)).rejects.toBeInstanceOf(MissingDeliveryError);
+    // The signature still comes first: an unsigned request is a bad signature, whatever its headers.
+    const unsigned = await webhook("issues", issuesClosed, { delivery: "", signature: await sign("other") });
+    await expect(parseGithubWebhook(unsigned, SECRET, SLUG)).rejects.toBeInstanceOf(BadSignatureError);
   });
 
   test("issue_comment with @phil is a mention", async () => {

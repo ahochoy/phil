@@ -248,6 +248,23 @@ describe("webhook routes", () => {
     expect(after?.n).toBe(before?.n);
   });
 
+  test("a GitHub delivery without a delivery id is 400, and nothing is routed or recorded", async () => {
+    const project = await seedProject("github", uniqueRepo());
+    const empty = await github("issues", labeledOn(project.sourceRef), { delivery: "" });
+    expect(empty.status).toBe(400);
+    expect(Object.keys((await empty.json()) as object)).toEqual(["error"]);
+
+    const body = JSON.stringify(labeledOn(project.sourceRef));
+    const missing = await SELF.fetch("https://factory.test/webhooks/github", {
+      method: "POST",
+      headers: { "X-GitHub-Event": "issues", "X-Hub-Signature-256": `sha256=${await hmac(body, GITHUB_SECRET)}` },
+      body,
+    });
+    expect(missing.status).toBe(400);
+    expect(await delivered("")).toBeNull();
+    expect(await listItems(db, project.id)).toEqual([]);
+  });
+
   test("only POST, and only the known sources", async () => {
     expect((await SELF.fetch("https://factory.test/webhooks/github")).status).toBe(405);
     expect((await SELF.fetch("https://factory.test/webhooks/trello", { method: "POST", body: "{}" })).status).toBe(404);

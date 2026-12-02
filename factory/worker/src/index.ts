@@ -1,4 +1,4 @@
-import { verifyAccess } from "./access";
+import { sameOriginAllowed, verifyAccess } from "./access";
 import { errorResponse, handleApi } from "./api";
 import type { Env } from "./env";
 import { handleWebhook } from "./webhooks";
@@ -13,6 +13,8 @@ export default {
     try {
       if (path === "/api" || path.startsWith("/api/")) {
         if (!(await verifyAccess(request, env))) return errorResponse(401, "unauthorized");
+        // One guard for every write and the chat upgrade, before any route runs.
+        if (!sameOriginAllowed(request)) return errorResponse(403, "cross-origin request refused");
         return await handleApi(request, env);
       }
       if (path.startsWith("/webhooks/")) return await handleWebhook(request, env, ctx);
