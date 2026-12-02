@@ -121,11 +121,25 @@ def test_tests_added_with_a_leading_slash_is_read_from_the_worktree_root(tmp_pat
     ]
 
 
-def test_evidence_failure_is_retried(config, conn, artifacts, critic_packet):
-    bad = critique(self_check=self_check(evidence=[Claim(statement="ran it", command="pytest")]))
-    factory = FakeAgentFactory([bad, critique()])
-    ctx = AgentContext(config=config, conn=conn, layer="run", run_id="r-0001", artifacts=artifacts, factory=factory)
-    invoke_agent(get_spec("critic"), critic_packet, ctx, node="critic")
+def _implementer_packet():
+    from phil.contracts import ImplementInput, Task
+    from phil.packets import build_packet
+
+    task = Task(id="CALC-001", description="Add subtract", acceptance_criteria=["subtract(3, 1) == 2"])
+    return build_packet("implementer", ImplementInput(task=task, phase="red", test_cmd="pytest"), budget_tokens=4000)
+
+
+def _implementer_ctx(config, conn, artifacts, tmp_path, outputs):
+    return AgentContext(
+        config=config, conn=conn, layer="run", run_id="r-0001", artifacts=artifacts,
+        factory=FakeAgentFactory(outputs), workdir=tmp_path,
+    )
+
+
+def test_evidence_failure_is_retried(config, conn, artifacts, tmp_path):
+    bad = result(self_check=self_check(evidence=[Claim(statement="ran it", command="pytest")]))
+    ctx = _implementer_ctx(config, conn, artifacts, tmp_path, [bad, result()])
+    invoke_agent(get_spec("implementer"), _implementer_packet(), ctx, node="implement", task_id="CALC-001")
     outcomes = [row["outcome"] for row in conn.execute("SELECT outcome FROM telemetry ORDER BY id")]
     assert outcomes == ["evidence_fail", "ok"]
 
@@ -143,32 +157,50 @@ def test_assumptions_and_out_of_scope_are_recorded(config, conn, artifacts, crit
     assert item.source.path.endswith("critic-run-1.json")
 
 
-def test_rejected_attempt_records_nothing(config, conn, artifacts, critic_packet):
-    bad = critique(
+def test_rejected_attempt_records_nothing(config, conn, artifacts, tmp_path):
+    bad = result(
         self_check=self_check(
             assumptions=["from the rejected attempt"],
             out_of_scope=["rejected note"],
             evidence=[Claim(statement="ran it", command="pytest")],
         )
     )
-    ctx = AgentContext(
-        config=config, conn=conn, layer="run", run_id="r-0001", artifacts=artifacts, factory=FakeAgentFactory([bad, critique()])
-    )
-    invoke_agent(get_spec("critic"), critic_packet, ctx, node="critic")
+    ctx = _implementer_ctx(config, conn, artifacts, tmp_path, [bad, result()])
+    invoke_agent(get_spec("implementer"), _implementer_packet(), ctx, node="implement", task_id="CALC-001")
     assert artifacts.read_assumptions() == []
     assert list_parked(conn) == []
 
 
-def test_two_evidence_failures_raise(config, conn, artifacts, critic_packet):
-    bad = critique(self_check=self_check(evidence=[Claim(statement="ran it", command="pytest")]))
-    ctx = AgentContext(
-        config=config, conn=conn, layer="run", run_id="r-0001", artifacts=artifacts, factory=FakeAgentFactory([bad, bad])
-    )
+def test_two_evidence_failures_raise(config, conn, artifacts, tmp_path):
+    bad = result(self_check=self_check(evidence=[Claim(statement="ran it", command="pytest")]))
+    ctx = _implementer_ctx(config, conn, artifacts, tmp_path, [bad, bad])
     with pytest.raises(ContractViolation) as excinfo:
-        invoke_agent(get_spec("critic"), critic_packet, ctx, node="critic")
+        invoke_agent(get_spec("implementer"), _implementer_packet(), ctx, node="implement", task_id="CALC-001")
     assert excinfo.value.problems == ["claimed command was never run: pytest"]
     outcomes = [row["outcome"] for row in conn.execute("SELECT outcome FROM telemetry ORDER BY id")]
     assert outcomes == ["evidence_fail", "evidence_fail"]
+
+
+def test_tool_less_agent_command_is_moved_to_unverified_not_rejected(config, conn, artifacts, critic_packet):
+    # A tool-less (lean) agent can't run anything, so a command it cites is a slip, not a false
+    # verification: keep the claim, drop the command, note it, and don't spend a retry on it.
+    slip = critique(self_check=self_check(evidence=[Claim(statement="diff adds subtract", command="inspect diff")]))
+    ctx = AgentContext(
+        config=config, conn=conn, layer="run", run_id="r-0001", artifacts=artifacts, factory=FakeAgentFactory([slip])
+    )
+    output = invoke_agent(get_spec("critic"), critic_packet, ctx, node="critic")
+    [claim] = output.self_check.evidence
+    assert (claim.statement, claim.command) == ("diff adds subtract", None)
+    assert output.self_check.unverified == ["cited a command without running one: inspect diff"]
+    outcomes = [row["outcome"] for row in conn.execute("SELECT outcome FROM telemetry ORDER BY id")]
+    assert outcomes == ["ok"]
+
+
+def test_claim_prefixed_with_the_shell_tool_name_and_a_colon_matches_the_command():
+    # From local runs: "run_shell: git status" for a command the agent really ran.
+    output = _claims("run_shell: git status", "run_shell: uv run pytest")
+    ran = ["git status", "uv run pytest"]
+    assert check_evidence(output, commands=ran, workdir=None, tools=["run_shell"]) == []
 
 
 def test_shell_role_with_workdir_gets_run_shell(config, conn, artifacts, tmp_path):
