@@ -1,0 +1,48 @@
+import type { SourceKind } from "../db/repo";
+
+export type TicketComment = {
+  id: string;
+  author: { id: string; isBot: boolean };
+  body: string;
+  createdAt: string;
+};
+
+export type Ticket = {
+  externalId: string;
+  externalKey: string;
+  url: string;
+  title: string;
+  body: string;
+  labels: string[];
+  state: "open" | "closed";
+  comments: TicketComment[];
+};
+
+export type TicketEvent = {
+  deliveryId: string;
+  kind: "mention" | "labeled" | "unlabeled" | "commented" | "edited" | "closed" | "reopened";
+  source: { kind: SourceKind; ref: string; parentRef?: string };
+  ticket: { externalId: string; externalKey: string; url: string; title: string };
+  actor: { id: string; isBot: boolean; isPhil: boolean };
+  commentId?: string;
+  commentBody?: string;
+  label?: string;
+};
+
+export interface TicketAdapter {
+  getTicket(externalId: string): Promise<Ticket>;
+  searchTickets(text: string, opts: { open: true; limit: number }): Promise<Ticket[]>;
+  recentOpenTickets(limit: number): Promise<Ticket[]>;
+  createTicket(input: { title: string; body: string; labels: string[] }): Promise<Ticket>;
+  postComment(externalId: string, body: string): Promise<{ id: string }>;
+  addLabel(externalId: string, label: string): Promise<void>;
+  removeLabel(externalId: string, label: string): Promise<void>;
+}
+
+/** Thrown when a webhook's signature is missing or does not match. */
+export class BadSignatureError extends Error {
+  constructor(message = "bad webhook signature") {
+    super(message);
+    this.name = "BadSignatureError";
+  }
+}

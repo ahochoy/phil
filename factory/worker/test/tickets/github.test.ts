@@ -1,0 +1,352 @@
+import { beforeEach, describe, expect, test } from "vitest";
+import type { Env } from "../../src/env";
+import { clearInstallationTokenCache, githubAdapter, parseGithubWebhook } from "../../src/tickets/github";
+import { BadSignatureError } from "../../src/tickets/types";
+import issueCommentMention from "../fixtures/github/issue_comment_mention.json";
+import issueCommentOnPr from "../fixtures/github/issue_comment_on_pr.json";
+import issueCommentOtherBot from "../fixtures/github/issue_comment_other_bot.json";
+import issueCommentPhilBot from "../fixtures/github/issue_comment_phil_bot.json";
+import issueCommentPlain from "../fixtures/github/issue_comment_plain.json";
+import issuesClosed from "../fixtures/github/issues_closed.json";
+import issuesEdited from "../fixtures/github/issues_edited.json";
+import issuesLabeled from "../fixtures/github/issues_labeled.json";
+import issuesReopened from "../fixtures/github/issues_reopened.json";
+import issuesUnlabeled from "../fixtures/github/issues_unlabeled.json";
+import pullRequestOpened from "../fixtures/github/pull_request_opened.json";
+
+const SECRET = "test-webhook-secret";
+const SLUG = "phil-factory";
+
+const hex = (buf: ArrayBuffer) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+async function sign(body: string, secret = SECRET): Promise<string> {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return `sha256=${hex(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(body)))}`;
+}
+
+async function webhook(event: string, payload: unknown, opts: { signature?: string; delivery?: string } = {}): Promise<Request> {
+  const body = JSON.stringify(payload);
+  return new Request("https://factory.test/webhooks/github", {
+    method: "POST",
+    headers: {
+      "X-GitHub-Event": event,
+      "X-GitHub-Delivery": opts.delivery ?? "delivery-1",
+      "X-Hub-Signature-256": opts.signature ?? (await sign(body)),
+    },
+    body,
+  });
+}
+
+describe("parseGithubWebhook", () => {
+  test("a bad signature throws BadSignatureError", async () => {
+    const request = await webhook("issues", issuesClosed, { signature: await sign("something else") });
+    await expect(parseGithubWebhook(request, SECRET, SLUG)).rejects.toBeInstanceOf(BadSignatureError);
+  });
+
+  test("a missing signature throws BadSignatureError", async () => {
+    const request = new Request("https://factory.test/webhooks/github", {
+      method: "POST",
+      headers: { "X-GitHub-Event": "issues", "X-GitHub-Delivery": "d" },
+      body: JSON.stringify(issuesClosed),
+    });
+    await expect(parseGithubWebhook(request, SECRET, SLUG)).rejects.toBeInstanceOf(BadSignatureError);
+  });
+
+  test("issue_comment with @phil is a mention", async () => {
+    const event = await parseGithubWebhook(await webhook("issue_comment", issueCommentMention), SECRET, SLUG);
+    expect(event).toEqual({
+      deliveryId: "delivery-1",
+      kind: "mention",
+      source: { kind: "github", ref: "acme/widgets" },
+      ticket: {
+        externalId: "42",
+        externalKey: "acme/widgets#42",
+        url: "https://github.com/acme/widgets/issues/42",
+        title: "Crash on empty input",
+      },
+      actor: { id: "1002", isBot: false, isPhil: false },
+      commentId: "900001",
+      commentBody: "@phil please take a look at this",
+    });
+  });
+
+  test("a comment without a mention is commented", async () => {
+    const event = await parseGithubWebhook(await webhook("issue_comment", issueCommentPlain), SECRET, SLUG);
+    expect(event?.kind).toBe("commented");
+    expect(event?.commentBody).toBe("I can reproduce this on main.");
+  });
+
+  test("a comment by the app's bot has actor.isPhil true", async () => {
+    const event = await parseGithubWebhook(await webhook("issue_comment", issueCommentPhilBot), SECRET, SLUG);
+    expect(event?.actor).toEqual({ id: "7001", isBot: true, isPhil: true });
+  });
+
+  test("a comment by a Bot-type user has isBot true", async () => {
+    const event = await parseGithubWebhook(await webhook("issue_comment", issueCommentOtherBot), SECRET, SLUG);
+    expect(event?.actor).toEqual({ id: "7002", isBot: true, isPhil: false });
+  });
+
+  test("issues labeled phil is labeled with label phil", async () => {
+    const event = await parseGithubWebhook(await webhook("issues", issuesLabeled), SECRET, SLUG);
+    expect(event?.kind).toBe("labeled");
+    expect(event?.label).toBe("phil");
+    expect(event?.actor.id).toBe("1002");
+  });
+
+  test("issues unlabeled is unlabeled", async () => {
+    const event = await parseGithubWebhook(await webhook("issues", issuesUnlabeled), SECRET, SLUG);
+    expect(event?.kind).toBe("unlabeled");
+    expect(event?.label).toBe("phil");
+  });
+
+  test("issues closed is closed", async () => {
+    const event = await parseGithubWebhook(await webhook("issues", issuesClosed), SECRET, SLUG);
+    expect(event?.kind).toBe("closed");
+  });
+
+  test("issues reopened is reopened", async () => {
+    const event = await parseGithubWebhook(await webhook("issues", issuesReopened), SECRET, SLUG);
+    expect(event?.kind).toBe("reopened");
+  });
+
+  test("issues edited is edited", async () => {
+    const event = await parseGithubWebhook(await webhook("issues", issuesEdited), SECRET, SLUG);
+    expect(event?.kind).toBe("edited");
+  });
+
+  test("pull_request events return null", async () => {
+    expect(await parseGithubWebhook(await webhook("pull_request", pullRequestOpened), SECRET, SLUG)).toBeNull();
+  });
+
+  test("comments on pull requests return null", async () => {
+    expect(await parseGithubWebhook(await webhook("issue_comment", issueCommentOnPr), SECRET, SLUG)).toBeNull();
+  });
+
+  test("unhandled issue actions return null", async () => {
+    expect(await parseGithubWebhook(await webhook("issues", { ...issuesClosed, action: "assigned" }), SECRET, SLUG)).toBeNull();
+  });
+
+  test("deliveryId comes from X-GitHub-Delivery", async () => {
+    const event = await parseGithubWebhook(await webhook("issues", issuesClosed, { delivery: "abc-123" }), SECRET, SLUG);
+    expect(event?.deliveryId).toBe("abc-123");
+  });
+});
+
+// --- GitHub API ---
+
+type Call = { method: string; url: URL; headers: Headers; body: unknown };
+
+function pemWrap(label: string, der: ArrayBuffer | Uint8Array): string {
+  const b64 = btoa(String.fromCharCode(...new Uint8Array(der)));
+  return `-----BEGIN ${label}-----\n${b64.match(/.{1,64}/g)!.join("\n")}\n-----END ${label}-----\n`;
+}
+
+async function makeKey() {
+  const pair = (await crypto.subtle.generateKey(
+    { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair;
+  const pkcs8 = new Uint8Array((await crypto.subtle.exportKey("pkcs8", pair.privateKey)) as ArrayBuffer);
+  return { pair, pkcs8Pem: pemWrap("PRIVATE KEY", pkcs8), pkcs1Pem: pemWrap("RSA PRIVATE KEY", pkcs8.slice(26)) };
+}
+
+function fakeEnv(privateKeyPem: string): Env {
+  return {
+    GITHUB_APP_ID: "12345",
+    GITHUB_APP_SLUG: SLUG,
+    GITHUB_APP_PRIVATE_KEY: { get: async () => privateKeyPem },
+    GITHUB_WEBHOOK_SECRET: { get: async () => SECRET },
+  } as unknown as Env;
+}
+
+const issueJson = (n: number, extra: Record<string, unknown> = {}) => ({
+  number: n,
+  title: `Issue ${n}`,
+  body: `Body ${n}`,
+  html_url: `https://github.com/acme/widgets/issues/${n}`,
+  state: "open",
+  labels: [{ name: "phil" }, "plain"],
+  ...extra,
+});
+
+function makeFetch(overrides: (call: Call) => unknown | undefined = () => undefined) {
+  const calls: Call[] = [];
+  const impl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init);
+    const text = await request.text();
+    const call: Call = { method: request.method, url: new URL(request.url), headers: request.headers, body: text ? JSON.parse(text) : undefined };
+    calls.push(call);
+    const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
+    const custom = overrides(call);
+    if (custom !== undefined) return custom instanceof Response ? custom : json(custom);
+    if (call.method === "GET" && call.url.pathname === "/repos/acme/widgets/installation") return json({ id: 77 });
+    if (call.method === "POST" && call.url.pathname === "/app/installations/77/access_tokens") {
+      return json({ token: "ghs_faketoken", expires_at: new Date(Date.now() + 3600_000).toISOString() }, 201);
+    }
+    return json({ message: "unexpected" }, 500);
+  }) as typeof fetch;
+  return { calls, impl };
+}
+
+const apiCalls = (calls: Call[]) => calls.filter((c) => !c.url.pathname.startsWith("/app/") && !c.url.pathname.endsWith("/installation"));
+
+describe("githubAdapter", () => {
+  beforeEach(() => clearInstallationTokenCache());
+
+  test("postComment posts with an installation token and returns the comment id", async () => {
+    const { pkcs8Pem } = await makeKey();
+    const { calls, impl } = makeFetch((c) => (c.method === "POST" && c.url.pathname === "/repos/acme/widgets/issues/5/comments" ? { id: 555001 } : undefined));
+    const adapter = githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl);
+
+    const result = await adapter.postComment("5", "hello");
+
+    expect(result).toEqual({ id: "555001" });
+    const post = calls.find((c) => c.url.pathname === "/repos/acme/widgets/issues/5/comments")!;
+    expect(post.method).toBe("POST");
+    expect(post.body).toEqual({ body: "hello" });
+    expect(post.headers.get("authorization")).toBe("Bearer ghs_faketoken");
+    expect(post.url.origin).toBe("https://api.github.com");
+  });
+
+  test("the app JWT is RS256 signed with the app private key (PKCS#8)", async () => {
+    const { pair, pkcs8Pem } = await makeKey();
+    const { calls, impl } = makeFetch((c) => (c.url.pathname.endsWith("/comments") ? { id: 1 } : undefined));
+    await githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl).postComment("5", "x");
+    await expectValidJwt(calls[0].headers.get("authorization")!, pair.publicKey);
+  });
+
+  test("the app JWT also works with a PKCS#1 (BEGIN RSA PRIVATE KEY) key", async () => {
+    const { pair, pkcs1Pem } = await makeKey();
+    const { calls, impl } = makeFetch((c) => (c.url.pathname.endsWith("/comments") ? { id: 1 } : undefined));
+    await githubAdapter(fakeEnv(pkcs1Pem), "acme/widgets", impl).postComment("5", "x");
+    await expectValidJwt(calls[0].headers.get("authorization")!, pair.publicKey);
+  });
+
+  test("the installation token is cached across calls", async () => {
+    const { pkcs8Pem } = await makeKey();
+    const { calls, impl } = makeFetch((c) => (c.url.pathname.endsWith("/comments") ? { id: 1 } : undefined));
+    const adapter = githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl);
+    await adapter.postComment("5", "one");
+    await adapter.postComment("5", "two");
+    expect(calls.filter((c) => c.url.pathname === "/app/installations/77/access_tokens")).toHaveLength(1);
+  });
+
+  test("an installation token within a minute of expiry is refreshed", async () => {
+    const { pkcs8Pem } = await makeKey();
+    let tokens = 0;
+    const { calls, impl } = makeFetch((c) => {
+      if (c.url.pathname.endsWith("/comments")) return { id: 1 };
+      if (c.url.pathname === "/app/installations/77/access_tokens") {
+        tokens += 1;
+        return new Response(JSON.stringify({ token: `ghs_${tokens}`, expires_at: new Date(Date.now() + 30_000).toISOString() }), { status: 201 });
+      }
+      return undefined;
+    });
+    const adapter = githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl);
+    await adapter.postComment("5", "one");
+    await adapter.postComment("5", "two");
+    expect(tokens).toBe(2);
+    expect(apiCalls(calls)[1].headers.get("authorization")).toBe("Bearer ghs_2");
+  });
+
+  test("searchTickets queries /search/issues scoped to open issues in the repo", async () => {
+    const { pkcs8Pem } = await makeKey();
+    const { calls, impl } = makeFetch((c) =>
+      c.url.pathname === "/search/issues" ? { items: [issueJson(7), issueJson(8, { pull_request: {} })] } : undefined,
+    );
+    const tickets = await githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl).searchTickets("login crash", { open: true, limit: 5 });
+
+    const search = calls.find((c) => c.url.pathname === "/search/issues")!;
+    expect(search.url.searchParams.get("q")).toBe("login crash repo:acme/widgets is:issue is:open");
+    expect(search.url.searchParams.get("per_page")).toBe("5");
+    expect(search.headers.get("authorization")).toBe("Bearer ghs_faketoken");
+    expect(tickets.map((t) => t.externalId)).toEqual(["7"]);
+    expect(tickets[0]).toEqual({
+      externalId: "7",
+      externalKey: "acme/widgets#7",
+      url: "https://github.com/acme/widgets/issues/7",
+      title: "Issue 7",
+      body: "Body 7",
+      labels: ["phil", "plain"],
+      state: "open",
+      comments: [],
+    });
+  });
+
+  test("recentOpenTickets(20) lists open issues by update time and filters out PRs", async () => {
+    const { pkcs8Pem } = await makeKey();
+    const { calls, impl } = makeFetch((c) =>
+      c.url.pathname === "/repos/acme/widgets/issues" ? [issueJson(1), issueJson(2, { pull_request: { url: "x" } }), issueJson(3)] : undefined,
+    );
+    const tickets = await githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl).recentOpenTickets(20);
+
+    const list = calls.find((c) => c.url.pathname === "/repos/acme/widgets/issues")!;
+    expect(list.url.search).toBe("?state=open&sort=updated&per_page=20");
+    expect(tickets.map((t) => t.externalId)).toEqual(["1", "3"]);
+  });
+
+  test("getTicket returns the issue with its comments", async () => {
+    const { pkcs8Pem } = await makeKey();
+    const { impl } = makeFetch((c) => {
+      if (c.url.pathname === "/repos/acme/widgets/issues/9") return issueJson(9, { state: "closed" });
+      if (c.url.pathname === "/repos/acme/widgets/issues/9/comments") {
+        return [{ id: 31, body: "first", created_at: "2026-12-01T00:00:00Z", user: { id: 2, type: "Bot" } }];
+      }
+      return undefined;
+    });
+    const ticket = await githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl).getTicket("9");
+    expect(ticket.state).toBe("closed");
+    expect(ticket.comments).toEqual([{ id: "31", author: { id: "2", isBot: true }, body: "first", createdAt: "2026-12-01T00:00:00Z" }]);
+  });
+
+  test("createTicket posts the issue and returns it", async () => {
+    const { pkcs8Pem } = await makeKey();
+    const { calls, impl } = makeFetch((c) => (c.method === "POST" && c.url.pathname === "/repos/acme/widgets/issues" ? issueJson(10) : undefined));
+    const ticket = await githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl).createTicket({ title: "T", body: "B", labels: ["phil"] });
+    expect(apiCalls(calls)[0].body).toEqual({ title: "T", body: "B", labels: ["phil"] });
+    expect(ticket.externalKey).toBe("acme/widgets#10");
+  });
+
+  test("addLabel and removeLabel call the labels endpoints", async () => {
+    const { pkcs8Pem } = await makeKey();
+    const { calls, impl } = makeFetch((c) => (c.url.pathname.includes("/labels") ? [] : undefined));
+    const adapter = githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl);
+    await adapter.addLabel("5", "phil");
+    await adapter.removeLabel("5", "needs info");
+    const [add, remove] = apiCalls(calls);
+    expect(add.method).toBe("POST");
+    expect(add.url.pathname).toBe("/repos/acme/widgets/issues/5/labels");
+    expect(add.body).toEqual({ labels: ["phil"] });
+    expect(remove.method).toBe("DELETE");
+    expect(remove.url.pathname).toBe("/repos/acme/widgets/issues/5/labels/needs%20info");
+  });
+
+  test("removeLabel ignores a label that is already gone", async () => {
+    const { pkcs8Pem } = await makeKey();
+    const { impl } = makeFetch((c) => (c.method === "DELETE" ? new Response("{}", { status: 404 }) : undefined));
+    await expect(githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl).removeLabel("5", "phil")).resolves.toBeUndefined();
+  });
+
+  test("a failed API call throws with the status", async () => {
+    const { pkcs8Pem } = await makeKey();
+    const { impl } = makeFetch((c) => (c.url.pathname.endsWith("/comments") ? new Response("nope", { status: 403 }) : undefined));
+    await expect(githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl).postComment("5", "x")).rejects.toThrow(/403/);
+  });
+});
+
+function b64urlToBytes(s: string): Uint8Array {
+  const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+}
+
+async function expectValidJwt(authorization: string, publicKey: CryptoKey) {
+  expect(authorization.startsWith("Bearer ")).toBe(true);
+  const [h, p, s] = authorization.slice(7).split(".");
+  expect(JSON.parse(new TextDecoder().decode(b64urlToBytes(h)))).toEqual({ alg: "RS256", typ: "JWT" });
+  const claims = JSON.parse(new TextDecoder().decode(b64urlToBytes(p)));
+  expect(claims.iss).toBe("12345");
+  expect(claims.exp - claims.iat).toBeLessThanOrEqual(600 + 60);
+  const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", publicKey, b64urlToBytes(s), new TextEncoder().encode(`${h}.${p}`));
+  expect(ok).toBe(true);
+}

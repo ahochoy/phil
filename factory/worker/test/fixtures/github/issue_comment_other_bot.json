@@ -1,0 +1,18 @@
+{
+  "action": "created",
+  "issue": {
+    "number": 42,
+    "title": "Crash on empty input",
+    "html_url": "https://github.com/acme/widgets/issues/42",
+    "state": "open",
+    "user": { "login": "octo-reporter", "id": 1001, "type": "User" }
+  },
+  "comment": {
+    "id": 900004,
+    "body": "Automated scan complete.",
+    "created_at": "2026-12-01T10:15:00Z",
+    "user": { "login": "scanner-app[bot]", "id": 7002, "type": "Bot" }
+  },
+  "repository": { "full_name": "acme/widgets" },
+  "sender": { "login": "scanner-app[bot]", "id": 7002, "type": "Bot" }
+}

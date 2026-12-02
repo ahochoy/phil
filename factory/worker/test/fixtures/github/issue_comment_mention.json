@@ -1,0 +1,18 @@
+{
+  "action": "created",
+  "issue": {
+    "number": 42,
+    "title": "Crash on empty input",
+    "html_url": "https://github.com/acme/widgets/issues/42",
+    "state": "open",
+    "user": { "login": "octo-reporter", "id": 1001, "type": "User" }
+  },
+  "comment": {
+    "id": 900001,
+    "body": "@phil please take a look at this",
+    "created_at": "2026-12-01T10:00:00Z",
+    "user": { "login": "octo-maintainer", "id": 1002, "type": "User" }
+  },
+  "repository": { "full_name": "acme/widgets" },
+  "sender": { "login": "octo-maintainer", "id": 1002, "type": "User" }
+}
