@@ -106,7 +106,8 @@ function fakeJudge(triages: TriageStep[], readinesses: ReadinessStep[]) {
   return { judge, calls };
 }
 
-const READY: Readiness = { ready: true, questions: [], missing: [] };
+const SUMMARY = "A gift-wrap tickbox on the checkout page.";
+const READY: Readiness = { ready: true, questions: [], missing: [], summary: SUMMARY };
 const notReady = (...questions: string[]): Readiness => ({ ready: false, questions, missing: questions.map((q) => `answer to ${q}`) });
 const triaged = (path: Path): Triage => ({ path, reasons: [`${path} reason`] });
 
@@ -154,7 +155,7 @@ describe("intake graph", () => {
     expect(after).toMatchObject({ state: "ready", path: "full", pathReasons: ["full reason"], openQuestions: [] });
     expect(adapter.posted).toHaveLength(1);
     expect(adapter.posted[0].externalId).toBe(item.externalId);
-    expect(adapter.posted[0].body).toBe("Queued (full path): Add a gift-wrap option at checkout");
+    expect(adapter.posted[0].body).toBe(`Queued (full path): ${SUMMARY}`);
     expect(await kinds()).toEqual(["triaged", "checked", "comment_posted", "ready"]);
     expect(calls.triage).toHaveLength(1);
     expect(calls.readiness).toHaveLength(1);
@@ -207,7 +208,7 @@ describe("intake graph", () => {
     // Resuming did not repeat the questions comment: one questions comment, then one queued comment.
     expect(adapter.posted.map((p) => p.body)).toEqual([
       "I can't start this yet. I need:\n\n1. Which page?",
-      "Queued (full path): Add a gift-wrap option at checkout",
+      `Queued (full path): ${SUMMARY}`,
     ]);
     expect(await load()).toMatchObject({ state: "ready", openQuestions: [] });
     expect(await kinds()).toEqual([
@@ -229,7 +230,15 @@ describe("intake graph", () => {
 
     expect(await run()).toBe("ready");
     expect(calls.readiness[0].path).toBe("high_risk");
-    expect(adapter.posted[0].body).toBe("Queued (high-risk path): Add a gift-wrap option at checkout");
+    expect(adapter.posted[0].body).toBe(`Queued (high-risk path): ${SUMMARY}`);
+  });
+
+  test("a ready verdict without a summary falls back to the ticket title", async () => {
+    const { judge } = fakeJudge([triaged("quick")], [{ ready: true, questions: [], missing: [] }]);
+    const { adapter, run } = await setup(judge);
+
+    expect(await run()).toBe("ready");
+    expect(adapter.posted.map((p) => p.body)).toEqual(["Queued (quick path): Add a gift-wrap option at checkout"]);
   });
 
   test("each pass posts at most one comment", async () => {
@@ -290,6 +299,24 @@ describe("intake graph", () => {
     expect(adapter.posted).toHaveLength(1);
   });
 
+  test("a readiness JudgeError on a re-check keeps the old path and reasons", async () => {
+    const { judge } = fakeJudge(
+      [triaged("quick"), triaged("high_risk")],
+      [READY, new JudgeError("readiness: invalid structured output after 2 attempts", "readiness")],
+    );
+    const { adapter, run, load, kinds } = await setup(judge);
+
+    expect(await run()).toBe("ready");
+    expect(await load()).toMatchObject({ state: "ready", path: "quick", pathReasons: ["quick reason"] });
+
+    adapter.reply("Actually, this should also store the card for next time.");
+    expect(await run()).toBe("ready");
+
+    expect(await load()).toMatchObject({ state: "ready", path: "quick", pathReasons: ["quick reason"] });
+    expect(adapter.posted).toHaveLength(1);
+    expect((await kinds()).slice(-2)).toEqual(["triaged", "check_failed"]);
+  });
+
   test("JudgeError on a recheck leaves a waiting item waiting", async () => {
     const { judge } = fakeJudge(
       [triaged("full"), new JudgeError("triage: invalid structured output after 2 attempts", "triage"), triaged("full")],
@@ -336,7 +363,7 @@ describe("intake graph", () => {
     expect(calls.triage).toHaveLength(2);
     expect(calls.readiness.map((c) => c.path)).toEqual(["quick", "high_risk"]);
     expect(await load()).toMatchObject({ path: "high_risk", pathReasons: ["high_risk reason"] });
-    expect(adapter.posted[1].body).toBe("Queued (high-risk path): Add a gift-wrap option at checkout");
+    expect(adapter.posted[1].body).toBe(`Queued (high-risk path): ${SUMMARY}`);
   });
 });
 

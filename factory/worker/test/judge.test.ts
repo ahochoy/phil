@@ -120,7 +120,7 @@ describe("readiness", () => {
   });
 
   test("previous questions go in the human message, numbered, before the ticket", async () => {
-    const { deps, model } = fakeDeps([{ args: { ready: true, questions: [], missing: [] } }]);
+    const { deps, model } = fakeDeps([{ args: { ready: true, questions: [], missing: [], summary: "Gift wrap at checkout." } }]);
     await readiness(deps, makeTicket(), ctx, "full", ["Which page?", "What copy?"]);
     const [system, user] = model.prompts[0];
     const human = text(user);
@@ -131,8 +131,8 @@ describe("readiness", () => {
 
   test("without previous questions, nothing is added", async () => {
     const { deps, model } = fakeDeps([
-      { args: { ready: true, questions: [], missing: [] } },
-      { args: { ready: true, questions: [], missing: [] } },
+      { args: { ready: true, questions: [], missing: [], summary: "Gift wrap at checkout." } },
+      { args: { ready: true, questions: [], missing: [], summary: "Gift wrap at checkout." } },
     ]);
     await readiness(deps, makeTicket(), ctx, "full");
     await readiness(deps, makeTicket(), ctx, "full", []);
@@ -145,7 +145,7 @@ describe("readiness", () => {
 
   test("ready with questions is invalid: retried once, then the valid output wins", async () => {
     const { deps, itemId } = fakeDeps([
-      { args: { ready: true, questions: ["Which page?"], missing: [] } },
+      { args: { ready: true, questions: ["Which page?"], missing: [], summary: "Gift wrap at checkout." } },
       { args: { ready: false, questions: ["Which page?"], missing: ["which page"] } },
     ]);
     expect(await readiness(deps, makeTicket(), ctx, "full")).toEqual({
@@ -158,8 +158,8 @@ describe("readiness", () => {
 
   test("ready with missing gaps is invalid", async () => {
     const { deps, itemId } = fakeDeps([
-      { args: { ready: true, questions: [], missing: ["designs"] } },
-      { args: { ready: true, questions: [], missing: ["designs"] } },
+      { args: { ready: true, questions: [], missing: ["designs"], summary: "Gift wrap at checkout." } },
+      { args: { ready: true, questions: [], missing: ["designs"], summary: "Gift wrap at checkout." } },
     ]);
     await expect(readiness(deps, makeTicket(), ctx, "full")).rejects.toBeInstanceOf(JudgeError);
     expect(await modelCalls(itemId)).toHaveLength(2);
@@ -177,7 +177,7 @@ describe("readiness", () => {
   });
 
   test("high-risk readiness includes the Policy section", async () => {
-    const { deps, model } = fakeDeps([{ args: { ready: true, questions: [], missing: [] } }]);
+    const { deps, model } = fakeDeps([{ args: { ready: true, questions: [], missing: [], summary: "Gift wrap at checkout." } }]);
     await readiness(deps, makeTicket(), ctx, "high_risk");
     expect(text(model.prompts[0][1])).toContain("Card data never touches our servers.");
   });
@@ -191,9 +191,49 @@ describe("readiness", () => {
   });
 
   test("one invalid output is retried, and both attempts are recorded", async () => {
-    const { deps, itemId } = fakeDeps([{ text: "oops" }, { args: { ready: true, questions: [], missing: [] } }]);
-    expect(await readiness(deps, makeTicket(), ctx, "quick")).toEqual({ ready: true, questions: [], missing: [] });
+    const { deps, itemId } = fakeDeps([{ text: "oops" }, { args: { ready: true, questions: [], missing: [], summary: "Gift wrap at checkout." } }]);
+    expect(await readiness(deps, makeTicket(), ctx, "quick")).toEqual({
+      ready: true,
+      questions: [],
+      missing: [],
+      summary: "Gift wrap at checkout.",
+    });
     expect(await modelCalls(itemId)).toHaveLength(2);
+  });
+
+  test("ready with an empty summary is invalid: retried, then the valid output wins", async () => {
+    const { deps, itemId } = fakeDeps([
+      { args: { ready: true, questions: [], missing: [], summary: "  " } },
+      { args: { ready: true, questions: [], missing: [], summary: "A gift-wrap tickbox at checkout." } },
+    ]);
+    expect(await readiness(deps, makeTicket(), ctx, "full")).toEqual({
+      ready: true,
+      questions: [],
+      missing: [],
+      summary: "A gift-wrap tickbox at checkout.",
+    });
+    expect(await modelCalls(itemId)).toHaveLength(2);
+  });
+
+  test("ready with no summary, twice, throws JudgeError", async () => {
+    const { deps } = fakeDeps([
+      { args: { ready: true, questions: [], missing: [] } },
+      { args: { ready: true, questions: [], missing: [], summary: "" } },
+    ]);
+    await expect(readiness(deps, makeTicket(), ctx, "full")).rejects.toBeInstanceOf(JudgeError);
+  });
+
+  test("not ready with a summary is invalid", async () => {
+    const { deps, itemId } = fakeDeps([
+      { args: { ready: false, questions: ["Which page?"], missing: ["which page"], summary: "Gift wrap." } },
+      { args: { ready: false, questions: ["Which page?"], missing: ["which page"], summary: "" } },
+    ]);
+    expect(await readiness(deps, makeTicket(), ctx, "full")).toMatchObject({ ready: false, questions: ["Which page?"] });
+    expect(await modelCalls(itemId)).toHaveLength(2);
+  });
+
+  test("the readiness prompt asks for a summary only when ready", () => {
+    expect(readinessPrompt).toContain("`summary`");
   });
 });
 

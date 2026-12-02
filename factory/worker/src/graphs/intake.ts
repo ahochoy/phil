@@ -47,6 +47,8 @@ const IntakeState = Annotation.Root({
   path: Annotation<Path | null>(),
   ready: Annotation<boolean>(),
   questions: Annotation<string[]>(),
+  // The readiness verdict's one-line summary, for the queued comment.
+  summary: Annotation<string>(),
   // Set when a step failed and the pass ends early.
   failed: Annotation<boolean>(),
 });
@@ -71,9 +73,11 @@ function buildGraph(deps: IntakeDeps) {
     phil: { authorIds: deps.philAuthorIds, commentIds: new Set(state.philCommentIds) },
   });
 
-  // Ends the pass after a failed judgement: the item goes back to how the pass found it.
+  // Ends the pass after a failed judgement: the item goes back to how the pass found it, path
+  // included, so a failed re-check can't change what the web app shows without a comment on the ticket.
   const judgeFailed = async (state: S, err: JudgeError): Promise<Partial<S>> => {
-    await setItem(db, itemId, { state: state.before.state });
+    const { before } = state;
+    await setItem(db, itemId, { state: before.state, path: before.path, pathReasons: before.pathReasons });
     await appendEvent(db, itemId, "check_failed", { step: err.step, error: err.message });
     return { failed: true };
   };
@@ -106,6 +110,7 @@ function buildGraph(deps: IntakeDeps) {
         path: null,
         ready: false,
         questions: [],
+        summary: "",
         failed: false,
       };
     })
@@ -135,9 +140,16 @@ function buildGraph(deps: IntakeDeps) {
         if (err instanceof JudgeError) return judgeFailed(state, err);
         throw err;
       }
-      await appendEvent(db, itemId, "checked", { ready: result.ready, questions: result.questions, missing: result.missing });
-      return { ready: result.ready, questions: result.questions };
+      await appendEvent(db, itemId, "checked", {
+        ready: result.ready,
+        questions: result.questions,
+        missing: result.missing,
+        summary: result.summary ?? "",
+      });
+      return { ready: result.ready, questions: result.questions, summary: result.summary ?? "" };
     })
+    // `ask` and `queue` post, then record. A crash after the post returns but before the node's
+    // checkpoint is written reruns the node on the next pass and posts again.
     .addNode("ask", async (state: S): Promise<Partial<S>> => {
       const id = await post(questionsComment(state.questions), "questions");
       if (id === null) return { failed: true };
@@ -152,7 +164,7 @@ function buildGraph(deps: IntakeDeps) {
     })
     .addNode("queue", async (state: S): Promise<Partial<S>> => {
       const ticket = state.ticket as Ticket;
-      const id = await post(queuedComment(state.path as Path, ticket.title), "queued");
+      const id = await post(queuedComment(state.path as Path, state.summary || ticket.title), "queued");
       if (id === null) return { failed: true };
       await setItem(db, itemId, { state: "ready", openQuestions: [] });
       await appendEvent(db, itemId, "ready", { path: state.path });

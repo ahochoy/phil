@@ -46,6 +46,7 @@ When the input lists "Phil previously asked:", Phil held this ticket on those qu
 
 ## Output
 - `ready`: true only when every condition above holds. Then `questions` and `missing` are empty.
+- `summary`: only when ready, one plain line saying what Phil will build, in the ticket's own terms (for example "A CSV export button on the Orders page that downloads the filtered orders."). Phil posts it on the ticket when it queues the work. Leave it out when not ready.
 - `questions`: at most 3, most important first. Each is one specific sentence in the ticket's own terms (its names for pages, features and people), answerable by the ticket's author without reading code. Where the likely answers are clear, offer them in the question ("Should the banner show on the home page only, or on every page?"). Never ask two things in one question, and never ask a question the ticket or context already answers.
 - `missing`: a short phrase for each gap, such as "testable acceptance criteria", "designs for the new settings page", "security policy for storing card details", or "which export format: CSV or PDF". List every gap, even past 3, most important first.
 - When not ready, ask at least one question, about the gaps that would change the work most; `missing` keeps the rest.

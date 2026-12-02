@@ -9,16 +9,21 @@ export type Triage = z.infer<typeof Triage>;
 
 // A verdict must agree with itself: ready has no questions or gaps, and not ready asks at least one
 // question (Phil holds the ticket on them, so a hold with nothing to ask would stall it silently).
+// `summary` is the one line Phil posts when it queues the ticket: required when ready, absent or
+// empty otherwise.
 export const Readiness = z
   .object({
     ready: z.boolean(),
     questions: z.array(z.string()).max(3),
     missing: z.array(z.string()),
+    summary: z.string().optional(),
   })
   .refine((r) => !r.ready || (r.questions.length === 0 && r.missing.length === 0), {
     message: "ready is true but questions or missing is not empty",
   })
-  .refine((r) => r.ready || r.questions.length > 0, { message: "ready is false but there are no questions" });
+  .refine((r) => r.ready || r.questions.length > 0, { message: "ready is false but there are no questions" })
+  .refine((r) => !r.ready || (r.summary ?? "").trim() !== "", { message: "ready is true but summary is empty" })
+  .refine((r) => r.ready || (r.summary ?? "").trim() === "", { message: "ready is false but summary is not empty" });
 export type Readiness = z.infer<typeof Readiness>;
 
 export const MentionIntent = z.object({
@@ -49,6 +54,10 @@ export const ReadinessReply = z
       .array(z.string())
       .describe("At most 3 questions for the ticket's author, most important first. Empty when ready."),
     missing: z.array(z.string()).describe("A short phrase for each gap, most important first. Empty when ready."),
+    summary: z
+      .string()
+      .optional()
+      .describe("When ready: one plain line saying what Phil will build, in the ticket's own terms. Omit when not ready."),
   })
   .describe("Whether the ticket is ready to build, and what to ask when it isn't.");
 
