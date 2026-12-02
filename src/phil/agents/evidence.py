@@ -28,10 +28,23 @@ def _parts(command: str) -> list[tuple[str, ...]]:
     parts = []
     for part in _JOINERS.split(_TRAILING_NOTE.sub("", command)):
         tokens = _tokens(part)
-        if tokens[:1] == (_SHELL_TOOL_NAME,):
+        if tokens[:1] in ((_SHELL_TOOL_NAME,), (f"{_SHELL_TOOL_NAME}:",)):  # "run_shell ls" or "run_shell: ls"
             tokens = tokens[1:]
         parts.append(tokens)
     return parts
+
+
+def drop_uncheckable_commands(output: Contract) -> Contract:
+    """For an agent with no tools: a command in an evidence claim can't have been run, so it is a
+    slip in how the claim was written, not a false verification. Keep the claim, drop the command,
+    and note it in `unverified`, rather than rejecting a judgement that rests on the input anyway."""
+    self_check = getattr(output, "self_check", None)
+    if self_check is None or not any(claim.command for claim in self_check.evidence):
+        return output
+    notes = [f"cited a command without running one: {claim.command}" for claim in self_check.evidence if claim.command]
+    evidence = [claim.model_copy(update={"command": None}) for claim in self_check.evidence]
+    cleaned = self_check.model_copy(update={"evidence": evidence, "unverified": [*self_check.unverified, *notes]})
+    return output.model_copy(update={"self_check": cleaned})
 
 
 def check_evidence(

@@ -29,7 +29,8 @@ class AgentSpec:
     # "light": a plain LangChain agent with deepagents' file tools (read-only for writes_files=False)
     # and Phil's shell tool, but no sub-agent and no summarization: for short, bounded jobs.
     harness: Literal["deep", "lean", "light"] = "deep"
-    # Append _shared.md (output discipline, the required self_check) to the role's prompt.
+    # Append _shared.md (output discipline, the required self_check) to the role's prompt, then
+    # _with_tools.md or, for a lean agent, _without_tools.md (how to back evidence).
     shared_prompt: bool = True
     read_only_shell: bool = False  # shell runs only M1's read-only commands (no project allowlist)
     max_model_calls: int | None = None  # light or deep: the last allowed call must answer
@@ -49,7 +50,11 @@ def _read_prompt(filename: str) -> str:
 
 def load_prompt(spec: AgentSpec) -> str:
     own = _read_prompt(f"{spec.prompt_name or spec.name}.md").rstrip()
-    text = f"{own}\n\n{_read_prompt('_shared.md').rstrip()}" if spec.shared_prompt else own
+    text = own
+    if spec.shared_prompt:
+        # A lean agent has no tools: it cites its input as evidence and gets no tool guidance.
+        tools_part = "_without_tools.md" if spec.harness == "lean" else "_with_tools.md"
+        text = f"{own}\n\n{_read_prompt('_shared.md').rstrip()}\n\n{_read_prompt(tools_part).rstrip()}"
     if spec.context:
         text = f"{text}\n\n{spec.context.rstrip()}"
     return f"{text}\n"

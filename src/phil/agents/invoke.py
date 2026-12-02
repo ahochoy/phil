@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ValidationError
 
-from phil.agents.evidence import check_evidence
+from phil.agents.evidence import check_evidence, drop_uncheckable_commands
 from phil.agents.failures import tag_provider
 from phil.agents.pricing import PriceBook, book_ids, default_price_book
 from phil.agents.providers import ProviderSpec, estimate_cost, provider_for_model, split_model
@@ -642,6 +642,8 @@ def invoke_agent(
             else:
                 problems = ["no structured output was returned", *salvage_problems]
         if output is not None:
+            if spec.harness == "lean":  # no tools: a cited command is a slip, not a false verification
+                output = drop_uncheckable_commands(output)
             problems = check_evidence(
                 output, commands=log.commands, workdir=ctx.workdir, tools=collector.tool_calls.keys()
             )

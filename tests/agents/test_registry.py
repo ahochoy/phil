@@ -87,11 +87,29 @@ def test_tester_and_reviewer_prompts_cover_a_run_with_no_test_suite():
     assert "If `final_report.command` is empty, the project has no test suite" in reviewer
 
 
-@pytest.mark.parametrize("name", ["intake", "architect", "critic", "implementer", "tester", "reviewer", "btw"])
-def test_working_efficiently_block_reaches_every_agent(name):
+@pytest.mark.parametrize("name", ["architect", "implementer", "tester", "btw"])
+def test_agents_with_tools_get_the_tool_guidance_and_command_evidence(name):
     prompt = load_prompt(get_spec(name))
     assert "## Working efficiently" in prompt
     assert "Explore with the file tools" in prompt
+    assert "a command you actually ran" in prompt
+
+
+@pytest.mark.parametrize("name", ["intake", "critic", "reviewer"])
+def test_tool_less_agents_cite_their_input_and_get_no_tool_guidance(name):
+    # A lean agent has no tools: telling it to explore with them, and to back claims with commands
+    # it ran, made it invent commands that the evidence check then rejected.
+    prompt = load_prompt(get_spec(name))
+    assert "## Self-check (required)" in prompt
+    assert "## Working efficiently" not in prompt
+    assert "Explore with the file tools" not in prompt
+    assert "a command you actually ran" not in prompt
+    assert "leave `command` empty" in prompt
+
+
+def test_reviewer_prompt_covers_work_done_by_an_external_agent():
+    reviewer = load_prompt(get_spec("reviewer"))
+    assert "another coding agent" in reviewer
 
 
 def test_architect_prompt_has_task_sizing_rules():
