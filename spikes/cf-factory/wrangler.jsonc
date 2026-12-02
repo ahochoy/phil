@@ -28,7 +28,10 @@
   },
   // The OpenRouter key lives in the account's Secrets Store (default_secrets_store).
   "secrets_store_secrets": [
-    { "binding": "OPENROUTER_KEY", "store_id": "8e00846ff3a64b279337dcb9cf69c395", "secret_name": "openrouter-api-key" }
+    { "binding": "OPENROUTER_KEY", "store_id": "8e00846ff3a64b279337dcb9cf69c395", "secret_name": "openrouter-api-key" },
+    { "binding": "AI_GATEWAY_TOKEN", "store_id": "8e00846ff3a64b279337dcb9cf69c395", "secret_name": "ai-gateway-token" }
   ],
+  // Spike 3: model calls go through AI Gateway when AI_GATEWAY_ID is set ("" calls OpenRouter directly).
+  "vars": { "ACCOUNT_ID": "4e6c42ace583b6bc90ce1c949a2c1adb", "AI_GATEWAY_ID": "default" },
   "observability": { "enabled": true }
 }

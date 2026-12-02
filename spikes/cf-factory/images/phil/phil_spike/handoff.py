@@ -132,17 +132,19 @@ def run_pi(number: int, message: str, *, resume: bool) -> dict:
     # Detached, so the exec returns at once and the round survives this request.
     launch = f"setsid nohup bash -lc {shlex.quote(inner)} > /dev/null 2>&1 < /dev/null &"
     began = time.monotonic()
-    bridge("/exec", {"command": launch, "cwd": REPO, "timeout_s": 30})
-    while True:
-        done = sh(f"cat {exit_file} 2>/dev/null", 30)
-        if done["stdout"].strip():
-            break
-        if time.monotonic() - began > ROUND_TIMEOUT_S:
-            sh("pkill -f 'pi --mode json' || true", 30)
-            raise TimeoutError(f"pi round {number} ran past {ROUND_TIMEOUT_S}s")
-        time.sleep(3)
+    try:
+        bridge("/exec", {"command": launch, "cwd": REPO, "timeout_s": 30})
+        while True:
+            done = sh(f"cat {exit_file} 2>/dev/null", 30)
+            if done["stdout"].strip():
+                break
+            if time.monotonic() - began > ROUND_TIMEOUT_S:
+                sh("pkill -f '[p]i --mode json' || true", 30)
+                raise TimeoutError(f"pi round {number} ran past {ROUND_TIMEOUT_S}s")
+            time.sleep(3)
+    finally:
+        bridge("/revoke", {})  # on every exit path; the token also expires on its own
     wall_s = round(time.monotonic() - began, 1)
-    bridge("/revoke", {})
     raw = bridge("/download", {"paths": [events, err]})["results"]
     jsonl = base64.b64decode(raw[0].get("b64", "")).decode(errors="replace")
     stderr = base64.b64decode(raw[1].get("b64", "")).decode(errors="replace")

@@ -104,7 +104,7 @@ For comparison, Phil's own quick implementer did round 1 of the same task in spi
 4. **Pi reports usage and cost itself** on every assistant message (`input`, `output`, `cacheRead`, `cacheWrite`, `reasoning`, and a `cost` breakdown). That gives two sources for a run's cost: the agent's own report and a count in the outbound handler. The handler count works for any agent, so it should be the budget's source of truth.
 5. **Detached launch plus an exit file is the right shape.** The bridge call returns at once, so a long agent run never holds an HTTP request open, and a crashed or killed run is visible as a missing exit file.
 6. **Resume is likely but not proven.** Round 2 used `--continue` and did the follow-up correctly. Its input tokens per call rose about 18%, which fits the round-1 conversation being carried over. The spike didn't record session IDs, so whether the same session continued isn't confirmed. Pi's session files live under `~/.pi/agent/sessions/<cwd>/`, which is on the sandbox's ephemeral disk: a sandbox restart loses them unless they're backed up.
-7. **No prompt caching through OpenRouter.** Pi reported zero cache reads and writes on both rounds, so every call paid full input price. That matters for long runs. Check whether Pi or OpenRouter needs a setting for Anthropic caching (spike 3).
+7. **No prompt caching on this run, but the cause was the model, not the path.** Pi reported zero cache reads and writes. Spike 3 found why: Claude Haiku 4.5 only caches prompts of 4,096 tokens or more, and each of Pi's calls was about 2,400. Pi does add `cache_control` by default. On Claude Haiku 5.5 (minimum 512 tokens), the same run read most of its input from cache. Phil's own agent did cache in spike 1 (20.6k of its 26.2k input tokens were cache reads) because its prompt is over the minimum.
 8. **A Phil problem, not a Pi one: the `reviewer` breaks its evidence contract on Haiku.** It has no tools, and its self-check cited prose ("review diff field …") as commands, so `check_evidence` rejected it. Recording the commands Phil really ran (the check and `git diff HEAD`) in the reviewer's command log didn't stop Haiku from citing prose. The full engine has the same exposure. Either the reviewer needs a stronger model, or reviewers without tools should have their evidence claims checked differently.
 
 ### Still open for the product
@@ -163,3 +163,43 @@ Phil's round-2 review asked for changes, rightly: the scripted follow-up ("add R
 - What happens when the review asks for changes the ticket contradicts: Phil should stop and comment, not loop.
 - A test that model calls are refused outside a round, and per-item spend limits.
 - A graceful SIGTERM path. The spike tested the harder case of an abrupt destroy, but a host restart gives 15 minutes, which could be used to snapshot and checkpoint before exit.
+
+## Spike 3: AI Gateway, cost data and prompt caching
+
+Date: 2026-12-01. Status: **concluded.** The gateway works in the outbound-handler pattern, but its cost data is incomplete for agents that stream Anthropic-format calls. Caching works, and its absence in 1b was down to the model.
+
+### What was built
+
+- **Model calls through the gateway:** the Worker's shared OpenRouter forwarder rewrites `https://openrouter.ai/api/v1/...` to `https://gateway.ai.cloudflare.com/v1/{account}/default/openrouter/v1/...`. It adds `cf-aig-authorization` with a gateway token from Secrets Store, and `cf-aig-metadata` with `{item, from}`, where `from` is `phil` or `sandbox`. Neither container changes, and neither holds the gateway token. Setting `AI_GATEWAY_ID` to `""` switches back to calling OpenRouter directly.
+- **Reading the logs:** `GET /items/:item/gateway-logs` has the Worker read the gateway's logs with the same token and return the item's rows, so the token never leaves the Worker.
+- **Set up by hand,** to be replaced by Terraform (see the brief):
+  - the `default` gateway, created in the dashboard
+  - a Cloudflare API token with AI Gateway Read and Run, stored in Secrets Store as `ai-gateway-token`
+- **Security fix from the review of spike 2:** round tokens now expire on their own after 20 minutes, and both runners revoke them in a `finally` block, so an error or timeout can't leave sandbox model access open.
+
+### Results (run `gw-1`: Pi on Claude Haiku 5.5, Phil's reviewer on Claude Haiku 4.5, all through the gateway)
+
+| Calls | What the gateway logged |
+|---|---|
+| Phil's 4 reviewer calls (OpenRouter `/v1/chat/completions`, not streamed) | Tokens and cost **match Phil's own telemetry exactly**, for example 2,501 in, 603 out, $0.005516. Each row is tagged `{item: gw-1, from: phil}` |
+| Pi's 5 calls (OpenRouter `/v1/messages`, Anthropic format, streamed) | Logged and tagged `{item, from: sandbox}`, with status and duration, **but 0 tokens and $0 cost**. Pi's own report for the same calls: 11.2k cache reads, 1.9k cache writes, 14 fresh input tokens, $0.0006 |
+| Latency | No visible overhead: Pi's rounds took 9.2 s and 6.2 s through the gateway, against 6.2 s and 6.2 s direct (run `cache-1`). One run each, so that's noise-level evidence, not a measurement |
+
+### Findings
+
+1. **The gateway fits the pattern unchanged.** It's one URL rewrite and two headers in the Worker, for both Phil and the sandbox. Metadata per item works, so the gateway can be the per-ticket call log.
+2. **The gateway's cost data can't be the budget's source of truth.** It parsed usage for non-streamed OpenAI-format calls, but recorded zero for Pi's streamed Anthropic-format calls through OpenRouter. Other agents will stream too. Options for the product, roughly in order of preference:
+   - The Worker's forwarder reads usage from each response as it passes through (the final usage event of a stream, or the JSON body). This works for any agent, and the forwarder already sees every call.
+   - Look up the cost by generation ID with OpenRouter's API.
+   - Trust each agent's own report. This is the least preferred, since it depends on the agent.
+3. **Prompt caching works through the interception and the gateway.** The 1b result was the model's minimum: Claude Haiku 4.5 needs 4,096 tokens before it caches, and Pi's calls were about 2,400. Pi adds `cache_control` by default. On Claude Haiku 5.5 (512-token minimum) most of Pi's input came from cache: in round 1, 5.7k cache reads against 8 fresh input tokens.
+4. **Claude Haiku 5.5 is the right cheap model for workers.** Pi's two rounds cost $0.0006 with caching, against $0.026 on Haiku 4.5. That is 40 times cheaper, from both the lower price and the caching.
+5. **The gateway stores prompts and responses by default.** For the factory, that means client code in Cloudflare's logs. Decide per project whether to send `cf-aig-collect-log-payload: false`, which keeps tokens, cost and timing but drops the bodies.
+6. **Phil's `reviewer` broke its evidence contract on all four calls** on Haiku 4.5 this time: it cited `grep` commands it never ran. This is now the main blocker for Phil reviewing an external agent's work. Fix it before the product build, either with a stronger review model or a different evidence check for tool-less agents.
+
+### Still open for the product
+
+- Usage parsing in the forwarder, feeding the per-run and per-period budgets.
+- Whether to keep OpenRouter behind the gateway, or call providers directly through the gateway with stored keys (BYOK) and Unified Billing. That would remove one hop and one key, at the cost of OpenRouter's model range.
+- The log payload setting, and how long logs are kept.
+- Everything above set up through Terraform.

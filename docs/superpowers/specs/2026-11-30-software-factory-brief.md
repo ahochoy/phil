@@ -127,6 +127,11 @@ Alongside the factory that works real tickets, there is an **eval mode** for tes
 
 - **This instance has one user: Andrew.** There are no accounts, tenancy or billing for other people, and no one else runs work on this deployment.
 - **The project is open source and self-hostable.** It would be nice if anyone could clone the repo, connect their own Cloudflare account, and have their own factory running, the same way anyone can install command-line Phil from PyPI today. So the deploy story is part of the design: setup is reproducible from the repo, and any infrastructure the code depends on is declared in the repo rather than configured by hand. Promoting it publicly ("it's open source, set it up if you want to") comes later. It is a nice-to-have, not a goal of the first version.
+- **Requirement (2026-12-01): infrastructure as code from the start of development.** The deploy story is no longer only a nice-to-have:
+  - **Terraform is required.** It declares the whole Cloudflare setup: the AI Gateway, Secrets Store secrets, API tokens, Workers, Durable Objects, R2 and D1. Its files double as the setup documentation for anyone deploying to their own account.
+  - **Docker is used where it fits.** It's there already, for the Container images of Phil and the code sandbox.
+  - Secret values stay out of the repo and out of Terraform state where possible. Terraform creates the slots, and the operator supplies the values.
+  - The phase 0 spikes were set up by hand, with wrangler and the dashboard. That doesn't carry over to the product.
 
 ## Budgets
 

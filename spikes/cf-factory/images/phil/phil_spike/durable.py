@@ -127,21 +127,24 @@ def pi(state: RunState) -> RunState:
     number = state["round"]
     launches = 0
     began = time.monotonic()
-    while True:
-        # Checked before every look at Pi: a restarted sandbox has an empty disk, so restore first.
-        starts, recoveries = recover_if_restarted(state, f"pi round {number}")
-        state = {**state, "sandbox_starts": starts, "recoveries": recoveries}
-        status = pi_status(number)
-        if status == "exited":
-            break
-        if status == "absent":
-            launches += 1
-            launch_pi(number, state["message"], resume=number > 1)
-            log(f"pi round {number} launched (launch {launches})")
-        if time.monotonic() - began > ROUND_TIMEOUT_S:
-            raise TimeoutError(f"pi round {number} ran past {ROUND_TIMEOUT_S}s")
-        time.sleep(3)
-    bridge("/revoke", {})
+    try:
+        while True:
+            # Checked before every look at Pi: a restarted sandbox has an empty disk, so restore first.
+            starts, recoveries = recover_if_restarted(state, f"pi round {number}")
+            state = {**state, "sandbox_starts": starts, "recoveries": recoveries}
+            status = pi_status(number)
+            if status == "exited":
+                break
+            if status == "absent":
+                launches += 1
+                launch_pi(number, state["message"], resume=number > 1)
+                log(f"pi round {number} launched (launch {launches})")
+            if time.monotonic() - began > ROUND_TIMEOUT_S:
+                sh("pkill -f '[p]i --mode json' || true", 30)
+                raise TimeoutError(f"pi round {number} ran past {ROUND_TIMEOUT_S}s")
+            time.sleep(3)
+    finally:
+        bridge("/revoke", {})  # on every exit path; the token also expires on its own
     summary = read_pi(number)
     summary["launches"] = launches
     log(f"pi round {number} exited: {summary['stop_reasons']} session {summary['session_id']}")

@@ -13,6 +13,7 @@ import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 
 const REPO = "/workspace/repo";
 const INACTIVITY_MS = 30 * 60 * 1_000;
+const ROUND_TOKEN_TTL_MS = 20 * 60 * 1_000; // longer than a Pi round's 15-minute timeout
 const WATCH_MS = 15 * 1_000; // how often PhilRunner checks that Phil's container is still up
 const ITEM_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const SANDBOX_HOSTS = ["github.com", "codeload.github.com"];
@@ -29,6 +30,9 @@ interface Env {
   PHIL: DurableObjectNamespace<PhilRunner>;
   CODE_SANDBOX: DurableObjectNamespace<CodeSandbox>;
   OPENROUTER_KEY: SecretsStoreSecret;
+  AI_GATEWAY_TOKEN: SecretsStoreSecret;
+  ACCOUNT_ID: string;
+  AI_GATEWAY_ID: string; // empty: call OpenRouter directly
   SPIKE_TOKEN: string;
 }
 
@@ -58,7 +62,7 @@ export class PhilOutbound extends WorkerEntrypoint<Env, { item: string }> {
     const url = new URL(request.url);
     if (url.hostname === "sandbox.internal") return this.#bridge(url.pathname, request);
     if (url.hostname === "state.internal") return this.#state(url.pathname, request);
-    if (isOpenRouter(url)) return forwardToOpenRouter(this.env, request, "phil");
+    if (isOpenRouter(url)) return forwardToOpenRouter(this.env, request, "phil", this.ctx.props.item);
     console.log({ event: "phil.outbound.denied", host: url.hostname });
     return new Response(`${url.hostname} is not allowed\n`, { status: 403 });
   }
@@ -111,7 +115,7 @@ export class SandboxOutbound extends WorkerEntrypoint<Env, { item: string }> {
         console.log({ event: "sandbox.model.denied", reason: "no round token" });
         return new Response("no model access outside a round\n", { status: 403 });
       }
-      return forwardToOpenRouter(this.env, request, "sandbox");
+      return forwardToOpenRouter(this.env, request, "sandbox", this.ctx.props.item);
     }
     console.log({ event: "sandbox.outbound.denied", host });
     return new Response(`${host} is not allowed\n`, { status: 403 });
@@ -222,9 +226,10 @@ export class CodeSandbox extends DurableObject<Env> {
     return { restored: true, ...(this.ctx.storage.kv.get("snapshot-meta") as object), ms: Date.now() - began };
   }
 
+  // A round token also expires on its own, so a crashed or stuck run can't leave model access open.
   async grant(): Promise<string> {
     const token = `round-${crypto.randomUUID()}`;
-    this.ctx.storage.kv.put("round-token", token);
+    this.ctx.storage.kv.put("round-token", { token, expires: Date.now() + ROUND_TOKEN_TTL_MS });
     return token;
   }
 
@@ -234,7 +239,9 @@ export class CodeSandbox extends DurableObject<Env> {
   }
 
   async currentToken(): Promise<string | undefined> {
-    return this.ctx.storage.kv.get<string>("round-token");
+    const grant = this.ctx.storage.kv.get<{ token: string; expires: number }>("round-token");
+    if (grant === undefined || Date.now() > grant.expires) return undefined;
+    return grant.token;
   }
 
   async kill(): Promise<void> {
@@ -386,10 +393,11 @@ export default {
     if (!env.SPIKE_TOKEN || request.headers.get("authorization") !== `Bearer ${env.SPIKE_TOKEN}`) {
       return new Response("unauthorized\n", { status: 401 });
     }
-    const match = /^\/items\/([^/]+)(\/run|\/status|\/kill\/phil|\/kill\/sandbox)?$/.exec(new URL(request.url).pathname);
+    const match = /^\/items\/([^/]+)(\/run|\/status|\/kill\/phil|\/kill\/sandbox|\/gateway-logs)?$/.exec(new URL(request.url).pathname);
     if (match === null || !ITEM_PATTERN.test(match[1])) return new Response("not found\n", { status: 404 });
     const [, item, action] = match;
     const phil = env.PHIL.getByName(item);
+    if (action === "/gateway-logs" && request.method === "GET") return gatewayLogs(env, item);
     // Chaos for spike 2: kill one container without touching any Durable Object's storage.
     if (action === "/kill/phil" && request.method === "POST") {
       await phil.kill();
@@ -416,15 +424,50 @@ function isOpenRouter(url: URL): boolean {
   return url.hostname === "openrouter.ai" && url.protocol === "https:" && url.pathname.startsWith("/api/v1/");
 }
 
-// Adds the real key from Secrets Store. Logs only whether a key was found and the call's outcome.
-async function forwardToOpenRouter(env: Env, request: Request, from: "phil" | "sandbox"): Promise<Response> {
+// Adds the real key from Secrets Store, and (spike 3) sends the call through AI Gateway, tagged with
+// the item and who made it, so the gateway's logs give cost per ticket. Logs never include a key.
+async function forwardToOpenRouter(env: Env, request: Request, from: "phil" | "sandbox", item: string): Promise<Response> {
   const key = await env.OPENROUTER_KEY.get();
   const headers = new Headers(request.headers);
   headers.delete("x-api-key");
   headers.set("Authorization", `Bearer ${key}`);
-  const response = await fetch(new Request(request, { headers }));
-  console.log({ event: "model.call", from, path: new URL(request.url).pathname, keyLength: key.length, status: response.status });
+  const original = new URL(request.url);
+  let target = original.toString();
+  if (env.AI_GATEWAY_ID) {
+    // https://openrouter.ai/api/v1/... -> https://gateway.ai.cloudflare.com/v1/{account}/{gateway}/openrouter/v1/...
+    target = `${gatewayBase(env)}/openrouter${original.pathname.replace(/^\/api/, "")}${original.search}`;
+    headers.set("cf-aig-authorization", `Bearer ${await env.AI_GATEWAY_TOKEN.get()}`);
+    headers.set("cf-aig-metadata", JSON.stringify({ item, from }));
+  }
+  const began = Date.now();
+  const response = await fetch(new Request(target, { method: request.method, headers, body: request.body }));
+  console.log({
+    event: "model.call", from, item, path: original.pathname, via: env.AI_GATEWAY_ID ? "gateway" : "direct",
+    status: response.status, ms_to_headers: Date.now() - began, gateway_log: response.headers.get("cf-aig-log-id"),
+  });
   return response;
+}
+
+function gatewayBase(env: Env): string {
+  return `https://gateway.ai.cloudflare.com/v1/${env.ACCOUNT_ID}/${env.AI_GATEWAY_ID}`;
+}
+
+// The gateway's own record of an item's model calls: tokens, cost, cache and latency per call.
+async function gatewayLogs(env: Env, item: string): Promise<Response> {
+  const url = `https://api.cloudflare.com/client/v4/accounts/${env.ACCOUNT_ID}/ai-gateway/gateways/${env.AI_GATEWAY_ID}/logs?per_page=50&order_by=created_at&order_by_direction=desc`;
+  const answer = await fetch(url, { headers: { Authorization: `Bearer ${await env.AI_GATEWAY_TOKEN.get()}` } });
+  if (!answer.ok) return new Response(`gateway logs: ${answer.status} ${await answer.text()}\n`, { status: 502 });
+  const body = (await answer.json()) as { result: Record<string, any>[] };
+  const rows = body.result.filter((row) => JSON.stringify(row.metadata ?? "").includes(`"item":"${item}"`) || JSON.stringify(row.metadata ?? "").includes(`\\"item\\":\\"${item}\\"`));
+  return Response.json({
+    count: rows.length,
+    rows: rows.map((row) => ({
+      at: row.created_at, model: row.model, provider: row.provider, path: row.path, status: row.status_code,
+      tokens_in: row.tokens_in, tokens_out: row.tokens_out, cost: row.cost, cached: row.cached,
+      duration_ms: row.duration, metadata: row.metadata,
+    })),
+    sample_keys: body.result[0] ? Object.keys(body.result[0]) : [],
+  });
 }
 
 function bearer(header: string | null): string | undefined {
