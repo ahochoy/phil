@@ -75,21 +75,47 @@ export function truncate(text: string, budgetChars: number): string {
   return `${text.slice(0, cut)}\n…(truncated: ${text.length - cut} more characters)`;
 }
 
-// A comment cut at the budget's edge is kept (its start, with a marker) only when this much of it fits.
+// A trusted comment cut at the budget's edge is kept (its start) only when this much of it fits.
 const MIN_PARTIAL_COMMENT_CHARS = 500;
+// Each outside contributor's comment is cut to this, so they can't crowd out each other.
+const UNTRUSTED_COMMENT_CHARS = 2_000;
 
-function commentHeader(c: TicketComment): string {
-  const who = c.trusted ? c.author.id : `an outside contributor (not authoritative): ${c.author.id}`;
-  return `--- Comment by ${who}${c.author.isBot ? " (a bot)" : ""} at ${c.createdAt}`;
+/** Cuts a body to `max` characters, without splitting a surrogate pair. Returns the kept text and how much was cut. */
+function cut(body: string, max: number): { body: string; truncated: number } {
+  if (body.length <= max) return { body, truncated: 0 };
+  let end = Math.max(0, max);
+  const last = body.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return { body: body.slice(0, end), truncated: body.length - end };
 }
+
+// One comment as one line of JSON. The body is a JSON string, so nothing in it (a forged header, a
+// fake marker, a closing brace or tag) can end the comment or start another: only the `trusted` field,
+// which Phil sets from the ticket system, says who wrote it.
+function commentLine(c: TicketComment, body: string, truncated: number): string {
+  return JSON.stringify({
+    trusted: c.trusted,
+    from: c.trusted ? "the ticket's people" : "an outside contributor (not authoritative)",
+    author: c.author.id,
+    ...(c.author.isBot ? { bot: true } : {}),
+    at: c.createdAt,
+    body,
+    ...(truncated > 0 ? { truncated } : {}),
+  });
+}
+
+const plural = (n: number, one: string, many: string) => (n === 1 ? one : many);
 
 // The ticket as the model reads it: title, description, then the comments oldest first, leaving out
 // Phil's own (by author, or by the comment IDs Phil posted). The parts are budgeted separately, so a
 // long description can't push out the latest replies, which usually hold the answers:
 // - the title in full;
 // - the description cut to half the budget, with its own marker;
-// - the rest filled with comments chosen newest first and shown oldest first, with a marker saying
-//   how many earlier ones were left out.
+// - the rest filled first with the ticket's people's comments, chosen newest first, then with outside
+//   contributors' comments (each cut to UNTRUSTED_COMMENT_CHARS), newest first, so outsiders can't
+//   crowd out the people who decide;
+// - the chosen comments shown oldest first, one JSON object per line, with markers saying how many
+//   were left out.
 // The total stays within the budget plus the markers.
 export function ticketText(
   ticket: Ticket,
@@ -102,28 +128,65 @@ export function ticketText(
   const comments = ticket.comments.filter((c) => !philAuthorIds?.has(c.author.id) && !philCommentIds?.has(c.id));
   if (comments.length === 0) return head;
 
-  const heading = "\n\nComments, oldest first:";
+  const heading = "\n\nComments, oldest first, one JSON object per line:";
   let remaining = budgetChars - head.length - heading.length;
-  const blocks: string[] = [];
-  let i = comments.length - 1;
-  for (; i >= 0; i--) {
-    const header = commentHeader(comments[i]);
-    const block = `\n\n${header}\n${comments[i].body}`;
-    if (block.length <= remaining) {
-      blocks.unshift(block);
-      remaining -= block.length;
+  const chosen = new Map<number, string>();
+
+  // The ticket's people, newest first, until one doesn't fit (its start is kept if enough fits).
+  let trustedOmitted = 0;
+  const trusted = comments.flatMap((c, index) => (c.trusted ? [index] : [])).reverse();
+  for (let k = 0; k < trusted.length; k++) {
+    const c = comments[trusted[k]];
+    const line = `\n${commentLine(c, c.body, 0)}`;
+    if (line.length <= remaining) {
+      chosen.set(trusted[k], line);
+      remaining -= line.length;
       continue;
     }
-    const room = remaining - header.length - 3;
+    const overhead = line.length - JSON.stringify(c.body).length + 2 + 20; // the quotes, and room for "truncated"
+    const room = remaining - overhead;
     if (room >= MIN_PARTIAL_COMMENT_CHARS) {
-      blocks.unshift(`\n\n${header}\n${truncate(comments[i].body, room)}`);
-      i--;
+      // JSON escapes can lengthen the body, so cut until the line fits.
+      let max = room;
+      let partial = "";
+      do {
+        const kept = cut(c.body, max);
+        partial = `\n${commentLine(c, kept.body, kept.truncated)}`;
+        max = Math.floor(max * 0.9);
+      } while (partial.length > remaining && max >= MIN_PARTIAL_COMMENT_CHARS);
+      if (partial.length <= remaining) {
+        chosen.set(trusted[k], partial);
+        remaining -= partial.length;
+        k++;
+      }
     }
+    trustedOmitted = trusted.length - k;
     break;
   }
-  const omitted = i + 1;
-  const marker = omitted > 0 ? `\n…(${omitted} earlier comment${omitted === 1 ? "" : "s"} omitted)` : "";
-  return head + heading + marker + blocks.join("");
+
+  // Then outside contributors, newest first, each cut short, in whatever space is left.
+  let untrustedOmitted = 0;
+  for (let index = comments.length - 1; index >= 0; index--) {
+    const c = comments[index];
+    if (c.trusted) continue;
+    const kept = cut(c.body, UNTRUSTED_COMMENT_CHARS);
+    const line = `\n${commentLine(c, kept.body, kept.truncated)}`;
+    if (line.length <= remaining) {
+      chosen.set(index, line);
+      remaining -= line.length;
+    } else {
+      untrustedOmitted++;
+    }
+  }
+
+  const markers = [
+    trustedOmitted > 0 ? `\n…(${trustedOmitted} earlier ${plural(trustedOmitted, "comment", "comments")} omitted)` : "",
+    untrustedOmitted > 0
+      ? `\n…(${untrustedOmitted} outside ${plural(untrustedOmitted, "contributor's comment", "contributors' comments")} omitted)`
+      : "",
+  ].join("");
+  const lines = [...chosen.entries()].sort(([a], [b]) => a - b).map(([, line]) => line);
+  return head + heading + markers + lines.join("");
 }
 
 export function contextText(ctx: ProjectContext): string {

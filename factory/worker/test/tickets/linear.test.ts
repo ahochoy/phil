@@ -456,13 +456,37 @@ describe("linearAdapter", () => {
     const { impl } = makeFetch(() => ({ data: { issue: withComments } }));
     const ticket = await adapterFor(impl).getTicket(ISSUE);
     expect(ticket.state).toBe("closed");
-    // Linear comments are always trusted: only workspace members can comment.
+    // A bot actor's comment (an integration) is not one of the ticket's people.
     expect(ticket.comments).toEqual([
-      { id: "c1", author: { id: "bot-1", isBot: true }, body: "first", createdAt: "2026-12-01T00:00:00Z", trusted: true },
+      { id: "c1", author: { id: "bot-1", isBot: true }, body: "first", createdAt: "2026-12-01T00:00:00Z", trusted: false },
     ]);
 
     const foreign = makeFetch(() => ({ data: { issue: issueNode(2, { team: { id: OTHER_TEAM } }) } }));
     await expect(adapterFor(foreign.impl).getTicket(ISSUE)).rejects.toThrow(/not found/);
+  });
+
+  test("a Linear comment is trusted only from a workspace user who is not a guest", async () => {
+    const at = "2026-12-01T00:00:00Z";
+    const withComments = issueNode(1, {
+      comments: {
+        nodes: [
+          { id: "member", body: "m", createdAt: at, user: { id: "u1", guest: false }, botActor: null },
+          { id: "guest", body: "g", createdAt: at, user: { id: "u2", guest: true }, botActor: null },
+          { id: "integration", body: "i", createdAt: at, user: null, botActor: { id: "bot-1" } },
+          // A comment synced from outside Linear (Slack, a support tool) has no user.
+          { id: "synced", body: "s", createdAt: at, user: null, botActor: null, externalUser: { id: "ext-1" } },
+        ],
+      },
+    });
+    const { calls, impl } = makeFetch(() => ({ data: { issue: withComments } }));
+    const ticket = await adapterFor(impl).getTicket(ISSUE);
+    expect(Object.fromEntries(ticket.comments.map((c) => [c.id, c.trusted]))).toEqual({
+      member: true,
+      guest: false,
+      integration: false,
+      synced: false,
+    });
+    expect(gqlCalls(calls)[0].json!.query).toContain("user { id guest }");
   });
 
   test("createTicket sends issueCreate with the phil label, creating the label if it is missing", async () => {

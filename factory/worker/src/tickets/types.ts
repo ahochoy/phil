@@ -6,7 +6,8 @@ export type TicketComment = {
   body: string;
   createdAt: string;
   // Whether the author is one of the ticket's people. GitHub: the comment's author_association is
-  // OWNER, MEMBER or COLLABORATOR. Linear: always, since only workspace members comment. An untrusted
+  // OWNER, MEMBER or COLLABORATOR. Linear: a workspace user who isn't a guest (not a bot actor or a
+  // comment synced from outside). An untrusted
   // comment is shown to the model as not authoritative (judge.ts, ticketText).
   trusted: boolean;
 };

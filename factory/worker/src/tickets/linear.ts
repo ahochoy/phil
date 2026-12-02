@@ -291,11 +291,14 @@ type GqlIssue = {
   team?: { id: string } | null;
   project?: { id: string } | null;
   creator?: { name?: string | null; displayName?: string | null } | null;
-  comments?: { nodes: Array<{ id: string; body: string; createdAt: string; user?: { id: string } | null; botActor?: { id: string } | null }> };
+  comments?: {
+    nodes: Array<{ id: string; body: string; createdAt: string; user?: { id: string; guest?: boolean } | null; botActor?: { id: string } | null }>;
+  };
 };
 
 const ISSUE_FIELDS = `id identifier title description url state { type } labels { nodes { name } } team { id } project { id } creator { name displayName }`;
-const COMMENT_FIELDS = `comments(first: 100) { nodes { id body createdAt user { id } botActor { id } } }`;
+// User.guest (Boolean!): a guest is limited to some teams and isn't one of the workspace's people.
+const COMMENT_FIELDS = `comments(first: 100) { nodes { id body createdAt user { id guest } botActor { id } } }`;
 
 function issueId(externalId: string): string {
   if (!UUID.test(externalId)) throw new Error("invalid issue id");
@@ -349,8 +352,9 @@ export function linearAdapter(
     author: { id: c.user?.id ?? c.botActor?.id ?? "", isBot: !c.user },
     body: c.body,
     createdAt: c.createdAt,
-    // Only members of the workspace can comment on its issues.
-    trusted: true,
+    // Only a workspace user who isn't a guest. A comment from a bot actor (an integration) or synced
+    // from outside Linear (no user) is not one of the ticket's people.
+    trusted: c.user?.guest === false,
   });
 
   const toTicket = (issue: GqlIssue): Ticket => ({
