@@ -8,6 +8,7 @@ import { clearLinearTokenCache } from "../src/tickets/linear";
 import issuesLabeled from "./fixtures/github/issues_labeled.json";
 import pullRequestOpened from "./fixtures/github/pull_request_opened.json";
 import commentPlain from "./fixtures/linear/comment_plain.json";
+import issueCreatedWithPhil from "./fixtures/linear/issue_created_with_phil.json";
 import { mockFetch } from "./support/access";
 
 // Test-only secrets, generated here; the Worker reads them through its Secrets Store bindings.
@@ -214,6 +215,28 @@ describe("webhook routes", () => {
     expect(sent.query).not.toContain(ISSUE);
     expect(await unroutedFor(team)).toEqual([]);
     expect(project.sourceKind).toBe("linear");
+  });
+
+  test("a Linear Issue created with the phil label enters intake; one Phil created is ignored", async () => {
+    const team = crypto.randomUUID();
+    const project = await seedProject("linear", team);
+    const created = (actorId: string) => ({
+      ...issueCreatedWithPhil,
+      actor: { ...issueCreatedWithPhil.actor, id: actorId },
+      data: { ...issueCreatedWithPhil.data, teamId: team, projectId: null, creatorId: actorId },
+    });
+
+    // Phil's own createTicket (from chat): the loop guard drops it, though the delivery is recorded.
+    const philDelivery = crypto.randomUUID();
+    const appUser = (env as unknown as { LINEAR_APP_USER_ID: string }).LINEAR_APP_USER_ID;
+    expect((await linear(created(appUser), { delivery: philDelivery })).status).toBe(202);
+    await eventually(() => delivered(philDelivery), (row) => row !== null);
+    expect(await listItems(db, project.id)).toEqual([]);
+
+    // A person creates one with the label: a new item at `checking`.
+    expect((await linear(created(issueCreatedWithPhil.actor.id))).status).toBe(202);
+    const items = await eventually(() => listItems(db, project.id), (found) => found.length === 1);
+    expect(items[0]).toMatchObject({ externalId: ISSUE, externalKey: "ENG-123", state: "checking" });
   });
 
   test("a Linear comment in a covered Linear project routes to that project, not its team's", async () => {

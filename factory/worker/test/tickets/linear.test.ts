@@ -7,6 +7,7 @@ import commentMention from "../fixtures/linear/comment_mention.json";
 import commentMentionById from "../fixtures/linear/comment_mention_by_id.json";
 import commentPlain from "../fixtures/linear/comment_plain.json";
 import issueClosed from "../fixtures/linear/issue_closed.json";
+import issueCreatedWithPhil from "../fixtures/linear/issue_created_with_phil.json";
 import issueDescriptionEdited from "../fixtures/linear/issue_description_edited.json";
 import issueLabelAdded from "../fixtures/linear/issue_label_added.json";
 import issueLabelRemoved from "../fixtures/linear/issue_label_removed.json";
@@ -165,6 +166,46 @@ describe("parseLinearWebhook", () => {
     expect(event?.kind).toBe("labeled");
     expect(event?.label).toBe("phil");
     expect(event?.source.ref).toBe(PROJECT);
+  });
+
+  test("an Issue created with the phil label is labeled phil, from a trusted person", async () => {
+    const event = await parseLinearWebhook(await webhook(issueCreatedWithPhil), SECRET, APP_USER);
+    expect(event).toEqual({
+      deliveryId: "delivery-1",
+      kind: "labeled",
+      label: "phil",
+      source: { kind: "linear", ref: PROJECT, parentRef: TEAM },
+      ticket: {
+        externalId: ISSUE,
+        externalKey: "ENG-123",
+        url: "https://linear.app/acme/issue/ENG-123/crash-on-empty-input",
+        title: "Crash on empty input",
+      },
+      actor: { id: "55555555-5555-4555-8555-555555555555", isBot: false, isPhil: false, trusted: true },
+    });
+  });
+
+  test("an Issue created without the phil label, or already closed, is ignored", async () => {
+    const BUG_ID = "77777777-7777-4777-8777-777777777777";
+    const unlabelled = {
+      ...issueCreatedWithPhil,
+      data: { ...issueCreatedWithPhil.data, labelIds: [BUG_ID], labels: [{ id: BUG_ID, name: "bug" }] },
+    };
+    expect(await parseLinearWebhook(await webhook(unlabelled), SECRET, APP_USER)).toBeNull();
+    const closed = { ...issueCreatedWithPhil, data: { ...issueCreatedWithPhil.data, state: { type: "completed" } } };
+    expect(await parseLinearWebhook(await webhook(closed), SECRET, APP_USER)).toBeNull();
+  });
+
+  test("Phil's own createTicket (an Issue created by the app user) is recognised as Phil", async () => {
+    const byActor = { ...issueCreatedWithPhil, actor: { id: APP_USER, type: "user" } };
+    expect((await parseLinearWebhook(await webhook(byActor), SECRET, APP_USER))?.actor.isPhil).toBe(true);
+    // Even when the actor is reported differently (an OAuth app), the creator is the app user.
+    const byCreator = {
+      ...issueCreatedWithPhil,
+      actor: { id: "oauth-client-1", type: "OauthClient" },
+      data: { ...issueCreatedWithPhil.data, creatorId: APP_USER },
+    };
+    expect((await parseLinearWebhook(await webhook(byCreator), SECRET, APP_USER))?.actor.isPhil).toBe(true);
   });
 
   test("removing phil is unlabeled with label phil", async () => {

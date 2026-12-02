@@ -111,8 +111,12 @@ export async function parseLinearWebhook(
   const actor = {
     id: payload.actor?.id ?? "",
     isBot: actorType !== undefined && actorType !== "user",
-    // For comments, data.userId also identifies the author, so Phil's own comments are caught even if actor is odd.
-    isPhil: payload.actor?.id === appUserId || (payload.type === "Comment" && payload.data?.userId === appUserId),
+    // For comments, data.userId also identifies the author, and for a new issue data.creatorId its
+    // creator, so Phil's own comments and tickets (createTicket, from chat) are caught even if actor is odd.
+    isPhil:
+      payload.actor?.id === appUserId ||
+      (payload.type === "Comment" && payload.data?.userId === appUserId) ||
+      (payload.type === "Issue" && payload.action === "create" && payload.data?.creatorId === appUserId),
     // Only members of the workspace can comment on or edit its issues.
     trusted: true,
   };
@@ -152,7 +156,7 @@ export async function parseLinearWebhook(
     };
   }
 
-  if (payload.type === "Issue" && payload.action === "update") {
+  if (payload.type === "Issue" && (payload.action === "update" || payload.action === "create")) {
     const issue = data as unknown as WebhookIssue;
     const from = payload.updatedFrom ?? {};
     const teamId = issue.teamId ?? issue.team?.id;
@@ -164,6 +168,13 @@ export async function parseLinearWebhook(
       ticket: { externalId: issue.id, externalKey: issue.identifier ?? "", url: issue.url ?? "", title: issue.title ?? "" },
       actor,
     };
+
+    // A new issue that already carries phil is picked up like one labelled later. A closed one isn't.
+    if (payload.action === "create") {
+      const hasPhil = (issue.labels ?? []).some((l) => l.name?.toLowerCase() === "phil");
+      const closed = CLOSED_TYPES.has(issue.state?.type ?? "");
+      return hasPhil && !closed ? { ...base, kind: "labeled", label: "phil" } : null;
+    }
 
     // Priority when one update changes several things: closed/reopened > labeled/unlabeled (phil only) > edited.
     if ("stateId" in from) {
