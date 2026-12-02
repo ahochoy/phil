@@ -430,6 +430,9 @@ async function forwardToOpenRouter(env: Env, request: Request, from: "phil" | "s
   const key = await env.OPENROUTER_KEY.get();
   const headers = new Headers(request.headers);
   headers.delete("x-api-key");
+  // Gateway controls belong to the Worker alone: a container must not set its own cost, metadata,
+  // caching or logging (cf-aig-custom-cost, cf-aig-collect-log-payload...).
+  for (const name of [...headers.keys()]) if (name.toLowerCase().startsWith("cf-")) headers.delete(name);
   headers.set("Authorization", `Bearer ${key}`);
   const original = new URL(request.url);
   let target = original.toString();
