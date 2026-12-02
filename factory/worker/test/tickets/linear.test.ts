@@ -1,0 +1,389 @@
+import { beforeEach, describe, expect, test } from "vitest";
+import type { Env } from "../../src/env";
+import { clearLinearTokenCache, linearAccessToken, linearAdapter, parseLinearWebhook } from "../../src/tickets/linear";
+import { BadSignatureError } from "../../src/tickets/types";
+import commentByApp from "../fixtures/linear/comment_by_app.json";
+import commentMention from "../fixtures/linear/comment_mention.json";
+import commentMentionById from "../fixtures/linear/comment_mention_by_id.json";
+import commentPlain from "../fixtures/linear/comment_plain.json";
+import issueClosed from "../fixtures/linear/issue_closed.json";
+import issueDescriptionEdited from "../fixtures/linear/issue_description_edited.json";
+import issueLabelAdded from "../fixtures/linear/issue_label_added.json";
+import issueLabelRemoved from "../fixtures/linear/issue_label_removed.json";
+import issueReopened from "../fixtures/linear/issue_reopened.json";
+
+const SECRET = "test-linear-secret";
+const APP_USER = "44444444-4444-4444-8444-444444444444";
+const TEAM = "11111111-1111-4111-8111-111111111111";
+const PROJECT = "22222222-2222-4222-8222-222222222222";
+const ISSUE = "33333333-3333-4333-8333-333333333333";
+const OTHER_TEAM = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+
+const hex = (buf: ArrayBuffer) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+async function sign(body: string, secret = SECRET): Promise<string> {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return hex(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(body)));
+}
+
+async function webhook(
+  payload: Record<string, unknown>,
+  opts: { signature?: string; delivery?: string | null; timestamp?: number } = {},
+): Promise<Request> {
+  const body = JSON.stringify({ ...payload, webhookTimestamp: opts.timestamp ?? Date.now() });
+  const headers: Record<string, string> = { "Linear-Signature": opts.signature ?? (await sign(body)) };
+  if (opts.delivery !== null) headers["Linear-Delivery"] = opts.delivery ?? "delivery-1";
+  return new Request("https://factory.test/webhooks/linear", { method: "POST", headers, body });
+}
+
+describe("parseLinearWebhook", () => {
+  test("a bad Linear-Signature throws BadSignatureError", async () => {
+    const request = await webhook(issueClosed, { signature: await sign("something else") });
+    await expect(parseLinearWebhook(request, SECRET, APP_USER)).rejects.toBeInstanceOf(BadSignatureError);
+  });
+
+  test("a missing or non-hex signature throws BadSignatureError", async () => {
+    const body = JSON.stringify({ ...issueClosed, webhookTimestamp: Date.now() });
+    const missing = new Request("https://factory.test/w", { method: "POST", headers: { "Linear-Delivery": "d" }, body });
+    await expect(parseLinearWebhook(missing, SECRET, APP_USER)).rejects.toBeInstanceOf(BadSignatureError);
+    const junk = await webhook(issueClosed, { signature: "not-hex" });
+    await expect(parseLinearWebhook(junk, SECRET, APP_USER)).rejects.toBeInstanceOf(BadSignatureError);
+  });
+
+  test("a webhook older than 60 seconds (webhookTimestamp) is rejected", async () => {
+    const stale = await webhook(issueClosed, { timestamp: Date.now() - 61_000 });
+    await expect(parseLinearWebhook(stale, SECRET, APP_USER)).rejects.toBeInstanceOf(BadSignatureError);
+    const future = await webhook(issueClosed, { timestamp: Date.now() + 61_000 });
+    await expect(parseLinearWebhook(future, SECRET, APP_USER)).rejects.toBeInstanceOf(BadSignatureError);
+    const fresh = await webhook(issueClosed, { timestamp: Date.now() - 30_000 });
+    await expect(parseLinearWebhook(fresh, SECRET, APP_USER)).resolves.not.toBeNull();
+  });
+
+  test("a missing Linear-Delivery header throws BadSignatureError", async () => {
+    const request = await webhook(issueClosed, { delivery: null });
+    await expect(parseLinearWebhook(request, SECRET, APP_USER)).rejects.toBeInstanceOf(BadSignatureError);
+  });
+
+  test("Comment create with @phil is a mention", async () => {
+    const event = await parseLinearWebhook(await webhook(commentMention), SECRET, APP_USER);
+    expect(event).toEqual({
+      deliveryId: "delivery-1",
+      kind: "mention",
+      source: { kind: "linear", ref: PROJECT, parentRef: TEAM },
+      ticket: {
+        externalId: ISSUE,
+        externalKey: "ENG-123",
+        url: "https://linear.app/acme/issue/ENG-123/crash-on-empty-input",
+        title: "Crash on empty input",
+      },
+      actor: { id: "55555555-5555-4555-8555-555555555555", isBot: false, isPhil: false },
+      commentId: "88888888-8888-4888-8888-888888888801",
+      commentBody: "@phil please take a look at this",
+    });
+  });
+
+  test("a mention of the app user by id in bodyData is a mention", async () => {
+    const event = await parseLinearWebhook(await webhook(commentMentionById), SECRET, APP_USER);
+    expect(event?.kind).toBe("mention");
+  });
+
+  test("a comment without a mention is commented, and source.ref falls back to the team", async () => {
+    const event = await parseLinearWebhook(await webhook(commentPlain), SECRET, APP_USER);
+    expect(event?.kind).toBe("commented");
+    expect(event?.source).toEqual({ kind: "linear", ref: TEAM, parentRef: TEAM });
+  });
+
+  test("a comment by the app user has isPhil true, even when it contains @phil", async () => {
+    const event = await parseLinearWebhook(await webhook(commentByApp), SECRET, APP_USER);
+    expect(event?.actor).toEqual({ id: APP_USER, isBot: true, isPhil: true });
+    expect(event?.kind).toBe("mention");
+  });
+
+  test("IssueLabel added phil is labeled", async () => {
+    const event = await parseLinearWebhook(await webhook(issueLabelAdded), SECRET, APP_USER);
+    expect(event?.kind).toBe("labeled");
+    expect(event?.label).toBe("phil");
+    expect(event?.source.ref).toBe(PROJECT);
+  });
+
+  test("removing a label is unlabeled (its name is not in the payload)", async () => {
+    const event = await parseLinearWebhook(await webhook(issueLabelRemoved), SECRET, APP_USER);
+    expect(event?.kind).toBe("unlabeled");
+  });
+
+  test("adding a label other than phil returns null", async () => {
+    const other = { ...issueLabelAdded, data: { ...issueLabelAdded.data, labels: [{ id: "66666666-6666-4666-8666-666666666666", name: "feature" }] } };
+    expect(await parseLinearWebhook(await webhook(other), SECRET, APP_USER)).toBeNull();
+  });
+
+  test("Issue update to a completed or canceled state is closed", async () => {
+    const event = await parseLinearWebhook(await webhook(issueClosed), SECRET, APP_USER);
+    expect(event?.kind).toBe("closed");
+    const canceled = { ...issueClosed, data: { ...issueClosed.data, state: { ...issueClosed.data.state, type: "canceled" } } };
+    expect((await parseLinearWebhook(await webhook(canceled), SECRET, APP_USER))?.kind).toBe("closed");
+  });
+
+  test("Issue update from a closed state back to an open one is reopened", async () => {
+    const event = await parseLinearWebhook(await webhook(issueReopened), SECRET, APP_USER);
+    expect(event?.kind).toBe("reopened");
+  });
+
+  test("a description change is edited", async () => {
+    const event = await parseLinearWebhook(await webhook(issueDescriptionEdited), SECRET, APP_USER);
+    expect(event?.kind).toBe("edited");
+  });
+
+  test("a move between two open states, and other event types, return null", async () => {
+    const started = { ...issueClosed, data: { ...issueClosed.data, state: { type: "started" } }, updatedFrom: { stateId: "x" } };
+    expect(await parseLinearWebhook(await webhook(started), SECRET, APP_USER)).toBeNull();
+    expect(await parseLinearWebhook(await webhook({ ...issueClosed, type: "Project" }), SECRET, APP_USER)).toBeNull();
+    expect(await parseLinearWebhook(await webhook({ ...commentPlain, action: "update" }), SECRET, APP_USER)).toBeNull();
+  });
+
+  test("deliveryId comes from Linear-Delivery", async () => {
+    const event = await parseLinearWebhook(await webhook(issueClosed, { delivery: "abc-123" }), SECRET, APP_USER);
+    expect(event?.deliveryId).toBe("abc-123");
+  });
+});
+
+// --- Linear API ---
+
+type Call = { method: string; url: URL; headers: Headers; text: string; json: { query: string; variables: Record<string, any> } | undefined };
+
+function fakeEnv(): Env {
+  return {
+    LINEAR_CLIENT_ID: "client-id-1",
+    LINEAR_APP_USER_ID: APP_USER,
+    LINEAR_CLIENT_SECRET: { get: async () => "client-secret-1" },
+    LINEAR_WEBHOOK_SECRET: { get: async () => SECRET },
+  } as unknown as Env;
+}
+
+function makeFetch(handler: (call: Call) => unknown | undefined = () => undefined) {
+  const calls: Call[] = [];
+  const impl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init);
+    const text = new TextDecoder().decode(await request.arrayBuffer());
+    let json: Call["json"];
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = undefined;
+    }
+    const call: Call = { method: request.method, url: new URL(request.url), headers: request.headers, text, json };
+    calls.push(call);
+    const custom = handler(call);
+    if (custom instanceof Response) return custom;
+    return new Response(JSON.stringify(custom ?? { errors: [{ message: "unexpected" }] }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  return { calls, impl };
+}
+
+const gqlCalls = (calls: Call[]) => calls.filter((c) => c.url.pathname === "/graphql");
+const issueNode = (n: number, extra: Record<string, unknown> = {}) => ({
+  id: `00000000-0000-4000-8000-00000000000${n}`,
+  identifier: `ENG-${n}`,
+  title: `Issue ${n}`,
+  description: `Body ${n}`,
+  url: `https://linear.app/acme/issue/ENG-${n}`,
+  state: { type: "started" },
+  labels: { nodes: [{ name: "phil" }] },
+  team: { id: TEAM },
+  project: { id: PROJECT },
+  ...extra,
+});
+
+describe("linearAccessToken", () => {
+  beforeEach(() => clearLinearTokenCache());
+
+  test("requests an app-actor token with client credentials and caches it", async () => {
+    const { calls, impl } = makeFetch(() => ({ access_token: "lin_oauth_fake", token_type: "Bearer", expires_in: 2591999, scope: "read write" }));
+    expect(await linearAccessToken(fakeEnv(), impl)).toBe("lin_oauth_fake");
+    expect(await linearAccessToken(fakeEnv(), impl)).toBe("lin_oauth_fake");
+    expect(calls).toHaveLength(1);
+    expect(calls[0].method).toBe("POST");
+    expect(calls[0].url.href).toBe("https://api.linear.app/oauth/token");
+    expect(calls[0].headers.get("content-type")).toContain("application/x-www-form-urlencoded");
+    const form = new URLSearchParams(calls[0].text);
+    expect(form.get("grant_type")).toBe("client_credentials");
+    expect(form.get("client_id")).toBe("client-id-1");
+    expect(form.get("client_secret")).toBe("client-secret-1");
+    expect(form.get("scope")).toBe("read,write");
+  });
+
+  test("a token within a minute of expiry is refreshed", async () => {
+    let n = 0;
+    const { calls, impl } = makeFetch(() => ({ access_token: `tok_${++n}`, expires_in: 30 }));
+    await linearAccessToken(fakeEnv(), impl);
+    expect(await linearAccessToken(fakeEnv(), impl)).toBe("tok_2");
+    expect(calls).toHaveLength(2);
+  });
+
+  test("a failed token request throws with the status and no secrets", async () => {
+    const { impl } = makeFetch(() => new Response("client-secret-1 leaked", { status: 400 }));
+    const error = await linearAccessToken(fakeEnv(), impl).catch((e: Error) => e);
+    expect((error as Error).message).toMatch(/400/);
+    expect((error as Error).message).not.toContain("client-secret-1");
+  });
+});
+
+describe("linearAdapter", () => {
+  const adapterFor = (impl: typeof fetch, scope: { teamId: string; projectId?: string } = { teamId: TEAM, projectId: PROJECT }) =>
+    linearAdapter(fakeEnv(), "lin_oauth_fake", scope, impl);
+
+  test("postComment sends commentCreate with variables and returns the id", async () => {
+    const { calls, impl } = makeFetch(() => ({ data: { commentCreate: { success: true, comment: { id: "comment-1" } } } }));
+    const result = await adapterFor(impl).postComment(ISSUE, "hello \"world\" }");
+    expect(result).toEqual({ id: "comment-1" });
+    const call = gqlCalls(calls)[0];
+    expect(call.url.origin).toBe("https://api.linear.app");
+    expect(call.headers.get("authorization")).toBe("Bearer lin_oauth_fake");
+    expect(call.json!.query).toContain("commentCreate");
+    expect(call.json!.query).not.toContain("hello");
+    expect(call.json!.variables).toEqual({ input: { issueId: ISSUE, body: "hello \"world\" }" } });
+  });
+
+  test("searchTickets sends searchIssues filtered to the project and open states, with the term as a variable", async () => {
+    const { calls, impl } = makeFetch(() => ({ data: { searchIssues: { nodes: [issueNode(1)] } } }));
+    const tickets = await adapterFor(impl).searchTickets('login") { id } evil: issues(', { open: true, limit: 5 });
+    const call = gqlCalls(calls)[0];
+    expect(call.json!.query).toContain("searchIssues");
+    expect(call.json!.query).not.toContain("evil");
+    expect(call.json!.variables).toEqual({
+      term: 'login") { id } evil: issues(',
+      first: 5,
+      filter: { team: { id: { eq: TEAM } }, project: { id: { eq: PROJECT } }, state: { type: { nin: ["completed", "canceled"] } } },
+    });
+    expect(tickets[0]).toEqual({
+      externalId: "00000000-0000-4000-8000-000000000001",
+      externalKey: "ENG-1",
+      url: "https://linear.app/acme/issue/ENG-1",
+      title: "Issue 1",
+      body: "Body 1",
+      labels: ["phil"],
+      state: "open",
+      comments: [],
+    });
+  });
+
+  test("searchTickets with only a team omits the project filter", async () => {
+    const { calls, impl } = makeFetch(() => ({ data: { searchIssues: { nodes: [] } } }));
+    await adapterFor(impl, { teamId: TEAM }).searchTickets("x", { open: true, limit: 3 });
+    expect(gqlCalls(calls)[0].json!.variables.filter).toEqual({ team: { id: { eq: TEAM } }, state: { type: { nin: ["completed", "canceled"] } } });
+  });
+
+  test("searchTickets and recentOpenTickets drop issues from other teams or projects", async () => {
+    const nodes = [
+      issueNode(1),
+      issueNode(2, { team: { id: OTHER_TEAM } }),
+      issueNode(3, { project: { id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd" } }),
+      issueNode(4, { project: null }),
+    ];
+    const { impl } = makeFetch((c) => (c.json!.query.includes("searchIssues") ? { data: { searchIssues: { nodes } } } : { data: { issues: { nodes } } }));
+    const adapter = adapterFor(impl);
+    expect((await adapter.searchTickets("x", { open: true, limit: 10 })).map((t) => t.externalKey)).toEqual(["ENG-1"]);
+    expect((await adapter.recentOpenTickets(10)).map((t) => t.externalKey)).toEqual(["ENG-1"]);
+  });
+
+  test("recentOpenTickets queries issues ordered by update with the scope filter", async () => {
+    const { calls, impl } = makeFetch(() => ({ data: { issues: { nodes: [issueNode(1)] } } }));
+    await adapterFor(impl).recentOpenTickets(20);
+    const call = gqlCalls(calls)[0];
+    expect(call.json!.query).toContain("orderBy: updatedAt");
+    expect(call.json!.variables.first).toBe(20);
+    expect(call.json!.variables.filter.project).toEqual({ id: { eq: PROJECT } });
+  });
+
+  test("getTicket returns the issue with its comments, and rejects an out-of-scope issue", async () => {
+    const withComments = issueNode(1, {
+      state: { type: "completed" },
+      comments: { nodes: [{ id: "c1", body: "first", createdAt: "2026-12-01T00:00:00Z", user: null, botActor: { id: "bot-1" } }] },
+    });
+    const { impl } = makeFetch(() => ({ data: { issue: withComments } }));
+    const ticket = await adapterFor(impl).getTicket(ISSUE);
+    expect(ticket.state).toBe("closed");
+    expect(ticket.comments).toEqual([{ id: "c1", author: { id: "bot-1", isBot: true }, body: "first", createdAt: "2026-12-01T00:00:00Z" }]);
+
+    const foreign = makeFetch(() => ({ data: { issue: issueNode(2, { team: { id: OTHER_TEAM } }) } }));
+    await expect(adapterFor(foreign.impl).getTicket(ISSUE)).rejects.toThrow(/not found/);
+  });
+
+  test("createTicket sends issueCreate with the phil label, creating the label if it is missing", async () => {
+    const { calls, impl } = makeFetch((c) => {
+      const q = c.json!.query;
+      if (q.includes("labels(filter")) return { data: { team: { labels: { nodes: [] } } } };
+      if (q.includes("issueLabelCreate")) return { data: { issueLabelCreate: { success: true, issueLabel: { id: "label-new" } } } };
+      if (q.includes("issueCreate")) return { data: { issueCreate: { success: true, issue: issueNode(5) } } };
+      return undefined;
+    });
+    const ticket = await adapterFor(impl).createTicket({ title: "T", body: "B", labels: ["phil"] });
+    const gql = gqlCalls(calls);
+    expect(gql[1].json!.variables).toEqual({ input: { name: "phil", teamId: TEAM } });
+    expect(gql[2].json!.query).toContain("issueCreate");
+    expect(gql[2].json!.variables).toEqual({ input: { teamId: TEAM, projectId: PROJECT, title: "T", description: "B", labelIds: ["label-new"] } });
+    expect(ticket.externalKey).toBe("ENG-5");
+  });
+
+  test("createTicket reuses an existing phil label", async () => {
+    const { calls, impl } = makeFetch((c) => {
+      const q = c.json!.query;
+      if (q.includes("labels(filter")) return { data: { team: { labels: { nodes: [{ id: "label-old", name: "phil" }] } } } };
+      if (q.includes("issueCreate")) return { data: { issueCreate: { success: true, issue: issueNode(5) } } };
+      return undefined;
+    });
+    await adapterFor(impl, { teamId: TEAM }).createTicket({ title: "T", body: "B", labels: ["phil"] });
+    const gql = gqlCalls(calls);
+    expect(gql).toHaveLength(2);
+    expect(gql[1].json!.variables.input).toEqual({ teamId: TEAM, title: "T", description: "B", labelIds: ["label-old"] });
+  });
+
+  test("addLabel and removeLabel use issueAddLabel and issueRemoveLabel", async () => {
+    const { calls, impl } = makeFetch((c) => {
+      const q = c.json!.query;
+      if (q.includes("labels(filter")) return { data: { team: { labels: { nodes: [{ id: "label-old", name: "phil" }] } } } };
+      return { data: { ok: { success: true } } };
+    });
+    const adapter = adapterFor(impl);
+    await adapter.addLabel(ISSUE, "phil");
+    await adapter.removeLabel(ISSUE, "phil");
+    const mutations = gqlCalls(calls).filter((c) => c.json!.query.startsWith("mutation"));
+    expect(mutations[0].json!.query).toContain("issueAddLabel");
+    expect(mutations[0].json!.variables).toEqual({ id: ISSUE, labelId: "label-old" });
+    expect(mutations[1].json!.query).toContain("issueRemoveLabel");
+  });
+
+  test("removeLabel on a label that does not exist does nothing", async () => {
+    const { calls, impl } = makeFetch(() => ({ data: { team: { labels: { nodes: [] } } } }));
+    await expect(adapterFor(impl).removeLabel(ISSUE, "phil")).resolves.toBeUndefined();
+    expect(gqlCalls(calls)).toHaveLength(1);
+  });
+
+  test("a non-UUID externalId throws before any fetch", async () => {
+    const { calls, impl } = makeFetch();
+    const adapter = adapterFor(impl);
+    for (const bad of ["", "ENG-123", `${ISSUE}"`, "1/../../x", `${ISSUE}\n`]) {
+      await expect(adapter.getTicket(bad)).rejects.toThrow("invalid issue id");
+      await expect(adapter.postComment(bad, "x")).rejects.toThrow("invalid issue id");
+      await expect(adapter.addLabel(bad, "l")).rejects.toThrow("invalid issue id");
+      await expect(adapter.removeLabel(bad, "l")).rejects.toThrow("invalid issue id");
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  test("a non-UUID team or project throws at construction", () => {
+    expect(() => linearAdapter(fakeEnv(), "t", { teamId: "ENG" })).toThrow("invalid team id");
+    expect(() => linearAdapter(fakeEnv(), "t", { teamId: TEAM, projectId: "x" })).toThrow("invalid project id");
+  });
+
+  test("HTTP and GraphQL errors throw without echoing the response body or token", async () => {
+    const http = makeFetch(() => new Response("lin_oauth_fake secret body", { status: 401 }));
+    const httpError = await adapterFor(http.impl).postComment(ISSUE, "x").catch((e: Error) => e);
+    expect((httpError as Error).message).toMatch(/401/);
+    expect((httpError as Error).message).not.toContain("lin_oauth_fake");
+
+    const graphql = makeFetch(() => ({ errors: [{ message: "internal detail" }] }));
+    const gqlError = await adapterFor(graphql.impl).postComment(ISSUE, "x").catch((e: Error) => e);
+    expect((gqlError as Error).message).toMatch(/graphql error/);
+    expect((gqlError as Error).message).not.toContain("internal detail");
+  });
+});

@@ -15,6 +15,7 @@ interface AppEnv {
   AI_GATEWAY_ID: string;
   GITHUB_APP_ID: string;
   GITHUB_APP_SLUG: string;
+  LINEAR_CLIENT_ID: string;
   LINEAR_APP_USER_ID: string;
   ACCESS_TEAM_DOMAIN: string;
   ACCESS_AUD: string;

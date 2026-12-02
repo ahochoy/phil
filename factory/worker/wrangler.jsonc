@@ -25,6 +25,7 @@
     "AI_GATEWAY_ID": "default",
     "GITHUB_APP_ID": "",
     "GITHUB_APP_SLUG": "",
+    "LINEAR_CLIENT_ID": "",
     "LINEAR_APP_USER_ID": "",
     "ACCESS_TEAM_DOMAIN": "",
     "ACCESS_AUD": ""

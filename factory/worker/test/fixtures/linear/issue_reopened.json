@@ -1,0 +1,25 @@
+{
+  "action": "update",
+  "type": "Issue",
+  "actor": { "id": "55555555-5555-4555-8555-555555555555", "type": "user", "name": "Dana Dev", "email": "dana@example.com", "url": "https://linear.app/acme/profiles/dana" },
+  "data": {
+    "id": "33333333-3333-4333-8333-333333333333",
+    "identifier": "ENG-123",
+    "title": "Crash on empty input",
+    "description": "Crashes when the input is empty.",
+    "url": "https://linear.app/acme/issue/ENG-123/crash-on-empty-input",
+    "teamId": "11111111-1111-4111-8111-111111111111",
+    "projectId": null,
+    "stateId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1",
+    "state": { "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1", "name": "Todo", "type": "unstarted" },
+    "completedAt": null,
+    "canceledAt": null,
+    "labelIds": []
+  },
+  "updatedFrom": { "stateId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2", "completedAt": "2026-12-02T10:06:00.000Z", "updatedAt": "2026-12-02T10:06:00.000Z" },
+  "url": "https://linear.app/acme/issue/ENG-123/crash-on-empty-input",
+  "createdAt": "2026-12-02T10:07:00.000Z",
+  "organizationId": "99999999-9999-4999-8999-999999999999",
+  "webhookTimestamp": 0,
+  "webhookId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaabb"
+}

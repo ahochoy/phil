@@ -1,0 +1,29 @@
+{
+  "action": "create",
+  "type": "Comment",
+  "actor": { "id": "55555555-5555-4555-8555-555555555555", "type": "user", "name": "Dana Dev", "email": "dana@example.com", "url": "https://linear.app/acme/profiles/dana" },
+  "data": {
+    "id": "88888888-8888-4888-8888-888888888804",
+    "createdAt": "2026-12-02T10:03:00.000Z",
+    "updatedAt": "2026-12-02T10:03:00.000Z",
+    "archivedAt": null,
+    "body": "Phil please check this",
+    "bodyData": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"suggestion_userMentions\",\"attrs\":{\"id\":\"44444444-4444-4444-8444-444444444444\",\"label\":\"Phil\"}},{\"type\":\"text\",\"text\":\" please check this\"}]}]}",
+    "edited": false,
+    "issueId": "33333333-3333-4333-8333-333333333333",
+    "userId": "55555555-5555-4555-8555-555555555555",
+    "issue": {
+      "id": "33333333-3333-4333-8333-333333333333",
+      "title": "Crash on empty input",
+      "identifier": "ENG-123",
+      "url": "https://linear.app/acme/issue/ENG-123/crash-on-empty-input",
+      "teamId": "11111111-1111-4111-8111-111111111111",
+      "projectId": "22222222-2222-4222-8222-222222222222"
+    }
+  },
+  "url": "https://linear.app/acme/issue/ENG-123/crash-on-empty-input#comment-88888888-8888-4888-8888-888888888804",
+  "createdAt": "2026-12-02T10:03:00.000Z",
+  "organizationId": "99999999-9999-4999-8999-999999999999",
+  "webhookTimestamp": 0,
+  "webhookId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaad"
+}
