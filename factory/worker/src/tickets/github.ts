@@ -257,7 +257,7 @@ export function githubAdapter(env: Env, repo: string, fetchImpl: typeof fetch = 
 
   // Keep only issues that belong to this repo (search can return others) and are not pull requests.
   const withoutPullRequests = (issues: GhIssueFull[]) =>
-    issues.filter((i) => !i.pull_request && i.repository_url?.endsWith(`/repos/${repo}`)).map((i) => toTicket(i));
+    issues.filter((i) => !i.pull_request && i.repository_url?.toLowerCase().endsWith(`/repos/${repo}`.toLowerCase())).map((i) => toTicket(i));
 
   return {
     async getTicket(id) {

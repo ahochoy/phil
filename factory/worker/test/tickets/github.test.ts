@@ -346,6 +346,23 @@ describe("githubAdapter", () => {
     expect(tickets.map((t) => t.externalId)).toEqual(["1"]);
   });
 
+  test("search and recent keep issues whose repo name has capitals (repo is stored lowercase)", async () => {
+    const { pkcs8Pem } = await makeKey();
+    const capitalised = { repository_url: "https://api.github.com/repos/Acme/Widgets" };
+    const { impl } = makeFetch((c) =>
+      c.url.pathname === "/search/issues"
+        ? { items: [issueJson(7, capitalised)] }
+        : c.url.pathname === "/repos/acme/widgets/issues"
+          ? [issueJson(8, capitalised)]
+          : undefined,
+    );
+    const adapter = githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl);
+    const found = await adapter.searchTickets("crash", { open: true, limit: 5 });
+    const recent = await adapter.recentOpenTickets(10);
+    expect(found.map((t) => t.externalId)).toEqual(["7"]);
+    expect(recent.map((t) => t.externalId)).toEqual(["8"]);
+  });
+
   test("a traversal-style externalId throws before any fetch", async () => {
     const { pkcs8Pem } = await makeKey();
     const { calls, impl } = makeFetch();
