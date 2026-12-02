@@ -6,6 +6,7 @@
     "html_url": "https://github.com/acme/widgets/issues/42",
     "state": "open",
     "user": { "login": "octo-reporter", "id": 1001, "type": "User" },
+    "author_association": "NONE",
     "labels": [{ "name": "phil" }]
   },
   "repository": { "full_name": "acme/widgets" },

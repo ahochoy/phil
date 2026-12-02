@@ -23,7 +23,9 @@ export type TicketEvent = {
   kind: "mention" | "labeled" | "unlabeled" | "commented" | "edited" | "closed" | "reopened";
   source: { kind: SourceKind; ref: string; parentRef?: string };
   ticket: { externalId: string; externalKey: string; url: string; title: string };
-  actor: { id: string; isBot: boolean; isPhil: boolean };
+  // trusted: someone who may make Phil work (wake an item, spend on a mention). GitHub: the author
+  // association is OWNER, MEMBER or COLLABORATOR. Linear: always, since only workspace members comment.
+  actor: { id: string; isBot: boolean; isPhil: boolean; trusted: boolean };
   commentId?: string;
   commentBody?: string;
   label?: string;

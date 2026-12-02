@@ -14,7 +14,7 @@ import {
   setItem,
   upsertItem,
 } from "../src/db/repo";
-import { d1Sql } from "../src/db/sql";
+import { type SqlDb, d1Sql } from "../src/db/sql";
 import type { Env } from "../src/env";
 import { JudgeError, type MentionIntent, type Readiness, type Triage } from "../src/judge/judge";
 import { COALESCE_MS, type ProjectAgent, adapterFor } from "../src/project-agent";
@@ -128,9 +128,22 @@ async function setup(kind: "github" | "linear" = "github") {
   const adapter = new FakeAdapter();
   const { judge, calls, script } = fakeJudge();
   const clock = { t: Date.now() };
+  // Faults injected into the agent's database writes.
+  const faults = { intakeErrorWrite: false };
+  const agentDb: SqlDb = {
+    ...db,
+    async run(sql: string, params: unknown[]) {
+      // appendEvent's params are [id, itemId, at, kind, detail].
+      if (faults.intakeErrorWrite && sql.startsWith("INSERT INTO item_events") && params[3] === "intake_error") {
+        throw new Error("D1 unavailable");
+      }
+      return db.run(sql, params);
+    },
+  };
   await runInDurableObject(stub, (agent: ProjectAgent) => {
-    agent.hooks = { adapter: () => adapter, judge, now: () => clock.t };
+    agent.hooks = { adapter: () => adapter, judge, now: () => clock.t, db: agentDb };
   });
+  const alarmAt = () => runInDurableObject(stub, (_agent: ProjectAgent, state) => state.storage.getAlarm());
 
   const event = (kind: TicketEvent["kind"], externalId: string, extra: Partial<TicketEvent> = {}): TicketEvent => {
     const ticket = adapter.ticket(externalId);
@@ -139,7 +152,7 @@ async function setup(kind: "github" | "linear" = "github") {
       kind,
       source: { kind: project.sourceKind, ref: project.sourceRef },
       ticket: { externalId, externalKey: ticket.externalKey, url: ticket.url, title: ticket.title },
-      actor: { id: "alice", isBot: false, isPhil: false },
+      actor: { id: "alice", isBot: false, isPhil: false, trusted: true },
       ...extra,
     };
   };
@@ -168,7 +181,7 @@ async function setup(kind: "github" | "linear" = "github") {
     clock.t += ms;
   };
   const alarm = () => runDurableObjectAlarm(stub);
-  return { project, stub, adapter, judge, calls, script, clock, event, send, comment, mention, item, existing, kinds, advance, alarm };
+  return { project, stub, adapter, judge, calls, script, clock, faults, alarmAt, event, send, comment, mention, item, existing, kinds, advance, alarm };
 }
 
 describe("ProjectAgent", { timeout: 30_000 }, () => {
@@ -192,7 +205,7 @@ describe("ProjectAgent", { timeout: 30_000 }, () => {
     const item = await t.existing("waiting");
     await appendEvent(db, item.id, "comment_posted", { commentId: "phil-old" });
 
-    await t.send(t.comment(item.externalId, "I can't start this yet.", { actor: { id: "phil-bot", isBot: true, isPhil: true } }));
+    await t.send(t.comment(item.externalId, "I can't start this yet.", { actor: { id: "phil-bot", isBot: true, isPhil: true, trusted: true } }));
     // A comment Phil posted, delivered with an actor that doesn't look like Phil.
     await t.send(t.comment(item.externalId, "Queued.", { commentId: "phil-old" }));
 
@@ -204,7 +217,7 @@ describe("ProjectAgent", { timeout: 30_000 }, () => {
     const t = await setup();
     const item = await t.existing("waiting");
 
-    await t.send(t.mention(item.externalId, "Say @phil status to see where this stands.", { actor: { id: "phil-bot", isBot: true, isPhil: true } }));
+    await t.send(t.mention(item.externalId, "Say @phil status to see where this stands.", { actor: { id: "phil-bot", isBot: true, isPhil: true, trusted: true } }));
 
     expect(t.calls.classify).toEqual([]);
     expect(t.adapter.posted).toEqual([]);
@@ -214,7 +227,7 @@ describe("ProjectAgent", { timeout: 30_000 }, () => {
   test("bot comments don't wake a waiting item", async () => {
     const t = await setup();
     const item = await t.existing("waiting");
-    const bot = { id: "ci-bot", isBot: true, isPhil: false };
+    const bot = { id: "ci-bot", isBot: true, isPhil: false, trusted: true };
 
     await t.send(t.comment(item.externalId, "Build passed.", { actor: bot }));
     await t.send(t.mention(item.externalId, "cc @phil", { actor: bot }));
@@ -481,6 +494,143 @@ describe("ProjectAgent", { timeout: 30_000 }, () => {
     expect(error?.detail).toEqual({ error: "GitHub get issue failed: 502" });
 
     // The retry runs once the failure clears.
+    t.adapter.getTicket = getTicket;
+    t.advance(COALESCE_MS);
+    await t.alarm();
+    expect((await t.item(failing.externalId))?.state).toBe("ready");
+  });
+});
+
+const MINUTE = 60_000;
+const stranger = { id: "drive-by", isBot: false, isPhil: false, trusted: false };
+
+describe("ProjectAgent: trusted actors", { timeout: 30_000 }, () => {
+  test("an untrusted comment or edit doesn't wake a waiting item", async () => {
+    const t = await setup();
+    const item = await t.existing("waiting");
+
+    await t.send(t.comment(item.externalId, "Any update?", { actor: stranger }));
+    await t.send(t.event("edited", item.externalId, { actor: stranger }));
+
+    expect((await t.item(item.externalId))?.pendingSince).toBeNull();
+    expect(await t.alarm()).toBe(false);
+  });
+
+  test("an untrusted mention appends untrusted_mention with no reply and no model call", async () => {
+    const t = await setup();
+    const waiting = await t.existing("waiting");
+    const dropped = await t.existing("dropped");
+
+    await t.send(t.mention(waiting.externalId, "@phil pick this up", { actor: stranger }));
+    await t.send(t.mention(dropped.externalId, "@phil pick this up", { actor: stranger }));
+    await t.send(t.mention("401", "@phil pick this up", { actor: stranger }));
+
+    expect(t.calls.classify).toEqual([]);
+    expect(t.adapter.posted).toEqual([]);
+    expect(await t.item("401")).toBeNull();
+    expect((await t.item(dropped.externalId))?.state).toBe("dropped");
+    expect((await t.item(waiting.externalId))?.pendingSince).toBeNull();
+    expect((await listEvents(db, waiting.id)).map((e) => [e.kind, e.detail])).toEqual([["untrusted_mention", { actorId: "drive-by" }]]);
+    expect(await t.kinds(dropped.id)).toEqual(["untrusted_mention"]);
+  });
+
+  test("a mention on a dropped item without the phil label replies with its status; on a closed ticket it does nothing", async () => {
+    const t = await setup();
+    const unlabelled = await t.existing("dropped");
+    t.adapter.ticket(unlabelled.externalId, { labels: [] });
+    const closed = await t.existing("dropped");
+    t.adapter.ticket(closed.externalId, { state: "closed" });
+
+    await t.send(t.mention(unlabelled.externalId, "@phil pick this up"));
+    await t.send(t.mention(closed.externalId, "@phil pick this up"));
+
+    expect(t.calls.classify).toEqual([]);
+    expect((await t.item(unlabelled.externalId))?.state).toBe("dropped");
+    expect((await t.item(closed.externalId))?.state).toBe("dropped");
+    expect(t.adapter.posted.map((p) => [p.externalId, p.body])).toEqual([[unlabelled.externalId, statusComment(unlabelled)]]);
+  });
+});
+
+describe("ProjectAgent: intake retries", { timeout: 30_000 }, () => {
+  test("intake errors back off 2, 4, 8, 16 and 32 minutes, then park the item", async () => {
+    const t = await setup();
+    const item = await t.existing("checking", { pendingSince: t.clock.t - COALESCE_MS });
+    t.adapter.failGet = new Error("GitHub get issue failed: 502");
+    const errors = async () => (await t.kinds(item.id)).filter((k) => k === "intake_error").length;
+
+    // The first attempt is due now.
+    await t.send(t.comment(item.externalId, "Bump."));
+    t.advance(COALESCE_MS);
+    for (const [n, delay] of [2, 4, 8, 16, 32].map((m, i) => [i + 1, m * MINUTE] as const)) {
+      await t.alarm();
+      expect(await errors()).toBe(n);
+      // The next attempt is due `delay` after this failure, and not before.
+      expect(await t.alarmAt()).toBe(t.clock.t + delay);
+      t.advance(delay - 1);
+      await t.alarm();
+      expect(await errors()).toBe(n);
+      t.advance(1);
+    }
+
+    // The fifth retry fails too: the item is parked.
+    await t.alarm();
+    expect(await errors()).toBe(6);
+    expect((await t.kinds(item.id)).at(-1)).toBe("intake_parked");
+    expect(await t.item(item.externalId)).toMatchObject({ state: "checking", pendingSince: null });
+    expect(await t.alarmAt()).toBeNull();
+
+    // A parked item isn't woken by comments.
+    await t.send(t.comment(item.externalId, "Still broken?"));
+    expect((await t.item(item.externalId))?.pendingSince).toBeNull();
+  });
+
+  test("a pick_up or recheck mention un-parks a parked item and resets the count", async () => {
+    const t = await setup();
+    const item = await t.existing("checking");
+    for (let i = 0; i < 6; i++) await appendEvent(db, item.id, "intake_error", { error: "boom" });
+    await appendEvent(db, item.id, "intake_parked", {});
+    t.script.intents.push("recheck");
+
+    await t.send(t.mention(item.externalId, "@phil try again"));
+
+    expect(await t.item(item.externalId)).toMatchObject({ pendingSince: t.clock.t });
+    expect((await t.kinds(item.id)).at(-1)).toBe("unparked");
+
+    // The count starts again: one more failure backs off 2 minutes instead of parking.
+    t.adapter.failGet = new Error("GitHub get issue failed: 502");
+    t.advance(COALESCE_MS);
+    await t.alarm();
+    expect((await t.kinds(item.id)).at(-1)).toBe("intake_error");
+    expect(await t.alarmAt()).toBe(t.clock.t + 2 * MINUTE);
+
+    t.adapter.failGet = null;
+    t.advance(2 * MINUTE);
+    await t.alarm();
+    expect((await t.item(item.externalId))?.state).toBe("ready");
+  });
+
+  test("a failure in the error bookkeeping keeps the item pending and the alarm armed", async () => {
+    const t = await setup();
+    const failing = await t.existing("checking", { pendingSince: t.clock.t });
+    const fine = await t.existing("checking", { pendingSince: t.clock.t });
+    const getTicket = t.adapter.getTicket.bind(t.adapter);
+    t.adapter.getTicket = async (externalId) => {
+      if (externalId === failing.externalId) throw new Error("GitHub get issue failed: 502");
+      return getTicket(externalId);
+    };
+    t.faults.intakeErrorWrite = true;
+    await t.send(t.comment(fine.externalId, "One more detail."));
+    const pendingBefore = (await t.item(failing.externalId))?.pendingSince;
+
+    t.advance(COALESCE_MS);
+    await t.alarm();
+
+    // The other item still ran, and the failing one is still pending with the alarm armed for it.
+    expect((await t.item(fine.externalId))?.state).toBe("ready");
+    expect((await t.item(failing.externalId))?.pendingSince).toBe(pendingBefore);
+    expect(await t.alarmAt()).toBe(t.clock.t + COALESCE_MS);
+
+    t.faults.intakeErrorWrite = false;
     t.adapter.getTicket = getTicket;
     t.advance(COALESCE_MS);
     await t.alarm();

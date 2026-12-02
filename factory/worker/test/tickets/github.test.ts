@@ -64,7 +64,7 @@ describe("parseGithubWebhook", () => {
         url: "https://github.com/acme/widgets/issues/42",
         title: "Crash on empty input",
       },
-      actor: { id: "1002", isBot: false, isPhil: false },
+      actor: { id: "1002", isBot: false, isPhil: false, trusted: true },
       commentId: "900001",
       commentBody: "@phil please take a look at this",
     });
@@ -78,12 +78,43 @@ describe("parseGithubWebhook", () => {
 
   test("a comment by the app's bot has actor.isPhil true", async () => {
     const event = await parseGithubWebhook(await webhook("issue_comment", issueCommentPhilBot), SECRET, SLUG);
-    expect(event?.actor).toEqual({ id: "7001", isBot: true, isPhil: true });
+    expect(event?.actor).toEqual({ id: "7001", isBot: true, isPhil: true, trusted: false });
   });
 
   test("a comment by a Bot-type user has isBot true", async () => {
     const event = await parseGithubWebhook(await webhook("issue_comment", issueCommentOtherBot), SECRET, SLUG);
-    expect(event?.actor).toEqual({ id: "7002", isBot: true, isPhil: false });
+    expect(event?.actor).toEqual({ id: "7002", isBot: true, isPhil: false, trusted: false });
+  });
+
+  test("a comment is trusted only when its author_association is OWNER, MEMBER or COLLABORATOR", async () => {
+    const withAssociation = (association: string | undefined) => ({
+      ...issueCommentPlain,
+      // The issue's association must not count for a comment.
+      issue: { ...issueCommentPlain.issue, author_association: "OWNER" },
+      comment: { ...issueCommentPlain.comment, author_association: association },
+    });
+    for (const [association, trusted] of [
+      ["OWNER", true],
+      ["MEMBER", true],
+      ["COLLABORATOR", true],
+      ["CONTRIBUTOR", false],
+      ["FIRST_TIME_CONTRIBUTOR", false],
+      ["FIRST_TIMER", false],
+      ["MANNEQUIN", false],
+      ["NONE", false],
+      [undefined, false],
+    ] as const) {
+      const event = await parseGithubWebhook(await webhook("issue_comment", withAssociation(association)), SECRET, SLUG);
+      expect([association, event?.actor.trusted]).toEqual([association, trusted]);
+    }
+  });
+
+  test("an issues event is trusted from the issue's author_association", async () => {
+    const untrusted = await parseGithubWebhook(await webhook("issues", issuesEdited), SECRET, SLUG);
+    expect(untrusted?.actor.trusted).toBe(false);
+    const owned = { ...issuesEdited, issue: { ...issuesEdited.issue, author_association: "COLLABORATOR" } };
+    const trusted = await parseGithubWebhook(await webhook("issues", owned), SECRET, SLUG);
+    expect(trusted?.actor.trusted).toBe(true);
   });
 
   test("issues labeled phil is labeled with label phil", async () => {

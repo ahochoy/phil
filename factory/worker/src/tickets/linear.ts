@@ -113,6 +113,8 @@ export async function parseLinearWebhook(
     isBot: actorType !== undefined && actorType !== "user",
     // For comments, data.userId also identifies the author, so Phil's own comments are caught even if actor is odd.
     isPhil: payload.actor?.id === appUserId || (payload.type === "Comment" && payload.data?.userId === appUserId),
+    // Only members of the workspace can comment on or edit its issues.
+    trusted: true,
   };
   const data = payload.data;
   if (!data) return null;

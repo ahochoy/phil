@@ -30,7 +30,12 @@ type GhIssue = {
   title: string;
   html_url: string;
   pull_request?: unknown;
+  author_association?: string;
 };
+
+// Author associations that may make Phil work. CONTRIBUTOR, FIRST_TIME_CONTRIBUTOR, FIRST_TIMER,
+// MANNEQUIN and NONE (anyone on a public repo) may not.
+const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 
 const SIMPLE_ISSUE_ACTIONS: Record<string, TicketEvent["kind"]> = {
   labeled: "labeled",
@@ -55,7 +60,7 @@ export async function parseGithubWebhook(request: Request, secret: string, appSl
   const payload = JSON.parse(body) as {
     action: string;
     issue?: GhIssue;
-    comment?: { id: number; body: string; user: GhUser };
+    comment?: { id: number; body: string; user: GhUser; author_association?: string };
     label?: { name: string };
     repository?: { full_name: string };
     sender?: GhUser;
@@ -73,10 +78,11 @@ export async function parseGithubWebhook(request: Request, secret: string, appSl
       title: issue.title,
     },
   };
-  const actorOf = (user: GhUser | undefined) => ({
+  const actorOf = (user: GhUser | undefined, association: string | undefined) => ({
     id: String(user?.id ?? ""),
     isBot: user?.type === "Bot",
     isPhil: user?.login === `${appSlug}[bot]`,
+    trusted: association !== undefined && TRUSTED_ASSOCIATIONS.has(association),
   });
 
   if (eventName === "issue_comment") {
@@ -85,7 +91,7 @@ export async function parseGithubWebhook(request: Request, secret: string, appSl
     return {
       ...base,
       kind: isMention(payload.comment.body, handles) ? "mention" : "commented",
-      actor: actorOf(payload.comment.user),
+      actor: actorOf(payload.comment.user, payload.comment.author_association),
       commentId: String(payload.comment.id),
       commentBody: payload.comment.body,
     };
@@ -96,7 +102,8 @@ export async function parseGithubWebhook(request: Request, secret: string, appSl
   return {
     ...base,
     kind,
-    actor: actorOf(payload.sender),
+    // Issues events carry no association for the sender; the issue's (its author's) is the one given.
+    actor: actorOf(payload.sender, issue.author_association),
     ...(payload.label ? { label: payload.label.name } : {}),
   };
 }

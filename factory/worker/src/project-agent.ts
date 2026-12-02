@@ -2,16 +2,18 @@
 // about the project's tickets: webhook events (handleEvent), pausing (setPaused) and the coalescing
 // alarm that runs the intake graph.
 //
-// Event handling, after routing, dedup and the loop guard:
+// Event handling, after routing, dedup, the loop guard, and dropping comments, edits and mentions from
+// bots or untrusted actors (an untrusted mention is logged as `untrusted_mention`):
 //   labeled phil    new ticket → item at `checking`, `entered`, wake; dropped item → revive
 //   unlabeled phil  drop (Linear re-reads the labels first, since the removed label's name is inferred)
 //   closed          drop, whatever the state, `ready` included
 //   reopened        dropped item still labelled phil → revive
-//   commented/edited  by a person, on a triaging/checking/waiting item → wake
-//   mention         dropped item → revive; otherwise classify and reply or wake (see onMention)
+//   commented/edited  on a triaging/checking/waiting item → wake
+//   mention         dropped item → revive if open and labelled; otherwise classify and reply or wake (see onMention)
 //
 // "Wake" sets items.pending_since to now (the LAST waking event) and arms the alarm. The alarm runs an
-// item once now >= pending_since + COALESCE_MS, so a burst of comments produces one pass.
+// item once now >= pending_since + COALESCE_MS, so a burst of comments produces one pass. A pass that
+// throws backs off (RETRY_DELAYS_MS) and, after too many in a row, parks the item.
 import "./langgraph-runtime";
 import { DurableObject } from "cloudflare:workers";
 import { otherComment, statusComment, untrackedComment } from "./comments";
@@ -22,6 +24,7 @@ import {
   getItem,
   getItemByExternal,
   getProject,
+  listEvents,
   philCommentIds,
   recordDelivery,
   setItem,
@@ -61,7 +64,15 @@ export type AgentHooks = {
   adapter?: (project: Project) => TicketAdapter;
   judge?: Partial<typeof judgeModule>;
   now?: () => number;
+  // Replaces the D1 wrapper, so tests can inject write failures.
+  db?: SqlDb;
 };
+
+// After the nth consecutive intake error, the next attempt waits RETRY_DELAYS_MS[n - 1]. One more
+// error after the last delay parks the item until a trusted pick_up or recheck mention.
+const RETRY_DELAYS_MS = [2, 4, 8, 16, 32].map((minutes) => minutes * 60_000);
+// Events that end a run of intake errors: a pass got as far as a judgement, or the item was un-parked.
+const ERROR_RUN_RESETS = new Set(["triaged", "checked", "asked", "ready", "check_failed", "post_failed", "unparked"]);
 
 function errorMessage(err: unknown): string {
   return (err instanceof Error ? err.message : String(err)).slice(0, ERROR_CHARS);
@@ -99,7 +110,7 @@ export class ProjectAgent extends DurableObject<Env> {
   }
 
   private get db(): SqlDb {
-    return d1Sql(this.env.DB);
+    return this.hooks.db ?? d1Sql(this.env.DB);
   }
 
   private now(): number {
@@ -139,6 +150,11 @@ export class ProjectAgent extends DurableObject<Env> {
     // Bots don't wake items and don't get replies (two bots could otherwise talk forever).
     const fromText = event.kind === "commented" || event.kind === "edited" || event.kind === "mention";
     if (fromText && event.actor.isBot) return;
+    // Untrusted people (anyone, on a public GitHub repo) can't make Phil work or spend.
+    if (fromText && !event.actor.trusted) {
+      if (event.kind === "mention") await appendEvent(db, item?.id ?? null, "untrusted_mention", { actorId: event.actor.id });
+      return;
+    }
 
     const paused = project.status === "paused";
     switch (event.kind) {
@@ -213,15 +229,26 @@ export class ProjectAgent extends DurableObject<Env> {
   }
 
   /**
-   * Mentions: a dropped item counts as pick_up and revives without a model call. Otherwise the comment
-   * is classified:
+   * Mentions (trusted actors only). A dropped item counts as pick_up, with no model call: it revives if
+   * the ticket is open and labelled phil, gets its status if open without the label, and nothing if
+   * closed. Otherwise the comment is classified:
    * - status: reply with the item's status (or "not tracking" on an untracked ticket)
    * - other: reply with what Phil can do
-   * - pick_up / recheck: a ready item gets its status (no second "Queued"); a live item is woken;
-   *   an untracked ticket gets a new item
+   * - pick_up / recheck: a ready item gets its status (no second "Queued"); a live item is un-parked
+   *   and woken; an untracked ticket gets a new item
    */
   private async onMention(project: Project, item: Item | null, event: TicketEvent): Promise<void> {
     if (item?.state === "dropped") {
+      let ticket: Awaited<ReturnType<TicketAdapter["getTicket"]>>;
+      try {
+        ticket = await (await this.adapter(project)).getTicket(item.externalId);
+      } catch (err) {
+        await appendEvent(this.db, item.id, "label_check_failed", { error: errorMessage(err) });
+        return;
+      }
+      if (ticket.state !== "open") return;
+      if (!hasPhilLabel(ticket.labels)) return this.reply(project, item, item.externalId, statusComment(item));
+      await this.unpark(item);
       await this.revive(item, "mention", false);
       return;
     }
@@ -251,6 +278,7 @@ export class ProjectAgent extends DurableObject<Env> {
       return;
     }
     if (intent === "status" || item.state === "ready") return this.reply(project, item, item.externalId, statusComment(item));
+    await this.unpark(item);
     await this.wake(item, false);
   }
 
@@ -298,8 +326,9 @@ export class ProjectAgent extends DurableObject<Env> {
 
   // Coalescing: pending_since is the time of the LAST waking event. While paused nothing is scheduled;
   // the `received_while_paused` event is what unpausing looks for.
+  // A parked item (see RETRY_DELAYS_MS) is not woken; only unpark() lets it run again.
   private async wake(item: Item, paused: boolean): Promise<void> {
-    if (paused) return;
+    if (paused || (await this.isParked(item.id))) return;
     await setItem(this.db, item.id, { pendingSince: this.now() });
     await this.scheduleNext(item.projectId);
   }
@@ -309,8 +338,38 @@ export class ProjectAgent extends DurableObject<Env> {
       "SELECT MIN(pending_since) AS next FROM items WHERE project_id = ? AND pending_since IS NOT NULL",
       [projectId],
     );
-    if (row?.next == null) await this.ctx.storage.deleteAlarm();
-    else await this.ctx.storage.setAlarm(row.next + COALESCE_MS);
+    if (row?.next == null) {
+      await this.ctx.storage.deleteAlarm();
+      return;
+    }
+    // An item still overdue here is one the alarm couldn't settle (its bookkeeping failed). Try again
+    // after another wait rather than at once, so a broken database can't spin the alarm.
+    const at = row.next + COALESCE_MS;
+    const now = this.now();
+    await this.ctx.storage.setAlarm(at > now ? at : now + COALESCE_MS);
+  }
+
+  private async isParked(itemId: string): Promise<boolean> {
+    const row = await this.db.first<{ kind: string }>(
+      "SELECT kind FROM item_events WHERE item_id = ? AND kind IN ('intake_parked', 'unparked') ORDER BY at DESC, rowid DESC LIMIT 1",
+      [itemId],
+    );
+    return row?.kind === "intake_parked";
+  }
+
+  // An explicit, trusted pick_up or recheck: run a parked item again, with the error count reset.
+  private async unpark(item: Item): Promise<void> {
+    if (await this.isParked(item.id)) await appendEvent(this.db, item.id, "unparked", {});
+  }
+
+  // Intake errors in a row, newest back to the last event that ends a run (ERROR_RUN_RESETS).
+  private async consecutiveErrors(itemId: string): Promise<number> {
+    const kinds = (await listEvents(this.db, itemId)).map((e) => e.kind);
+    let count = 0;
+    for (let i = kinds.length - 1; i >= 0 && !ERROR_RUN_RESETS.has(kinds[i]); i--) {
+      if (kinds[i] === "intake_error") count++;
+    }
+    return count;
   }
 
   // ---------- pausing ----------
@@ -333,7 +392,9 @@ export class ProjectAgent extends DurableObject<Env> {
       [projectId, pausedAt],
     );
     const now = this.now();
-    for (const { id } of rows) await setItem(db, id, { pendingSince: now });
+    for (const { id } of rows) {
+      if (!(await this.isParked(id))) await setItem(db, id, { pendingSince: now });
+    }
     await this.scheduleNext(projectId);
   }
 
@@ -352,26 +413,50 @@ export class ProjectAgent extends DurableObject<Env> {
       [projectId, this.now() - COALESCE_MS],
     );
     for (const { id } of due) {
-      const item = await getItem(db, id);
-      // Cleared before the pass, so an event that arrives during it isn't lost.
-      await setItem(db, id, { pendingSince: null });
-      if (!item || !ACTIVE_STATES.has(item.state)) continue;
+      // Nothing about one item may stop the others. If even the bookkeeping fails, the item keeps its
+      // pending_since and scheduleNext arms the alarm for another try.
       try {
-        await runIntake({
-          env: this.env,
-          db,
-          project,
-          item: { ...item, pendingSince: null },
-          adapter: await this.adapter(project),
-          judge: this.hooks.judge,
-          philAuthorIds: this.philAuthorIds(project),
-        });
-      } catch (err) {
-        // Network, rate limit, anything unexpected: record it and try again after another wait.
-        await appendEvent(db, id, "intake_error", { error: errorMessage(err) });
-        await setItem(db, id, { pendingSince: this.now() });
+        await this.runDue(project, id);
+      } catch {
+        // Already left pending; nothing else to record if the database itself is failing.
       }
     }
     await this.scheduleNext(projectId);
+  }
+
+  // One due item. pending_since is cleared only once the pass is settled (it ran, or its error is
+  // recorded and the retry set); the serial chain means no event can arrive in between.
+  private async runDue(project: Project, id: string): Promise<void> {
+    const db = this.db;
+    const item = await getItem(db, id);
+    if (!item) return;
+    if (!ACTIVE_STATES.has(item.state)) {
+      await setItem(db, id, { pendingSince: null });
+      return;
+    }
+    try {
+      await runIntake({
+        env: this.env,
+        db,
+        project,
+        item,
+        adapter: await this.adapter(project),
+        judge: this.hooks.judge,
+        philAuthorIds: this.philAuthorIds(project),
+      });
+    } catch (err) {
+      // Network, rate limit, anything unexpected: record it and back off (RETRY_DELAYS_MS).
+      await appendEvent(db, id, "intake_error", { error: errorMessage(err) });
+      const errors = await this.consecutiveErrors(id);
+      if (errors > RETRY_DELAYS_MS.length) {
+        await appendEvent(db, id, "intake_parked", { errors });
+        await setItem(db, id, { pendingSince: null });
+        return;
+      }
+      // Due when now >= pending_since + COALESCE_MS, so this runs it RETRY_DELAYS_MS[errors - 1] from now.
+      await setItem(db, id, { pendingSince: this.now() + RETRY_DELAYS_MS[errors - 1] - COALESCE_MS });
+      return;
+    }
+    await setItem(db, id, { pendingSince: null });
   }
 }

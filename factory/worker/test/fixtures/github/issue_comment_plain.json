@@ -11,7 +11,8 @@
     "id": 900002,
     "body": "I can reproduce this on main.",
     "created_at": "2026-12-01T10:05:00Z",
-    "user": { "login": "octo-reporter", "id": 1001, "type": "User" }
+    "user": { "login": "octo-reporter", "id": 1001, "type": "User" },
+    "author_association": "NONE"
   },
   "repository": { "full_name": "acme/widgets" },
   "sender": { "login": "octo-reporter", "id": 1001, "type": "User" }

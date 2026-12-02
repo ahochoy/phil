@@ -85,7 +85,8 @@ describe("parseLinearWebhook", () => {
         url: "https://linear.app/acme/issue/ENG-123/crash-on-empty-input",
         title: "Crash on empty input",
       },
-      actor: { id: "55555555-5555-4555-8555-555555555555", isBot: false, isPhil: false },
+      // Only workspace members can comment on Linear, so every actor is trusted.
+      actor: { id: "55555555-5555-4555-8555-555555555555", isBot: false, isPhil: false, trusted: true },
       commentId: "88888888-8888-4888-8888-888888888801",
       commentBody: "@phil please take a look at this",
     });
@@ -104,7 +105,7 @@ describe("parseLinearWebhook", () => {
 
   test("a comment by the app user has isPhil true, even when it contains @phil", async () => {
     const event = await parseLinearWebhook(await webhook(commentByApp), SECRET, APP_USER, resolver());
-    expect(event?.actor).toEqual({ id: APP_USER, isBot: true, isPhil: true });
+    expect(event?.actor).toEqual({ id: APP_USER, isBot: true, isPhil: true, trusted: true });
     expect(event?.kind).toBe("mention");
   });
 

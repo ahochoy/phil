@@ -11,7 +11,8 @@
     "id": 900001,
     "body": "@phil please take a look at this",
     "created_at": "2026-12-01T10:00:00Z",
-    "user": { "login": "octo-maintainer", "id": 1002, "type": "User" }
+    "user": { "login": "octo-maintainer", "id": 1002, "type": "User" },
+    "author_association": "MEMBER"
   },
   "repository": { "full_name": "acme/widgets" },
   "sender": { "login": "octo-maintainer", "id": 1002, "type": "User" }

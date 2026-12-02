@@ -12,7 +12,8 @@
     "id": 900005,
     "body": "@phil review this",
     "created_at": "2026-12-01T10:20:00Z",
-    "user": { "login": "octo-maintainer", "id": 1002, "type": "User" }
+    "user": { "login": "octo-maintainer", "id": 1002, "type": "User" },
+    "author_association": "MEMBER"
   },
   "repository": { "full_name": "acme/widgets" },
   "sender": { "login": "octo-maintainer", "id": 1002, "type": "User" }
