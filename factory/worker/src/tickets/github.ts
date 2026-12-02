@@ -160,12 +160,30 @@ export function clearInstallationTokenCache(): void {
 type GhIssueFull = GhIssue & {
   body?: string | null;
   state: string;
+  repository_url?: string;
   labels?: Array<string | { name?: string }>;
 };
 
 type GhComment = { id: number; body: string; created_at: string; user: { id: number; type: string } };
 
+const REPO_PATTERN = /^[\w.-]+\/[\w.-]+$/;
+
+function issueNumber(externalId: string): string {
+  if (!/^\d+$/.test(externalId)) throw new Error("invalid issue number");
+  return externalId;
+}
+
+/** Drops search qualifiers (anything with a colon) and boolean operators, so free text cannot widen the query. */
+function sanitizeSearchText(text: string): string {
+  return text
+    .split(/\s+/)
+    .filter((token) => token && !token.includes(":") && !/^(OR|AND|NOT)$/.test(token))
+    .join(" ");
+}
+
 export function githubAdapter(env: Env, repo: string, fetchImpl: typeof fetch = fetch): TicketAdapter {
+  if (!REPO_PATTERN.test(repo) || repo.split("/").some((part) => part === "." || part === "..")) throw new Error("invalid repo");
+  const repoName = repo.split("/")[1];
   const headersBase = { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "phil-factory" };
 
   async function send(url: string, token: string, init: { method?: string; body?: unknown } = {}): Promise<Response> {
@@ -189,7 +207,7 @@ export function githubAdapter(env: Env, repo: string, fetchImpl: typeof fetch = 
     const jwt = await appJwt(env.GITHUB_APP_ID, await env.GITHUB_APP_PRIVATE_KEY.get());
     const installation = (await (await expectOk(await send(`${API}/repos/${repo}/installation`, jwt), "installation lookup")).json()) as { id: number };
     const granted = (await (
-      await expectOk(await send(`${API}/app/installations/${installation.id}/access_tokens`, jwt, { method: "POST" }), "installation token request")
+      await expectOk(await send(`${API}/app/installations/${installation.id}/access_tokens`, jwt, { method: "POST", body: { repositories: [repoName] } }), "installation token request")
     ).json()) as { token: string; expires_at: string };
     tokenCache.set(cacheKey, { token: granted.token, expiresAt: Date.parse(granted.expires_at) });
     return granted.token;
@@ -217,17 +235,20 @@ export function githubAdapter(env: Env, repo: string, fetchImpl: typeof fetch = 
     createdAt: c.created_at,
   });
 
-  const withoutPullRequests = (issues: GhIssueFull[]) => issues.filter((i) => !i.pull_request).map((i) => toTicket(i));
+  // Keep only issues that belong to this repo (search can return others) and are not pull requests.
+  const withoutPullRequests = (issues: GhIssueFull[]) =>
+    issues.filter((i) => !i.pull_request && i.repository_url?.endsWith(`/repos/${repo}`)).map((i) => toTicket(i));
 
   return {
-    async getTicket(externalId) {
+    async getTicket(id) {
+      const externalId = issueNumber(id);
       const issue = (await (await expectOk(await api(`/repos/${repo}/issues/${externalId}`), "get issue")).json()) as GhIssueFull;
       const comments = (await (await expectOk(await api(`/repos/${repo}/issues/${externalId}/comments?per_page=100`), "list comments")).json()) as GhComment[];
       return toTicket(issue, comments.map(toComment));
     },
 
     async searchTickets(text, opts) {
-      const q = encodeURIComponent(`${text} repo:${repo} is:issue is:open`);
+      const q = encodeURIComponent(`${sanitizeSearchText(text)} repo:${repo} is:issue is:open`);
       const result = (await (await expectOk(await api(`/search/issues?q=${q}&per_page=${opts.limit}`), "search issues")).json()) as { items: GhIssueFull[] };
       return withoutPullRequests(result.items);
     },
@@ -244,18 +265,21 @@ export function githubAdapter(env: Env, repo: string, fetchImpl: typeof fetch = 
       return toTicket(issue);
     },
 
-    async postComment(externalId, body) {
+    async postComment(id, body) {
+      const externalId = issueNumber(id);
       const created = (await (
         await expectOk(await api(`/repos/${repo}/issues/${externalId}/comments`, { method: "POST", body: { body } }), "post comment")
       ).json()) as { id: number };
       return { id: String(created.id) };
     },
 
-    async addLabel(externalId, label) {
+    async addLabel(id, label) {
+      const externalId = issueNumber(id);
       await expectOk(await api(`/repos/${repo}/issues/${externalId}/labels`, { method: "POST", body: { labels: [label] } }), "add label");
     },
 
-    async removeLabel(externalId, label) {
+    async removeLabel(id, label) {
+      const externalId = issueNumber(id);
       const response = await api(`/repos/${repo}/issues/${externalId}/labels/${encodeURIComponent(label)}`, { method: "DELETE" });
       if (response.status === 404) return; // already gone
       await expectOk(response, "remove label");

@@ -165,6 +165,7 @@ const issueJson = (n: number, extra: Record<string, unknown> = {}) => ({
   title: `Issue ${n}`,
   body: `Body ${n}`,
   html_url: `https://github.com/acme/widgets/issues/${n}`,
+  repository_url: "https://api.github.com/repos/acme/widgets",
   state: "open",
   labels: [{ name: "phil" }, "plain"],
   ...extra,
@@ -248,6 +249,62 @@ describe("githubAdapter", () => {
     await adapter.postComment("5", "two");
     expect(tokens).toBe(2);
     expect(apiCalls(calls)[1].headers.get("authorization")).toBe("Bearer ghs_2");
+  });
+
+  test("searchTickets strips injected qualifiers and drops results from other repos", async () => {
+    const { pkcs8Pem } = await makeKey();
+    const { calls, impl } = makeFetch((c) =>
+      c.url.pathname === "/search/issues"
+        ? { items: [issueJson(7), issueJson(99, { repository_url: "https://api.github.com/repos/other/x" })] }
+        : undefined,
+    );
+    const tickets = await githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl).searchTickets("foo repo:other/x OR is:pr NOT bar AND baz", {
+      open: true,
+      limit: 5,
+    });
+    const q = calls.find((c) => c.url.pathname === "/search/issues")!.url.searchParams.get("q")!;
+    expect(q).toBe("foo bar baz repo:acme/widgets is:issue is:open");
+    expect(q).not.toContain("other/x");
+    expect(tickets.map((t) => t.externalId)).toEqual(["7"]);
+  });
+
+  test("recentOpenTickets drops issues from other repos", async () => {
+    const { pkcs8Pem } = await makeKey();
+    const { impl } = makeFetch((c) =>
+      c.url.pathname === "/repos/acme/widgets/issues"
+        ? [issueJson(1), issueJson(2, { repository_url: "https://api.github.com/repos/other/x" })]
+        : undefined,
+    );
+    const tickets = await githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl).recentOpenTickets(10);
+    expect(tickets.map((t) => t.externalId)).toEqual(["1"]);
+  });
+
+  test("a traversal-style externalId throws before any fetch", async () => {
+    const { pkcs8Pem } = await makeKey();
+    const { calls, impl } = makeFetch();
+    const adapter = githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl);
+    for (const bad of ["1/../../x", "", "1a", "-1"]) {
+      await expect(adapter.getTicket(bad)).rejects.toThrow("invalid issue number");
+      await expect(adapter.postComment(bad, "x")).rejects.toThrow("invalid issue number");
+      await expect(adapter.addLabel(bad, "l")).rejects.toThrow("invalid issue number");
+      await expect(adapter.removeLabel(bad, "l")).rejects.toThrow("invalid issue number");
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  test("an invalid repo throws at construction", async () => {
+    const { pkcs8Pem } = await makeKey();
+    for (const bad of ["acme", "acme/widgets/extra", "../x", "a b/c", "acme/"]) {
+      expect(() => githubAdapter(fakeEnv(pkcs8Pem), bad)).toThrow("invalid repo");
+    }
+  });
+
+  test("the token request is limited to this repo", async () => {
+    const { pkcs8Pem } = await makeKey();
+    const { calls, impl } = makeFetch((c) => (c.url.pathname.endsWith("/comments") ? { id: 1 } : undefined));
+    await githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl).postComment("5", "x");
+    const tokenCall = calls.find((c) => c.url.pathname === "/app/installations/77/access_tokens")!;
+    expect(tokenCall.body).toEqual({ repositories: ["widgets"] });
   });
 
   test("searchTickets queries /search/issues scoped to open issues in the repo", async () => {
