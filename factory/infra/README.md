@@ -10,6 +10,8 @@ Cloudflare resources are declared with Terraform (this directory). The Worker's 
 
 Mentions on public GitHub repos only count from owners, members and collaborators. Anyone else can comment, but Phil ignores them.
 
+While a project is paused, Phil doesn't act on `@phil` mentions (it only logs them), so mention it again after you resume the project.
+
 ## 1. Prerequisites
 
 - A Cloudflare account on the Workers Paid plan.
