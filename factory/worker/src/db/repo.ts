@@ -401,6 +401,54 @@ export async function listEvents(db: SqlDb, itemId: string): Promise<ItemEvent[]
   }));
 }
 
+// ---------- Needs attention ----------
+
+/**
+ * Why an item is stuck with nothing scheduled, for the web app and `@phil status`:
+ * - "parked": intake failed too many times in a row (a provider outage, or posting kept failing);
+ * - "check_failed": the last pass ended on an invalid judgement, which isn't retried automatically
+ *   (to protect spend).
+ * Either way a trusted `@phil recheck` runs it again. Null otherwise, and for ready or dropped items.
+ */
+export type NeedsAttention = "check_failed" | "parked" | null;
+
+const ACTIVE: ReadonlySet<ItemState> = new Set(["triaging", "checking", "waiting"]);
+const PARK_KINDS = new Set(["intake_parked", "unparked"]);
+// How a pass ends or moves on; check_failed counts only while it is the latest of these.
+const PASS_KINDS = new Set(["check_failed", "triaged", "checked", "asked", "ready"]);
+const ATTENTION_KINDS = [...PARK_KINDS, ...PASS_KINDS];
+
+/** Needs attention, from the item and its event kinds oldest first. */
+export function attentionFrom(item: Pick<Item, "state" | "pendingSince">, kinds: string[]): NeedsAttention {
+  if (!ACTIVE.has(item.state)) return null;
+  const latest = (among: Set<string>) => [...kinds].reverse().find((k) => among.has(k));
+  if (latest(PARK_KINDS) === "intake_parked") return "parked";
+  // Scheduled (a wake, a recheck, or a retry's backoff): it isn't stuck.
+  if (item.pendingSince !== null) return null;
+  return latest(PASS_KINDS) === "check_failed" ? "check_failed" : null;
+}
+
+export async function itemAttention(db: SqlDb, item: Item): Promise<NeedsAttention> {
+  const rows = await db.all<{ kind: string }>(
+    `SELECT kind FROM item_events WHERE item_id = ? AND kind IN (${ATTENTION_KINDS.map(() => "?").join(", ")}) ORDER BY at, rowid`,
+    [item.id, ...ATTENTION_KINDS],
+  );
+  return attentionFrom(item, rows.map((r) => r.kind));
+}
+
+/** A project's items, each with whether it needs attention, in one events query. */
+export async function listItemsWithAttention(db: SqlDb, projectId: string): Promise<Array<Item & { needsAttention: NeedsAttention }>> {
+  const items = await listItems(db, projectId);
+  const rows = await db.all<{ item_id: string; kind: string }>(
+    `SELECT e.item_id, e.kind FROM item_events e JOIN items i ON i.id = e.item_id
+     WHERE i.project_id = ? AND e.kind IN (${ATTENTION_KINDS.map(() => "?").join(", ")}) ORDER BY e.at, e.rowid`,
+    [projectId, ...ATTENTION_KINDS],
+  );
+  const kinds = new Map<string, string[]>();
+  for (const row of rows) kinds.set(row.item_id, [...(kinds.get(row.item_id) ?? []), row.kind]);
+  return items.map((item) => ({ ...item, needsAttention: attentionFrom(item, kinds.get(item.id) ?? []) }));
+}
+
 // Phil's own comments, so the webhook handler can ignore the events they cause. Each
 // `comment_posted` event records the comment's external ID as `detail.commentId`.
 export async function philCommentIds(db: SqlDb, itemId: string): Promise<Set<string>> {

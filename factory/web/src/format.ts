@@ -8,6 +8,13 @@ export function safeHref(url: string): string | null {
   }
 }
 
+/** Why an item needs attention, and what to do about it. `@phil` is plain text here, not a mention. */
+export function attentionReason(attention: "check_failed" | "parked"): string {
+  return attention === "parked"
+    ? "Checking failed too many times in a row. Say @phil recheck on the ticket to try again."
+    : "The last check failed. Say @phil recheck on the ticket to try again.";
+}
+
 export const formatCost = (usd: number) => `$${usd.toFixed(4)}`;
 export const formatTime = (ms: number) => new Date(ms).toLocaleString();
 export const formatPath = (path: string | null) => (path ? path.replace("_", " ") : "–");

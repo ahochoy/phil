@@ -34,6 +34,7 @@ import {
   getItem,
   getItemByExternal,
   getProject,
+  itemAttention,
   listEvents,
   philCommentIds,
   recordDelivery,
@@ -85,9 +86,10 @@ export type AgentHooks = {
 // error after the last delay parks the item until a trusted pick_up or recheck mention.
 const RETRY_DELAYS_MS = [2, 4, 8, 16, 32].map((minutes) => minutes * 60_000);
 // Events that end a run of intake errors: a pass that finished (asked, ready, or ended on a recorded
-// failure), or an un-park. Mid-pass events (`triaged`, `checked`) don't: a pass that triages and then
-// throws in readiness (a provider 429 or timeout) is still a failed pass.
-const ERROR_RUN_RESETS = new Set(["asked", "ready", "check_failed", "post_failed", "unparked"]);
+// check_failed), or an un-park. Mid-pass events (`triaged`, `checked`) don't: a pass that triages and
+// then throws in readiness (a provider 429 or timeout) is still a failed pass. Nor does `post_failed`:
+// runIntake throws PostFailedError after it, so a post failure is an intake error and backs off.
+const ERROR_RUN_RESETS = new Set(["asked", "ready", "check_failed", "unparked"]);
 
 function errorMessage(err: unknown): string {
   return (err instanceof Error ? err.message : String(err)).slice(0, ERROR_CHARS);
@@ -315,8 +317,11 @@ export class ProjectAgent extends DurableObject<Env> {
    * closed. Otherwise the comment is classified:
    * - status: reply with the item's status (or "not tracking" on an untracked ticket)
    * - other: reply with what Phil can do
-   * - pick_up / recheck: a ready item gets its status (no second "Queued"); a live item is un-parked
-   *   and woken; an untracked ticket gets a new item
+   * - pick_up: a ready item gets its status (no second "Queued")
+   * - recheck: a ready item goes back to `checking` and gets a new pass (the ticket may have changed)
+   * - pick_up / recheck: a live item is un-parked and woken; an untracked ticket gets a new item
+   * A status reply on an item that needs attention (parked, or its last pass check_failed) says to
+   * try `@phil recheck`.
    */
   private async onMention(project: Project, item: Item | null, event: TicketEvent): Promise<void> {
     if (item?.state === "dropped") {
@@ -358,7 +363,13 @@ export class ProjectAgent extends DurableObject<Env> {
       await this.enter(project, event, "mention", false);
       return;
     }
-    if (intent === "status" || item.state === "ready") return this.reply(project, item, item.externalId, statusComment(item));
+    if (intent === "status" || (item.state === "ready" && intent === "pick_up")) {
+      return this.reply(project, item, item.externalId, statusComment(item, await itemAttention(db, item)));
+    }
+    if (item.state === "ready") {
+      await setItem(db, item.id, { state: "checking" });
+      await appendEvent(db, item.id, "recheck_requested", { from: "ready" });
+    }
     await this.unpark(item);
     await this.wake(item, false);
   }

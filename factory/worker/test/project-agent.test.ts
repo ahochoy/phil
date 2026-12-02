@@ -10,6 +10,7 @@ import {
   getItem,
   getItemByExternal,
   getProject,
+  itemAttention,
   listEvents,
   setItem,
   upsertItem,
@@ -33,6 +34,7 @@ class FakeAdapter implements TicketAdapter {
   readonly posted: { externalId: string; body: string; id: string }[] = [];
   getCalls = 0;
   failGet: Error | null = null;
+  failPost: Error | null = null;
   private next = 1;
 
   ticket(externalId: string, overrides: Partial<Ticket> = {}): Ticket {
@@ -58,6 +60,7 @@ class FakeAdapter implements TicketAdapter {
     return structuredClone(this.ticket(externalId));
   }
   async postComment(externalId: string, body: string): Promise<{ id: string }> {
+    if (this.failPost) throw this.failPost;
     const id = `phil-c${this.next++}`;
     this.posted.push({ externalId, body, id });
     return { id };
@@ -427,6 +430,34 @@ describe("ProjectAgent", { timeout: 30_000 }, () => {
     expect((await t.item(item.externalId))?.pendingSince).toBeNull();
   });
 
+  test("mention with recheck on a ready item runs a new pass", async () => {
+    const t = await setup();
+    const item = await t.existing("ready", { path: "full" });
+    t.script.intents.push("recheck");
+
+    await t.send(t.mention(item.externalId, "@phil recheck, the scope changed"));
+
+    // No status reply: the item goes back to checking and is scheduled like any other wake.
+    expect(t.adapter.posted).toEqual([]);
+    expect(await t.item(item.externalId)).toMatchObject({ state: "checking", pendingSince: t.clock.t });
+    expect(await t.alarmAt()).toBe(t.clock.t + COALESCE_MS);
+
+    t.advance(COALESCE_MS);
+    await t.alarm();
+    expect(t.calls.triage).toBe(1);
+    expect(t.calls.readiness).toBe(1);
+    expect((await t.item(item.externalId))?.state).toBe("ready");
+    expect(t.adapter.posted.map((p) => p.body)).toEqual(["Queued (quick path): Gift wrap at checkout."]);
+  });
+
+  test("an untrusted recheck on a ready item does nothing", async () => {
+    const t = await setup();
+    const item = await t.existing("ready", { path: "full" });
+    await t.send(t.mention(item.externalId, "@phil recheck", { actor: { id: "mallory", isBot: false, isPhil: false, trusted: false } }));
+    expect(t.calls.classify).toEqual([]);
+    expect(await t.item(item.externalId)).toMatchObject({ state: "ready", pendingSince: null });
+  });
+
   test("mention with recheck on a waiting item schedules a coalesced pass", async () => {
     const t = await setup();
     const item = await t.existing("waiting");
@@ -677,6 +708,99 @@ describe("ProjectAgent: intake retries", { timeout: 30_000 }, () => {
     t.advance(2 * MINUTE);
     await t.alarm();
     expect((await t.item(item.externalId))?.state).toBe("ready");
+  });
+
+  test("a failed post is retried with backoff at the next alarm, then the item is ready", async () => {
+    const t = await setup();
+    await t.send(t.event("labeled", "801", { label: "phil" }));
+    const item = (await t.item("801")) as Item;
+    t.adapter.failPost = new Error("GitHub post comment failed: 502");
+
+    // The pass judges the ticket ready, but the queued comment can't be posted.
+    t.advance(COALESCE_MS);
+    await t.alarm();
+    expect(await t.kinds(item.id)).toEqual(["entered", "triaged", "checked", "post_failed", "intake_error"]);
+    expect(await t.item("801")).toMatchObject({ state: "checking" });
+    expect((await t.item("801"))?.pendingSince).not.toBeNull();
+    expect(await t.alarmAt()).toBe(t.clock.t + 2 * MINUTE);
+
+    // Not before the backoff.
+    t.advance(2 * MINUTE - 1);
+    await t.alarm();
+    expect(t.calls.triage).toBe(1);
+
+    // The ticket system is back: the retry posts and the item is ready.
+    t.adapter.failPost = null;
+    t.advance(1);
+    await t.alarm();
+    expect(t.calls.triage).toBe(2);
+    expect(await t.item("801")).toMatchObject({ state: "ready", pendingSince: null });
+    expect(t.adapter.posted.map((p) => p.body)).toEqual(["Queued (quick path): Gift wrap at checkout."]);
+    expect(await t.alarmAt()).toBeNull();
+  });
+
+  test("a post that keeps failing parks the item after the retry cap, and it needs attention", async () => {
+    const t = await setup();
+    const item = await t.existing("checking");
+    t.adapter.failPost = new Error("GitHub post comment failed: 502");
+    await t.send(t.comment(item.externalId, "Bump."));
+    t.advance(COALESCE_MS);
+    for (const delay of [2, 4, 8, 16, 32].map((m) => m * MINUTE)) {
+      await t.alarm();
+      t.advance(delay);
+    }
+    await t.alarm();
+    const kinds = await t.kinds(item.id);
+    expect(kinds.filter((k) => k === "post_failed")).toHaveLength(6);
+    expect(kinds.at(-1)).toBe("intake_parked");
+    const parked = (await t.item(item.externalId)) as Item;
+    expect(parked).toMatchObject({ state: "checking", pendingSince: null });
+    expect(await itemAttention(db, parked)).toBe("parked");
+
+    // `@phil status` says so, with how to try again.
+    t.adapter.failPost = null;
+    t.script.intents.push("status");
+    await t.send(t.mention(item.externalId, "@phil status?"));
+    expect(t.adapter.posted.map((p) => p.body)).toEqual(["I couldn't finish checking this. Say `@phil recheck` to try again."]);
+  });
+
+  test("an item whose last pass was check_failed needs attention until a pass finishes", async () => {
+    const t = await setup();
+    t.script.readiness.push(new JudgeError("readiness: invalid structured output after 2 attempts", "readiness"));
+    await t.send(t.event("labeled", "811", { label: "phil" }));
+    const pending = (await t.item("811")) as Item;
+    // Scheduled, not yet run: nothing to flag.
+    expect(await itemAttention(db, pending)).toBeNull();
+
+    t.advance(COALESCE_MS);
+    await t.alarm();
+    const failed = (await t.item("811")) as Item;
+    expect(failed).toMatchObject({ state: "checking", pendingSince: null });
+    expect(await itemAttention(db, failed)).toBe("check_failed");
+    // No automatic retry, to protect spend.
+    expect(await t.alarmAt()).toBeNull();
+
+    t.script.intents.push("status");
+    await t.send(t.mention("811", "@phil status?"));
+    expect(t.adapter.posted.map((p) => p.body)).toEqual([statusComment(failed, "check_failed")]);
+    expect(statusComment(failed, "check_failed")).toBe("I couldn't finish checking this. Say `@phil recheck` to try again.");
+
+    // A recheck runs a pass that finishes: the flag clears.
+    t.script.intents.push("recheck");
+    await t.send(t.mention("811", "@phil recheck"));
+    expect(await itemAttention(db, (await t.item("811")) as Item)).toBeNull();
+    t.advance(COALESCE_MS);
+    await t.alarm();
+    const done = (await t.item("811")) as Item;
+    expect(done.state).toBe("ready");
+    expect(await itemAttention(db, done)).toBeNull();
+  });
+
+  test("statusComment without attention is unchanged for a checking item", () => {
+    const checking = { state: "checking", openQuestions: [], path: null } as unknown as Item;
+    expect(statusComment(checking)).toBe("I'm checking this ticket now.");
+    expect(statusComment(checking, null)).toBe("I'm checking this ticket now.");
+    expect(statusComment(checking, "parked")).toBe("I couldn't finish checking this. Say `@phil recheck` to try again.");
   });
 
   test("a failure in the error bookkeeping keeps the item pending and the alarm armed", async () => {

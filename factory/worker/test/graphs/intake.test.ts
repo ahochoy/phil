@@ -6,7 +6,7 @@ import type { ProjectContext } from "../../src/context";
 import { type Item, type Path, type Project, appendEvent, createProject, getItem, listEvents, upsertItem } from "../../src/db/repo";
 import { d1Sql } from "../../src/db/sql";
 import type { Env } from "../../src/env";
-import { runIntake, type IntakeDeps } from "../../src/graphs/intake";
+import { PostFailedError, runIntake, type IntakeDeps } from "../../src/graphs/intake";
 import { JudgeError, type JudgeDeps, type Readiness, type Triage, ticketText } from "../../src/judge/judge";
 import type { Ticket, TicketAdapter } from "../../src/tickets/types";
 
@@ -280,12 +280,15 @@ describe("intake graph", () => {
     expect(adapter.posted[1].body).toBe("I can't start this yet. I need:\n\n1. What copy?");
   });
 
-  test("postComment failure leaves the item checking with a post_failed event and no waiting state", async () => {
+  test("postComment failure leaves the item checking with a post_failed event, and the pass fails", async () => {
     const { judge } = fakeJudge([triaged("full"), triaged("full")], [notReady("Which page?"), notReady("Which page?")]);
     const { adapter, item, run, load, kinds } = await setup(judge);
     adapter.failPost = true;
 
-    expect(await run()).toBe("checking");
+    // The failure reaches the caller (the alarm's backoff), after `post_failed` is recorded.
+    const error = await run().catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(PostFailedError);
+    expect((error as Error).message).toContain("ticket system is down");
     expect(adapter.posted).toHaveLength(0);
     const after = await load();
     expect(after.state).toBe("checking");

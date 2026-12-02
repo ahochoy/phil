@@ -1,5 +1,5 @@
 // What Phil says on a ticket. Short, specific, one comment per pass (design: comment style).
-import type { Item, Path } from "./db/repo";
+import type { Item, NeedsAttention, Path } from "./db/repo";
 import type { ChatGoal } from "./judge/schemas";
 
 const PATH_LABELS: Record<Path, string> = {
@@ -56,8 +56,12 @@ export function agreedGoalComment(goal: { title: string; body: string }, opts: {
   return `${lead}\n\n**${goal.title}**\n\n${goal.body}`;
 }
 
-/** The answer to `@phil status`. */
-export function statusComment(item: Item): string {
+/**
+ * The answer to `@phil status`. An item that needs attention (parked, or its last pass ended on
+ * check_failed) says how to try again; `@phil` sits in inline code, so it's no mention.
+ */
+export function statusComment(item: Item, attention: NeedsAttention = null): string {
+  if (attention !== null) return "I couldn't finish checking this. Say `@phil recheck` to try again.";
   switch (item.state) {
     case "triaging":
     case "checking":

@@ -9,8 +9,10 @@
 // node from its start on resume: `wait` does nothing but interrupt, so resuming never posts twice.
 //
 // Failures end the pass without interrupting, so the thread is never left paused mid-node: a
-// JudgeError restores the item's state and records `check_failed`; a failed post leaves the item
-// `checking` and records `post_failed`. The next runIntake starts a fresh pass.
+// JudgeError restores the item's state and records `check_failed` (no automatic retry, to protect
+// spend); a failed post leaves the item `checking`, records `post_failed`, and runIntake then throws
+// PostFailedError, so the alarm backs off and retries it like any other intake error. The next
+// runIntake starts a fresh pass.
 import "../langgraph-runtime";
 import { Annotation, Command, END, START, StateGraph, interrupt } from "@langchain/langgraph";
 import { D1CheckpointSaver } from "../checkpoint/d1-saver";
@@ -71,6 +73,8 @@ const IntakeState = Annotation.Root({
   agreedGoal: Annotation<AgreedGoal | null>(),
   // Set when a step failed and the pass ends early.
   failed: Annotation<boolean>(),
+  // Set, with `failed`, when the failure was posting a comment: runIntake throws PostFailedError.
+  postError: Annotation<string | null>(),
 });
 type S = typeof IntakeState.State;
 
@@ -102,17 +106,19 @@ function buildGraph(deps: IntakeDeps) {
     return { failed: true };
   };
 
-  // Posts one comment and records its ID. Returns null after recording `post_failed`.
-  const post = async (body: string, purpose: "questions" | "queued"): Promise<string | null> => {
+  // Posts one comment and records its ID. On failure, records `post_failed` and returns the state that
+  // ends the pass as a post failure.
+  const post = async (body: string, purpose: "questions" | "queued"): Promise<Partial<S> | null> => {
     let id: string;
     try {
       ({ id } = await adapter.postComment(deps.item.externalId, body));
     } catch (err) {
-      await appendEvent(db, itemId, "post_failed", { purpose, error: errorMessage(err) });
-      return null;
+      const error = errorMessage(err);
+      await appendEvent(db, itemId, "post_failed", { purpose, error });
+      return { failed: true, postError: `posting the ${purpose} comment failed: ${error}` };
     }
     await appendEvent(db, itemId, "comment_posted", { commentId: id });
-    return id;
+    return null;
   };
 
   return new StateGraph(IntakeState)
@@ -133,6 +139,7 @@ function buildGraph(deps: IntakeDeps) {
         questions: [],
         summary: "",
         failed: false,
+        postError: null,
       };
     })
     .addNode("triage", async (state: S): Promise<Partial<S>> => {
@@ -173,8 +180,8 @@ function buildGraph(deps: IntakeDeps) {
     // `ask` and `queue` post, then record. A crash after the post returns but before the node's
     // checkpoint is written reruns the node on the next pass and posts again.
     .addNode("ask", async (state: S): Promise<Partial<S>> => {
-      const id = await post(questionsComment(state.questions), "questions");
-      if (id === null) return { failed: true };
+      const failure = await post(questionsComment(state.questions), "questions");
+      if (failure) return failure;
       await setItem(db, itemId, { state: "waiting", openQuestions: state.questions });
       await appendEvent(db, itemId, "asked", { questions: state.questions });
       return {};
@@ -186,8 +193,8 @@ function buildGraph(deps: IntakeDeps) {
     })
     .addNode("queue", async (state: S): Promise<Partial<S>> => {
       const ticket = state.ticket as Ticket;
-      const id = await post(queuedComment(state.path as Path, state.summary || ticket.title), "queued");
-      if (id === null) return { failed: true };
+      const failure = await post(queuedComment(state.path as Path, state.summary || ticket.title), "queued");
+      if (failure) return failure;
       await setItem(db, itemId, { state: "ready", openQuestions: [] });
       await appendEvent(db, itemId, "ready", { path: state.path });
       return {};
@@ -203,7 +210,19 @@ function buildGraph(deps: IntakeDeps) {
 }
 
 /**
- * Runs one intake pass for the item and returns its resulting state. A thread paused at `wait` is
+ * Thrown by runIntake when the pass ended because Phil's comment couldn't be posted (`post_failed` is
+ * already recorded). The alarm treats it like any other intake error: back off, then park.
+ */
+export class PostFailedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PostFailedError";
+  }
+}
+
+/**
+ * Runs one intake pass for the item and returns its resulting state. Throws PostFailedError when a
+ * comment couldn't be posted. A thread paused at `wait` is
  * resumed with "recheck" (back to load_ticket); any other thread (new, finished, or ended by a
  * failure) starts a fresh pass from load_ticket.
  */
@@ -213,7 +232,8 @@ export async function runIntake(deps: IntakeDeps): Promise<ItemState> {
   const snapshot = await graph.getState(config);
   const paused = snapshot.tasks.some((t) => t.interrupts.length > 0);
   // A fresh pass needs a non-empty input: LangGraph rejects an input that writes no channel.
-  await graph.invoke(paused ? new Command({ resume: RECHECK }) : { itemId: deps.item.id }, config);
+  const result = await graph.invoke(paused ? new Command({ resume: RECHECK }) : { itemId: deps.item.id }, config);
+  if (result.postError) throw new PostFailedError(result.postError);
   const item = await getItem(deps.db, deps.item.id);
   if (!item) throw new Error(`item ${deps.item.id} not found`);
   return item.state;

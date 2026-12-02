@@ -39,5 +39,19 @@ describe("ItemDetail", () => {
     expect(within(readiness).getByText("$0.0500")).toBeInTheDocument();
     const triage = screen.getByRole("cell", { name: "triage" }).closest("tr")!;
     expect(within(triage).getByText("$0.0100")).toBeInTheDocument();
+    // Nothing to flag on this item.
+    expect(screen.queryByText("needs attention")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["check_failed", "The last check failed. Say @phil recheck on the ticket to try again."],
+    ["parked", "Checking failed too many times in a row. Say @phil recheck on the ticket to try again."],
+  ] as const)("shows a needs-attention marker and why, for %s", async (needsAttention, why) => {
+    stubFetch({
+      "GET /api/items/i1": { body: { item: item({ state: "checking", needsAttention }), events: [], modelCalls: [] } },
+    });
+    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    expect(await screen.findByText("needs attention")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(why);
   });
 });

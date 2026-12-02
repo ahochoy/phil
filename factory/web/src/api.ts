@@ -22,6 +22,8 @@ export type Project = {
 export type ProjectInput = Omit<Project, "id" | "sourceParentRef"> & { sourceParentRef?: string | null };
 
 export type ItemState = "triaging" | "checking" | "waiting" | "ready" | "dropped";
+/** Why an item is stuck with nothing scheduled (worker/src/db/repo.ts, NeedsAttention). */
+export type NeedsAttention = "check_failed" | "parked" | null;
 export type Item = {
   id: string;
   projectId: string;
@@ -38,6 +40,7 @@ export type Item = {
   costUsd: number;
   pendingSince: number | null;
   updatedAt: number;
+  needsAttention: NeedsAttention;
 };
 export type ItemEvent = { id: string; itemId: string | null; at: number; kind: string; detail: Record<string, unknown> };
 export type ModelCall = {

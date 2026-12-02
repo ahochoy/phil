@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Link, useParams } from "react-router";
 import { api, type Item, type ItemEvent, type ModelCall } from "../api";
 import { TicketLink } from "../components/TicketLink";
-import { formatCost, formatPath, formatTime } from "../format";
+import { attentionReason, formatCost, formatPath, formatTime } from "../format";
 
 type Detail = { item: Item; events: ItemEvent[]; modelCalls: ModelCall[] };
 
@@ -51,7 +51,17 @@ export function ItemDetail() {
         <Title order={2}>{item.title}</Title>
         <TicketLink url={item.externalUrl} label={item.externalKey} />
         <Badge variant="light">{item.state}</Badge>
+        {item.needsAttention && (
+          <Badge color="red" variant="filled">
+            needs attention
+          </Badge>
+        )}
       </Group>
+      {item.needsAttention && (
+        <Alert color="red" role="alert">
+          {attentionReason(item.needsAttention)}
+        </Alert>
+      )}
       <Text>
         Path: {formatPath(item.path)} · Cost: {formatCost(item.costUsd)} · Last activity: {formatTime(item.updatedAt)}
       </Text>

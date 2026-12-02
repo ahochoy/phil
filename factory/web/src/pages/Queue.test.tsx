@@ -44,6 +44,30 @@ describe("Queue", () => {
     expect(within(second).getByText("$0.5000")).toBeInTheDocument();
   });
 
+  it("marks items that need attention, and only those", async () => {
+    stubFetch({
+      "GET /api/projects/p1/items": {
+        body: {
+          items: [
+            item({ id: "i1", title: "Judged badly", needsAttention: "check_failed" }),
+            item({ id: "i2", title: "Kept failing", needsAttention: "parked" }),
+            item({ id: "i3", title: "Fine", needsAttention: null }),
+          ],
+        },
+      },
+    });
+    renderRoute(<Queue projectId="p1" />, "/");
+
+    const failed = (await screen.findByText("Judged badly")).closest("tr")!;
+    expect(within(failed).getByTitle("The last check failed. Say @phil recheck on the ticket to try again.")).toHaveTextContent("needs attention");
+    const parked = screen.getByText("Kept failing").closest("tr")!;
+    expect(within(parked).getByTitle("Checking failed too many times in a row. Say @phil recheck on the ticket to try again.")).toHaveTextContent(
+      "needs attention",
+    );
+    const fine = screen.getByText("Fine").closest("tr")!;
+    expect(within(fine).queryByText("needs attention")).not.toBeInTheDocument();
+  });
+
   it("does not turn an unsafe ticket URL into a link", async () => {
     stubFetch({
       "GET /api/projects/p1/items": {

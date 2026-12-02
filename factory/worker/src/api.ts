@@ -4,10 +4,10 @@
 //   GET   /api/projects                 → 200 {projects}
 //   POST  /api/projects                 → 201 {project}; 409 on an overlapping source
 //   PATCH /api/projects/:id             → 200 {project}; status goes through the agent's setPaused
-//   GET   /api/projects/:id/items       → 200 {items}
+//   GET   /api/projects/:id/items       → 200 {items}, each with needsAttention (repo.ts, NeedsAttention)
 //   POST  /api/projects/:id/chats       → 201 {chat}
 //   GET   /api/projects/:id/chat        → 101, the chat WebSocket, handled by the project's ProjectAgent
-//   GET   /api/items/:id                → 200 {item, events, modelCalls}
+//   GET   /api/items/:id                → 200 {item (with needsAttention), events, modelCalls}
 import { z } from "zod";
 import {
   type Project,
@@ -16,8 +16,9 @@ import {
   createProject,
   getItem,
   getProject,
+  itemAttention,
   listEvents,
-  listItems,
+  listItemsWithAttention,
   listModelCalls,
   listProjects,
   updateProject,
@@ -173,7 +174,7 @@ async function route(request: Request, env: Env): Promise<Response> {
       const refused = allow("GET");
       if (refused) return refused;
       if (!(await getProject(db, id))) return errorResponse(404, "project not found");
-      return json(200, { items: await listItems(db, id) });
+      return json(200, { items: await listItemsWithAttention(db, id) });
     }
     if (sub === "chats") {
       const refused = allow("POST");
@@ -199,8 +200,8 @@ async function route(request: Request, env: Env): Promise<Response> {
     const id = segments[1];
     const item = UUID.test(id) ? await getItem(db, id) : null;
     if (!item) return errorResponse(404, "item not found");
-    const [events, modelCalls] = await Promise.all([listEvents(db, id), listModelCalls(db, id)]);
-    return json(200, { item, events, modelCalls });
+    const [events, modelCalls, needsAttention] = await Promise.all([listEvents(db, id), listModelCalls(db, id), itemAttention(db, item)]);
+    return json(200, { item: { ...item, needsAttention }, events, modelCalls });
   }
 
   return errorResponse(404, "not found");

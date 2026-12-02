@@ -1,9 +1,9 @@
-import { Alert, Badge, List, Table, Text } from "@mantine/core";
+import { Alert, Badge, Group, List, Table, Text } from "@mantine/core";
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router";
 import { api, type Item } from "../api";
 import { TicketLink } from "../components/TicketLink";
-import { formatCost, formatPath, formatTime } from "../format";
+import { attentionReason, formatCost, formatPath, formatTime } from "../format";
 
 const POLL_MS = 10_000;
 
@@ -77,7 +77,14 @@ export function Queue({ projectId }: { projectId: string }) {
                   <Link to={`/items/${item.id}`}>{item.title}</Link>
                 </Table.Td>
                 <Table.Td>
-                  <Badge variant="light">{item.state}</Badge>
+                  <Group gap={4} wrap="nowrap">
+                    <Badge variant="light">{item.state}</Badge>
+                    {item.needsAttention && (
+                      <Badge color="red" variant="filled" title={attentionReason(item.needsAttention)}>
+                        needs attention
+                      </Badge>
+                    )}
+                  </Group>
                 </Table.Td>
                 <Table.Td>{formatPath(item.path)}</Table.Td>
                 <Table.Td>

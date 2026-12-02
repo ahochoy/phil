@@ -62,6 +62,7 @@ export function item(over: Partial<Item>): Item {
     costUsd: 0.0123,
     pendingSince: null,
     updatedAt: Date.parse("2026-12-02T10:00:00Z"),
+    needsAttention: null,
     ...over,
   };
 }

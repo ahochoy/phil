@@ -2,7 +2,7 @@ import { SELF, applyD1Migrations, runInDurableObject, type D1Migration } from "c
 import { env } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import { clearAccessKeyCache } from "../src/access";
-import { appendEvent, createProject, getProject, recordModelCall, upsertItem, type Project } from "../src/db/repo";
+import { type Item, appendEvent, createProject, getProject, recordModelCall, setItem, upsertItem, type Project } from "../src/db/repo";
 import { d1Sql } from "../src/db/sql";
 import type { ProjectAgent } from "../src/project-agent";
 import { CERTS_URL, type AccessKey, accessJwt, accessKey, jwksRoute, mockFetch } from "./support/access";
@@ -256,7 +256,7 @@ describe("items and chats", () => {
     const res = await api(`/api/projects/${project.id}/items`);
     expect(res.status).toBe(200);
     const body = (await res.json()) as { items: { updatedAt: number }[] };
-    expect(body).toEqual({ items: [item] });
+    expect(body).toEqual({ items: [{ ...item, needsAttention: null }] });
     // Last activity for the queue page.
     expect(body.items[0].updatedAt).toEqual(expect.any(Number));
     expect(body.items[0].updatedAt).toBeGreaterThan(0);
@@ -277,6 +277,34 @@ describe("items and chats", () => {
     expect(body.events.map((e) => e.kind)).toEqual(["entered"]);
     expect(body.modelCalls).toMatchObject([{ step: "triage", model: "m", inputTokens: 10, costUsd: 0.001 }]);
     expect((await api(`/api/items/${MISSING}`)).status).toBe(404);
+  });
+
+  test("items say whether they need attention: check_failed, parked, or null", async () => {
+    const project = await seedProject();
+    const make = async (n: number, state: Item["state"], kinds: string[], pendingSince: number | null = null) => {
+      const { item } = await upsertItem(db, project.id, { kind: "github", externalId: String(n), externalKey: `#${n}`, externalUrl: `https://github.com/acme/shop/issues/${n}`, title: `T${n}` });
+      await setItem(db, item.id, { state, pendingSince });
+      for (const kind of kinds) await appendEvent(db, item.id, kind, {});
+      return item.id;
+    };
+    const expected = new Map<string, unknown>([
+      [await make(1, "checking", ["entered", "triaged", "check_failed"]), "check_failed"],
+      [await make(2, "checking", ["entered", "intake_error", "post_failed", "intake_error", "intake_parked"]), "parked"],
+      // Unparked, or a later pass that moved on, or a retry already scheduled: nothing to flag.
+      [await make(3, "checking", ["intake_parked", "unparked"]), null],
+      [await make(4, "waiting", ["check_failed", "triaged", "checked", "asked"]), null],
+      [await make(5, "checking", ["check_failed"], Date.now()), null],
+      // Ready and dropped items never need attention.
+      [await make(6, "ready", ["check_failed"]), null],
+      [await make(7, "dropped", ["intake_parked"]), null],
+    ]);
+
+    const list = (await (await api(`/api/projects/${project.id}/items`)).json()) as { items: { id: string; needsAttention: unknown }[] };
+    expect(new Map(list.items.map((i) => [i.id, i.needsAttention]))).toEqual(expected);
+    for (const [id, attention] of expected) {
+      const detail = (await (await api(`/api/items/${id}`)).json()) as { item: { needsAttention: unknown } };
+      expect(detail.item.needsAttention).toBe(attention);
+    }
   });
 
   test("POST /api/projects/:id/chats creates a chat", async () => {
