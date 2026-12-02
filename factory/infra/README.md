@@ -91,7 +91,7 @@ terraform plan
 terraform apply
 ```
 
-Read the plan before applying. Expect: D1 database, Access application and policy, custom domain and six secrets to be created, and the AI Gateway and secrets store to be imported (the gateway may show in-place changes to caching, rate limiting, logging and authentication, since Terraform now manages those settings).
+Read the plan before applying. Expect: D1 database, two Access applications (the factory and the webhook bypass) with their two policies, custom domain and six secrets to be created, and the AI Gateway and secrets store to be imported (the gateway may show in-place changes to caching, rate limiting, logging and authentication, since Terraform now manages those settings).
 
 Things to know:
 
@@ -99,7 +99,7 @@ Things to know:
 - **Secrets that already exist** in the store from the spikes (same names) make apply fail with a conflict. Either delete them (`npx wrangler secrets-store secret delete <store_id> --secret-id <id> --remote`) or import them (`terraform import 'cloudflare_secrets_store_secret.factory["<name>"]' <account_id>/<store_id>/<secret_id>`).
 - **The custom domain needs the Worker to exist.** If apply fails on `cloudflare_workers_custom_domain`, finish steps 5 to 7, then run `terraform apply` again.
 - **Resource support:** every resource here exists in provider 5.29.0 (`cloudflare_d1_database`, `cloudflare_ai_gateway`, `cloudflare_secrets_store`, `cloudflare_secrets_store_secret`, `cloudflare_zero_trust_access_policy`, `cloudflare_zero_trust_access_application`, `cloudflare_workers_custom_domain`). Nothing falls back to a manual step except the two apps above, `ACCESS_TEAM_DOMAIN` (step 5) and the Worker code itself.
-- **Webhooks bypass Access.** GitHub and Linear cannot log in, so a second Access application covers `<domain>/webhooks` with a bypass policy for everyone. Webhooks are authenticated by their HMAC signature (checked in the Worker), not by Access. Everything else on the hostname needs the Access login.
+- **Webhooks bypass Access.** GitHub and Linear cannot log in, so a second Access application covers `<domain>/webhooks` and `<domain>/webhooks/*` with a bypass policy for everyone. Webhooks are authenticated by their HMAC signature (checked in the Worker), not by Access. Everything else on the hostname needs the Access login.
 - **No `workers.dev` URL.** `wrangler.jsonc` sets `"workers_dev": false`, so the Worker is reachable only through the custom domain (Access, plus the webhook bypass).
 - **`prevent_destroy`** is set on the AI Gateway and the secrets store, since both were adopted from the existing account. To remove them on purpose, edit the lifecycle block first.
 - **AI Gateway log payload:** `ai_gateway_log_payload` (default false) controls `collect_logs`. Payloads contain ticket text, so turn it on only while debugging.

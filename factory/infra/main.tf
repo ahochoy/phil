@@ -138,6 +138,13 @@ resource "cloudflare_zero_trust_access_application" "webhooks" {
   type       = "self_hosted"
   domain     = "${var.hostname}/webhooks"
 
+  # A bare path may match only exactly, and `/webhooks/*` does not cover `/webhooks` itself,
+  # so cover both so that /webhooks/github and /webhooks/linear are certain to bypass Access.
+  destinations = [
+    { type = "public", uri = "${var.hostname}/webhooks" },
+    { type = "public", uri = "${var.hostname}/webhooks/*" },
+  ]
+
   policies = [{
     id         = cloudflare_zero_trust_access_policy.webhooks_bypass.id
     precedence = 1
