@@ -1,0 +1,13 @@
+# Copy to terraform.tfvars (gitignored) and fill in. Placeholders only.
+# Secret values are NOT set here. Export them as TF_VAR_* environment variables (see README).
+
+account_id   = "00000000000000000000000000000000"
+zone_id      = "00000000000000000000000000000000"
+hostname     = "phil.example.com"
+access_email = "you@example.com"
+
+# ID of the existing secrets store: npx wrangler secrets-store store list --remote
+secrets_store_id = "00000000000000000000000000000000"
+
+# access_session_duration = "24h"
+# ai_gateway_log_payload  = false

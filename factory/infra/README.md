@@ -1,0 +1,154 @@
+# Phil factory: infrastructure and setup guide
+
+Follow these steps to deploy your own copy of the factory.
+
+## What Phil does
+
+Phil takes a ticket from GitHub or Linear and works out whether it is ready to build. Label an issue `phil` (or mention `@phil` in a comment) and Phil reads it, asks questions on the ticket when something is unclear or risky, and marks it ready when the goal is agreed. You watch the queue and chat with Phil in the web app. This is phase 1 (intake): Phil does not write code yet.
+
+Cloudflare resources are declared with Terraform (this directory). The Worker's code is deployed with wrangler. The GitHub App and the Linear OAuth app are created by hand.
+
+Mentions on public GitHub repos only count from owners, members and collaborators. Anyone else can comment, but Phil ignores them.
+
+## 1. Prerequisites
+
+- A Cloudflare account on the Workers Paid plan.
+- A domain on Cloudflare (a zone you control) for the factory's hostname, for example `phil.example.com`.
+- Terraform 1.5 or newer.
+- Node 22 and npm 11. Run `npm install` in `factory/` once.
+- wrangler logged in: `npx wrangler login` (check with `npx wrangler whoami`).
+- A Cloudflare API token for Terraform, exported as `CLOUDFLARE_API_TOKEN`. Give it edit permission on: D1, Workers Scripts, Workers Routes (zone), Secrets Store, AI Gateway, and Access (Apps and Policies).
+- The GitHub and Linear organisations you want Phil on.
+
+Pick the hostname now. It appears in the webhook URLs below as `<domain>`.
+
+## 2. Create the GitHub App
+
+GitHub, Settings, Developer settings, GitHub Apps, New GitHub App.
+
+- Name: `phil`. If taken, use the nearest free name such as `phil-factory`. The bot is then `<slug>[bot]`.
+- Homepage URL: anything, for example `https://<domain>`.
+- Webhook: active. URL `https://<domain>/webhooks/github`. Set a webhook secret and keep it: it becomes `TF_VAR_github_webhook_secret`.
+- Repository permissions:
+  - Issues: read and write
+  - Metadata: read
+  - Contents: read (phase 2 needs it; phase 1 does not read code)
+- Subscribe to events: Issues, Issue comment.
+- Where can this app be installed: only on your account, unless you know you need otherwise.
+
+Then:
+
+1. Create the app, and note the **App ID** (`GITHUB_APP_ID`) and the **slug** from the app's URL (`GITHUB_APP_SLUG`).
+2. Generate a private key. GitHub downloads a `.pem` file. Its contents become `TF_VAR_github_app_private_key`. Keep the file out of the repo.
+3. Install the app on the repositories Phil should watch (Install App, choose repositories).
+
+## 3. Create the Linear OAuth app
+
+Linear, Settings, API, OAuth applications, New.
+
+- Name: `Phil`.
+- Enable client credentials, and enable the app actor (so Phil acts as its own user, `actor=app`).
+- Scopes: read and write.
+- Webhooks: enable. URL `https://<domain>/webhooks/linear`. Resource types: Issue, Comment, IssueLabel. Keep the signing secret: it becomes `TF_VAR_linear_webhook_secret`.
+- Note the **client ID** (`LINEAR_CLIENT_ID`) and **client secret** (`TF_VAR_linear_client_secret`).
+
+Install the app in your workspace with the app actor, then find the app user's ID (`LINEAR_APP_USER_ID`). Phil uses it to ignore its own events. Two ways:
+
+- In the Linear API explorer or with `curl`, request a client-credentials token for the app, then run the GraphQL query `{ viewer { id name } }` with that token. The `id` returned is the app user's ID.
+- Or open the app user's profile in the workspace member list. Its ID is in the GraphQL `users` query: `{ users { nodes { id name app } } }`, the node named Phil with `app: true`.
+
+## 4. Apply the Terraform
+
+Other values you need first:
+
+- Your account ID and the zone ID of your domain (dashboard, right sidebar).
+- The ID of the existing secrets store: `npx wrangler secrets-store store list --remote`. (One store per account during the beta. If none exists, create one with `npx wrangler secrets-store store create default_secrets_store --remote`.)
+- An AI Gateway token. In the dashboard, AI, AI Gateway, `default`, Settings, turn on authentication and create a token. Gateway `default` already exists from the spikes. Terraform adopts it through `imports.tf` instead of recreating it.
+- An OpenRouter API key.
+- Your login email for Access.
+
+Configure:
+
+```sh
+cd factory/infra
+cp terraform.tfvars.example terraform.tfvars   # fill in account_id, zone_id, hostname, access_email, secrets_store_id
+export CLOUDFLARE_API_TOKEN=...
+export TF_VAR_openrouter_api_key=...
+export TF_VAR_ai_gateway_token=...
+export TF_VAR_github_app_private_key="$(cat /path/to/private-key.pem)"
+export TF_VAR_github_webhook_secret=...
+export TF_VAR_linear_client_secret=...
+export TF_VAR_linear_webhook_secret=...
+```
+
+`terraform.tfvars` is gitignored and holds no secrets. Never write a secret value in a `.tf` or tfvars file.
+
+Then:
+
+```sh
+terraform init
+terraform plan
+terraform apply
+```
+
+Read the plan before applying. Expect: D1 database, Access application and policy, custom domain and six secrets to be created, and the AI Gateway and secrets store to be imported (the gateway may show in-place changes to caching, rate limiting, logging and authentication, since Terraform now manages those settings).
+
+Things to know:
+
+- **Secret values end up in Terraform state.** The provider cannot read them back, but it stores what you supplied. Use a remote backend with encryption (for example an encrypted S3 bucket or Terraform Cloud) rather than local state, and never commit state. `.gitignore` already excludes it.
+- **Secrets that already exist** in the store from the spikes (same names) make apply fail with a conflict. Either delete them (`npx wrangler secrets-store secret delete <store_id> --secret-id <id> --remote`) or import them (`terraform import 'cloudflare_secrets_store_secret.factory["<name>"]' <account_id>/<store_id>/<secret_id>`).
+- **The custom domain needs the Worker to exist.** If apply fails on `cloudflare_workers_custom_domain`, finish steps 5 to 7, then run `terraform apply` again.
+- **Resource support:** every resource here exists in provider 5.29.0 (`cloudflare_d1_database`, `cloudflare_ai_gateway`, `cloudflare_secrets_store`, `cloudflare_secrets_store_secret`, `cloudflare_zero_trust_access_policy`, `cloudflare_zero_trust_access_application`, `cloudflare_workers_custom_domain`). Nothing falls back to a manual step except the two apps above, `ACCESS_TEAM_DOMAIN` (step 5) and the Worker code itself.
+- **AI Gateway log payload:** `ai_gateway_log_payload` (default false) controls `collect_logs`. Payloads contain ticket text, so turn it on only while debugging.
+
+## 5. Copy the outputs into `wrangler.jsonc`
+
+`terraform output` prints the values. Edit `factory/worker/wrangler.jsonc`:
+
+| Field | Value |
+| --- | --- |
+| `d1_databases[0].database_id` | output `d1_database_id` |
+| `secrets_store_secrets[*].store_id` (all six) | output `secrets_store_id` |
+| `vars.ACCOUNT_ID` | your Cloudflare account ID |
+| `vars.AI_GATEWAY_ID` | output `ai_gateway_id` (`default`) |
+| `vars.ACCESS_AUD` | output `access_aud` |
+| `vars.ACCESS_TEAM_DOMAIN` | your Zero Trust team domain, for example `myteam.cloudflareaccess.com` (dashboard, Zero Trust, Settings, Custom Pages, or the team name you chose at Zero Trust onboarding) |
+| `vars.GITHUB_APP_ID` | the App ID from step 2 |
+| `vars.GITHUB_APP_SLUG` | the app slug from step 2 |
+| `vars.LINEAR_CLIENT_ID` | the client ID from step 3 |
+| `vars.LINEAR_APP_USER_ID` | the app user's ID from step 3 |
+
+None of these are secret, so committing them is fine. The secret names in `secrets_store_secrets` must stay as they are: they match what Terraform created.
+
+## 6. Run the D1 migrations
+
+```sh
+cd factory/worker
+npx wrangler d1 migrations apply phil-factory --remote
+```
+
+## 7. Build the web app and deploy
+
+From `factory/`:
+
+```sh
+npm run build -w web
+npx wrangler deploy -c worker/wrangler.jsonc
+```
+
+If step 4's apply stopped at the custom domain, run `terraform apply` once more in `factory/infra`.
+
+## 8. Register a first project and verify
+
+1. Open `https://<domain>`. Access asks you to log in with the allowed email.
+2. Register a project in the web app: pick the GitHub repository (or Linear team) Phil should watch.
+3. In that repository, create an issue and label it `phil`. Within a minute or two the item appears in the queue, and Phil comments on the issue or marks it ready.
+4. Try a Linear issue the same way, and a `@phil` comment.
+
+## Troubleshooting
+
+- **401 from `/webhooks/*`:** a signature check failed. The webhook secret in GitHub or Linear does not match the one in the Secrets Store (`github-webhook-secret`, `linear-webhook-secret`), or the Linear delivery is older than the allowed age (check your clock). Fix the secret in Terraform (`terraform apply`), then redeliver from the GitHub App's Advanced tab or by re-triggering in Linear. The Worker deliberately says nothing about why.
+- **403 from `/api/*` or the WebSocket:** either the Origin guard (state-changing requests must come from the same origin as the app, so use the app at `https://<domain>` and not another host or a script), or Access (wrong `ACCESS_AUD` or `ACCESS_TEAM_DOMAIN`, not logged in, or an email not in the policy).
+- **Secrets are empty or "not found" at runtime:** the `store_id` or a `secret_name` in `wrangler.jsonc` differs from what Terraform created, or the secret's scope does not include `workers`.
+- **Apply cannot find the Worker:** deploy first (step 7), then apply again.
+- **Linear payload fields still to verify against a live delivery:** Phil's code assumes the app user ID arrives as `actor.id` with `actor.type` of `user` or `app`, that Comment webhooks carry only `issueId` and `userId` (so the issue is looked up through the API), and that a mention of the app user appears as a node id in `data.bodyData`. If Phil ignores a Linear comment it should have acted on, record a real payload and compare these fields.
