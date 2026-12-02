@@ -163,6 +163,20 @@ describe("webhook routes", () => {
     expect(await runInDurableObject(stub, (_agent: ProjectAgent, state) => state.storage.getAlarm())).toEqual(expect.any(Number));
   });
 
+  test("GitHub owner/repo matches whatever its case: a project registered as Acme/Widgets gets acme/widgets events", async () => {
+    const suffix = crypto.randomUUID().slice(0, 8);
+    const project = await seedProject("github", `Acme/Widgets-${suffix}`);
+    expect((await github("issues", labeledOn(`acme/widgets-${suffix}`))).status).toBe(202);
+    const items = await eventually(() => listItems(db, project.id), (found) => found.length === 1);
+    expect(items[0]).toMatchObject({ externalId: "42", state: "checking" });
+    expect(await unroutedFor(`acme/widgets-${suffix}`)).toEqual([]);
+
+    // And the other way round: a lowercase registration gets a mixed-case delivery.
+    const lower = await seedProject("github", `acme/gadgets-${suffix}`);
+    expect((await github("issues", labeledOn(`ACME/Gadgets-${suffix}`))).status).toBe(202);
+    await eventually(() => listItems(db, lower.id), (found) => found.length === 1);
+  });
+
   test("webhooks return 202 before intake finishes", async () => {
     const project = await seedProject("github", uniqueRepo());
     const stub = env.PROJECT_AGENT.getByName(project.id);

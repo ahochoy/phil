@@ -10,6 +10,7 @@ import {
   findProjectBySource,
   getChat,
   getItem,
+  getProject,
   listEvents,
   listModelCalls,
   philCommentIds,
@@ -90,6 +91,26 @@ test("findProjectBySource matches a Linear project, falling back to its team", a
   expect((await findProjectBySource(db, "linear", "proj-in-f", "team-f"))?.id).toBe(team.id);
   expect((await findProjectBySource(db, "linear", "team-f"))?.id).toBe(team.id);
   expect(await findProjectBySource(db, "linear", "proj-x", "team-unknown")).toBeNull();
+});
+
+test("GitHub sources are stored lowercase and matched whatever their case; Linear refs are left alone", async () => {
+  const gh = await createProject(db, projectInput({ sourceRef: "Acme/Case-Repo", repo: "Acme/Case-Repo" }));
+  expect(gh).toMatchObject({ sourceRef: "acme/case-repo", repo: "acme/case-repo" });
+  expect(await getProject(db, gh.id)).toMatchObject({ sourceRef: "acme/case-repo", repo: "acme/case-repo" });
+  expect((await findProjectBySource(db, "github", "acme/case-repo"))?.id).toBe(gh.id);
+  expect((await findProjectBySource(db, "github", "ACME/Case-Repo"))?.id).toBe(gh.id);
+  // A differently cased copy overlaps.
+  await expect(createProject(db, projectInput({ sourceRef: "ACME/CASE-REPO" }))).rejects.toBeInstanceOf(SourceOverlapError);
+  // updateProject normalises too.
+  expect(await updateProject(db, gh.id, { sourceRef: "Acme/Case-Repo-2", repo: "Acme/Other" })).toMatchObject({
+    sourceRef: "acme/case-repo-2",
+    repo: "acme/other",
+  });
+
+  const team = "ABCDEF00-0000-4000-8000-00000000CAFE";
+  const lin = await createProject(db, projectInput({ sourceKind: "linear", sourceRef: team, repo: "acme/lin" }));
+  expect(lin.sourceRef).toBe(team);
+  expect((await findProjectBySource(db, "linear", team))?.id).toBe(lin.id);
 });
 
 test("upsertItem returns the same item for the same ticket", async () => {

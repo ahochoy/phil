@@ -85,6 +85,12 @@ describe("parseGithubWebhook", () => {
     });
   });
 
+  test("the source ref is the repo's full name in lowercase, so routing ignores case", async () => {
+    const payload = { ...issueCommentMention, repository: { ...issueCommentMention.repository, full_name: "Acme/Widgets" } };
+    const event = await parseGithubWebhook(await webhook("issue_comment", payload), SECRET, SLUG);
+    expect(event?.source).toEqual({ kind: "github", ref: "acme/widgets" });
+  });
+
   test("a comment without a mention is commented", async () => {
     const event = await parseGithubWebhook(await webhook("issue_comment", issueCommentPlain), SECRET, SLUG);
     expect(event?.kind).toBe("commented");

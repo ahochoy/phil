@@ -121,7 +121,7 @@ async function assertNoOverlap(
   const clash =
     source.kind === "github"
       ? await db.first<{ id: string }>(
-          "SELECT id FROM projects WHERE source_kind = 'github' AND source_ref = ? AND id IS NOT ?",
+          "SELECT id FROM projects WHERE source_kind = 'github' AND LOWER(source_ref) = LOWER(?) AND id IS NOT ?",
           [source.ref, excludeId],
         )
       : await db.first<{ id: string }>(
@@ -135,7 +135,18 @@ async function assertNoOverlap(
   }
 }
 
-export async function createProject(db: SqlDb, input: Omit<Project, "id">): Promise<Project> {
+// GitHub treats owner/repo case-insensitively and webhooks send the canonical case, so GitHub refs and
+// the code repo are stored in lowercase and matched that way. Linear refs are UUIDs and left alone.
+function normalizeProject<T extends Omit<Project, "id">>(project: T): T {
+  return {
+    ...project,
+    repo: project.repo.toLowerCase(),
+    ...(project.sourceKind === "github" ? { sourceRef: project.sourceRef.toLowerCase() } : {}),
+  };
+}
+
+export async function createProject(db: SqlDb, raw: Omit<Project, "id">): Promise<Project> {
+  const input = normalizeProject(raw);
   await assertNoOverlap(
     db,
     { kind: input.sourceKind, ref: input.sourceRef, parentRef: input.sourceParentRef ?? null },
@@ -179,7 +190,7 @@ export async function listProjects(db: SqlDb): Promise<Project[]> {
 export async function updateProject(db: SqlDb, id: string, patch: Partial<Omit<Project, "id">>): Promise<Project> {
   const current = await getProject(db, id);
   if (!current) throw new Error(`project ${id} not found`);
-  const next: Project = { ...current, ...patch };
+  const next: Project = normalizeProject({ ...current, ...patch });
   // An explicit undefined clears the parent, since the spread above would otherwise keep it.
   if ("sourceParentRef" in patch && patch.sourceParentRef === undefined) delete next.sourceParentRef;
   const sourceChanged =
@@ -219,6 +230,13 @@ export async function findProjectBySource(
   ref: string,
   parentRef?: string,
 ): Promise<Project | null> {
+  if (kind === "github") {
+    // Stored lowercase; LOWER() also covers a row written before that rule.
+    const row = await db.first<ProjectRow>("SELECT * FROM projects WHERE source_kind = 'github' AND LOWER(source_ref) = ? LIMIT 1", [
+      ref.toLowerCase(),
+    ]);
+    return row ? projectFromRow(row) : null;
+  }
   const row = await db.first<ProjectRow>(
     `SELECT * FROM projects
      WHERE source_kind = ? AND (source_ref = ? OR source_ref = ?)

@@ -154,6 +154,18 @@ describe("projects", () => {
     expect(await runInDurableObject(stub, (_agent: ProjectAgent, state) => state.storage.get("projectId"))).toBeUndefined();
   });
 
+  test("a GitHub sourceRef and repo are stored in lowercase, on POST and PATCH", async () => {
+    const suffix = crypto.randomUUID().slice(0, 8);
+    const created = await api("/api/projects", { method: "POST", json: newProject({ sourceRef: `Acme/Shop-${suffix}`, repo: "Acme/Shop" }) });
+    expect(created.status).toBe(201);
+    const { project } = (await created.json()) as { project: Project };
+    expect(project).toMatchObject({ sourceRef: `acme/shop-${suffix}`, repo: "acme/shop" });
+
+    const patched = await api(`/api/projects/${project.id}`, { method: "PATCH", json: { sourceRef: `ACME/Moved-${suffix}`, repo: "ACME/Moved" } });
+    expect(patched.status).toBe(200);
+    expect(((await patched.json()) as { project: Project }).project).toMatchObject({ sourceRef: `acme/moved-${suffix}`, repo: "acme/moved" });
+  });
+
   test("PATCH with an overlapping source is 409; a new source replaces the whole source", async () => {
     const taken = await seedProject();
     const project = await seedProject();

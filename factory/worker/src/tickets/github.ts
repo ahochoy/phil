@@ -73,7 +73,8 @@ export async function parseGithubWebhook(request: Request, secret: string, appSl
 
   const base = {
     deliveryId,
-    source: { kind: "github" as const, ref: repository.full_name },
+    // Lowercase, like the projects' GitHub refs, so routing ignores case.
+    source: { kind: "github" as const, ref: repository.full_name.toLowerCase() },
     ticket: {
       externalId: String(issue.number),
       externalKey: `${repository.full_name}#${issue.number}`,
