@@ -6,7 +6,8 @@ import { handleWebhook } from "./webhooks";
 export { ProjectAgent } from "./project-agent";
 
 // /api/* (Access-checked, the chat WebSocket included), /webhooks/* (signature-checked). Everything
-// else is for the web app's static assets, which come later; until then it's 404.
+// else is the web app, which wrangler.jsonc's assets binding serves before the Worker runs
+// (run_worker_first lists only /api/* and /webhooks/*), so the 404 below is a backstop.
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const path = new URL(request.url).pathname;

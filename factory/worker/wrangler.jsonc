@@ -6,6 +6,14 @@
   "compatibility_flags": ["nodejs_compat"],
   // Prompts (src/judge/prompts/*.md) are imported as strings, in the bundle and in vitest.
   "rules": [{ "type": "Text", "globs": ["**/*.md"], "fallthrough": true }],
+  // The built web app (npm run build -w web writes ../web/dist), served from the same origin as the API.
+  // The Worker runs first only for /api/* and /webhooks/*; every other path is a static asset, with
+  // the single-page app's index.html as the fallback for client-side routes.
+  "assets": {
+    "directory": "../web/dist",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/webhooks/*"]
+  },
   "d1_databases": [
     { "binding": "DB", "database_name": "phil-factory", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations" }
   ],
