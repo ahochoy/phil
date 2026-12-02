@@ -1,7 +1,7 @@
-import { AIMessage } from "@langchain/core/messages";
+import { AIMessage, HumanMessage } from "@langchain/core/messages";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { Env } from "../../src/env";
-import { DEFAULT_MODELS, makeChatModel, modelFor, usageFrom } from "../../src/model/client";
+import { DEFAULT_MODELS, makeChatModel, modelFor, streamReply, usageFrom } from "../../src/model/client";
 import { PRICES } from "../../src/model/prices";
 
 const secret = (value: string) => ({ get: async () => value }) as unknown as SecretsStoreSecret;
@@ -117,6 +117,37 @@ describe("usageFrom", () => {
       cacheWriteTokens: 40,
       costUsd: 0.00123,
     });
+  });
+
+  test("streamed usage arrives on the final chunk", async () => {
+    const captured: Record<string, unknown>[] = [];
+    const chunk = (body: Record<string, unknown>) =>
+      `data: ${JSON.stringify({ id: "chatcmpl-1", object: "chat.completion.chunk", created: 1, model: HAIKU, ...body })}\n\n`;
+    const sse = [
+      chunk({ choices: [{ index: 0, delta: { role: "assistant", content: "Which " }, finish_reason: null }] }),
+      chunk({ choices: [{ index: 0, delta: { content: "page?" }, finish_reason: null }] }),
+      chunk({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }),
+      // OpenRouter sends usage, with its cost, on a last chunk that has no choices.
+      chunk({
+        choices: [],
+        usage: { prompt_tokens: 1000, completion_tokens: 100, total_tokens: 1100, cost: 0.0042, prompt_tokens_details: { cached_tokens: 600 } },
+      }),
+      "data: [DONE]\n\n",
+    ].join("");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      captured.push(JSON.parse(await new Request(input as RequestInfo, init).text()));
+      return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+    });
+    const model = await makeChatModel(env, { step: "converse", model: HAIKU, tag: { chat: "chat-1" } });
+
+    const tokens: string[] = [];
+    const { text, usage } = await streamReply(model, [new HumanMessage("hi")], (t) => tokens.push(t));
+
+    expect(captured[0].stream).toBe(true);
+    expect(captured[0].stream_options).toEqual({ include_usage: true });
+    expect(tokens).toEqual(["Which ", "page?"]);
+    expect(text).toBe("Which page?");
+    expect(usage).toEqual({ inputTokens: 1000, outputTokens: 100, cacheReadTokens: 600, cacheWriteTokens: 0, costUsd: 0.0042 });
   });
 
   test("usageFrom falls back to PRICES with cache rates", () => {

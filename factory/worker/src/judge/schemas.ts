@@ -74,3 +74,38 @@ export const MatchReply = z
     why: z.string().describe("One or two sentences on why it is, or isn't, the same work."),
   })
   .describe("Which candidate ticket, if any, is the same work as the goal.");
+
+// The goal agreed in chat. Phil files it as a ticket (or comments it on the matching one), so it
+// must say what "done" looks like: at least one acceptance criterion.
+export const ChatGoal = z.object({
+  title: z.string().trim().min(1).max(120),
+  objective: z.string().trim().min(1),
+  acceptanceCriteria: z.array(z.string().trim().min(1)).min(1),
+  constraints: z.array(z.string().trim().min(1)),
+  nonGoals: z.array(z.string().trim().min(1)),
+});
+export type ChatGoal = z.infer<typeof ChatGoal>;
+
+// After each chat reply: is the goal settled? A settled verdict carries the goal; an open one doesn't.
+export const Settled = z
+  .object({ settled: z.boolean(), goal: ChatGoal.nullable() })
+  .refine((s) => !s.settled || s.goal !== null, { message: "settled is true but goal is null" });
+export type Settled = z.infer<typeof Settled>;
+
+export const SettledReply = z
+  .object({
+    settled: z
+      .boolean()
+      .describe("True only when Phil's last reply said what it understood and asked nothing, and nothing open would change the work."),
+    goal: z
+      .object({
+        title: z.string().describe("A short ticket title in the imperative, in the user's terms, under 80 characters."),
+        objective: z.string().describe("One sentence in the user's terms saying what should be true when the work is done."),
+        acceptanceCriteria: z.array(z.string()).describe("Observable, testable criteria, one per entry. At least one."),
+        constraints: z.array(z.string()).describe("Every requirement the user stated or clearly implied. May be empty."),
+        nonGoals: z.array(z.string()).describe("What the user said not to do, or obvious scope a builder might wrongly add. May be empty."),
+      })
+      .nullable()
+      .describe("The agreed goal when settled; null otherwise."),
+  })
+  .describe("Whether the goal of the conversation is settled, and the goal when it is.");

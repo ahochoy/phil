@@ -1,0 +1,426 @@
+import { applyD1Migrations, type D1Migration } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { beforeAll, describe, expect, test } from "vitest";
+import { type Item, type Project, createChat, createProject, getChat, getItem, listEvents } from "../../src/db/repo";
+import { d1Sql } from "../../src/db/sql";
+import type { Env } from "../../src/env";
+import { type ChatDeps, type ChatOutput, chatHistory, runChatTurn } from "../../src/graphs/chat";
+import type { JudgeDeps, Match } from "../../src/judge/judge";
+import type { Ticket, TicketAdapter } from "../../src/tickets/types";
+import { FAKE_USAGE, type Scripted, ScriptedChatModel } from "../support/fake-chat-model";
+
+const db = d1Sql(env.DB);
+let project: Project;
+
+beforeAll(async () => {
+  const { TEST_MIGRATIONS } = env as unknown as { TEST_MIGRATIONS: D1Migration[] };
+  await applyD1Migrations(env.DB, TEST_MIGRATIONS);
+  project = await createProject(db, {
+    name: "Chat",
+    sourceKind: "github",
+    sourceRef: "acme/chat",
+    repo: "acme/chat",
+    status: "active",
+    specMd: "A tea shop.",
+    contextMd: "Next.js storefront.",
+    policyMd: "",
+    settings: {},
+  });
+});
+
+function ticket(n: number, overrides: Partial<Ticket> = {}): Ticket {
+  return {
+    externalId: `id-${n}`,
+    externalKey: `#${n}`,
+    url: `https://github.com/acme/chat/issues/${n}`,
+    title: `Ticket ${n}`,
+    body: `Body of ticket ${n}.`,
+    labels: [],
+    state: "open",
+    comments: [],
+    ...overrides,
+  };
+}
+
+// A ticket system in memory that records every call.
+class FakeAdapter implements TicketAdapter {
+  search: Ticket[] = [];
+  recent: Ticket[] = [];
+  readonly searchCalls: { text: string; opts: { open: true; limit: number } }[] = [];
+  readonly recentCalls: number[] = [];
+  readonly created: { title: string; body: string; labels: string[] }[] = [];
+  readonly posted: { externalId: string; body: string; id: string }[] = [];
+  readonly labelled: { externalId: string; label: string }[] = [];
+  private next = 1;
+
+  async searchTickets(text: string, opts: { open: true; limit: number }): Promise<Ticket[]> {
+    this.searchCalls.push({ text, opts });
+    return structuredClone(this.search);
+  }
+  async recentOpenTickets(limit: number): Promise<Ticket[]> {
+    this.recentCalls.push(limit);
+    return structuredClone(this.recent);
+  }
+  async createTicket(input: { title: string; body: string; labels: string[] }): Promise<Ticket> {
+    this.created.push(input);
+    return ticket(900 + this.created.length, { title: input.title, body: input.body, labels: input.labels });
+  }
+  async postComment(externalId: string, body: string): Promise<{ id: string }> {
+    const id = `phil-c${this.next++}`;
+    this.posted.push({ externalId, body, id });
+    return { id };
+  }
+  async addLabel(externalId: string, label: string): Promise<void> {
+    this.labelled.push({ externalId, label });
+  }
+  async getTicket(): Promise<Ticket> {
+    throw new Error("not used");
+  }
+  async removeLabel(): Promise<void> {
+    throw new Error("not used");
+  }
+}
+
+const GOAL = {
+  title: "Add a gift-wrap option at checkout",
+  objective: "Customers can ask for their order to be gift wrapped at checkout.",
+  acceptanceCriteria: ["A 'Gift wrap' tickbox appears on the checkout page", "The order records whether gift wrap was ticked"],
+  constraints: ["Gift wrap is free"],
+  nonGoals: ["Gift messages"],
+};
+const SETTLED: Scripted = { args: { settled: true, goal: GOAL } };
+const OPEN: Scripted = { args: { settled: false, goal: null } };
+
+function setup(opts: { converse?: Scripted[]; match?: Scripted[]; judge?: ChatDeps["judge"] } = {}) {
+  const adapter = new FakeAdapter();
+  const converse = new ScriptedChatModel(opts.converse ?? []);
+  const match = new ScriptedChatModel(opts.match ?? []);
+  const handedOff: { item: Item; created: boolean }[] = [];
+  const deps: ChatDeps = {
+    env: env as unknown as Env,
+    db,
+    project,
+    adapter,
+    model: async (step) => (step === "match_ticket" ? match : converse),
+    judge: opts.judge,
+    handOff: async (item, created) => {
+      handedOff.push({ item, created });
+    },
+  };
+  const turn = async (chatId: string, input: { text: string } | { confirm: "use" | "file_new" }) => {
+    const tokens: string[] = [];
+    const out = await runChatTurn(deps, chatId, input, (t) => tokens.push(t));
+    return { out, tokens };
+  };
+  return { adapter, converse, match, handedOff, deps, turn };
+}
+
+// Talks the chat to its confirm card: one open turn, then a settled one.
+async function toConfirm(t: ReturnType<typeof setup>, chatId: string): Promise<ChatOutput> {
+  await t.turn(chatId, { text: "Customers want gift wrap." });
+  return (await t.turn(chatId, { text: "On checkout, free, no messages." })).out;
+}
+
+describe("chat graph", { timeout: 30_000 }, () => {
+  test("turns interrupt until settled, then confirm shows the match", async () => {
+    const t = setup({
+      converse: [{ text: "Where should it go: the cart or checkout?" }, OPEN, { text: "Got it: a free gift-wrap tickbox at checkout." }, SETTLED],
+      match: [{ args: { externalId: "id-1", why: "Same work." } }],
+    });
+    t.adapter.search = [ticket(1, { title: "Gift wrap at checkout" })];
+    const chat = await createChat(db, project.id);
+
+    const first = await t.turn(chat.id, { text: "Customers want gift wrap." });
+    expect(first.out).toEqual({ reply: "Where should it go: the cart or checkout?" });
+    expect(first.tokens.length).toBeGreaterThan(1);
+    expect(first.tokens.join("")).toBe("Where should it go: the cart or checkout?");
+    expect((await getChat(db, chat.id))?.state).toBe("open");
+    expect(t.adapter.searchCalls).toEqual([]);
+
+    const second = await t.turn(chat.id, { text: "On checkout, free, no messages." });
+    expect(second.out.reply).toBe("Got it: a free gift-wrap tickbox at checkout.");
+    expect(second.out.confirm?.match).toEqual({
+      externalKey: "#1",
+      url: "https://github.com/acme/chat/issues/1",
+      title: "Gift wrap at checkout",
+    });
+    const draft = second.out.confirm?.draft;
+    expect(draft?.title).toBe(GOAL.title);
+    expect(draft?.body).toContain(GOAL.objective);
+    expect(draft?.body).toContain("## Acceptance criteria");
+    expect(draft?.body).toContain("- A 'Gift wrap' tickbox appears on the checkout page");
+    expect(draft?.body).toContain("## Constraints");
+    expect(draft?.body).toContain("- Gift wrap is free");
+    expect(draft?.body).toContain("## Non-goals");
+    expect(draft?.body).toContain("- Gift messages");
+    expect((await getChat(db, chat.id))?.state).toBe("confirm");
+    // Nothing is written to the ticket system before the tap.
+    expect(t.adapter.posted).toEqual([]);
+    expect(t.adapter.created).toEqual([]);
+
+    // The second converse call saw the whole conversation, with the project context in the first message.
+    const prompt = t.converse.prompts[2].map((m) => m.text);
+    expect(prompt[1]).toContain("A tea shop.");
+    expect(prompt[1]).toContain("Customers want gift wrap.");
+    expect(prompt.slice(2)).toEqual(["Where should it go: the cart or checkout?", "On checkout, free, no messages."]);
+  });
+
+  test("confirm use posts one comment with the agreed goal, adds label phil, and hands off", async () => {
+    const t = setup({
+      converse: [{ text: "Which page?" }, OPEN, { text: "Got it." }, SETTLED],
+      match: [{ args: { externalId: "id-1", why: "Same work." } }],
+    });
+    t.adapter.search = [ticket(1)];
+    const chat = await createChat(db, project.id);
+    await toConfirm(t, chat.id);
+
+    const { out } = await t.turn(chat.id, { confirm: "use" });
+
+    expect(t.adapter.posted).toHaveLength(1);
+    const [comment] = t.adapter.posted;
+    expect(comment.externalId).toBe("id-1");
+    expect(comment.body).toContain(GOAL.title);
+    expect(comment.body).toContain("## Acceptance criteria");
+    expect(t.adapter.labelled).toEqual([{ externalId: "id-1", label: "phil" }]);
+    expect(t.adapter.created).toEqual([]);
+
+    expect(t.handedOff).toHaveLength(1);
+    const item = t.handedOff[0].item;
+    expect(item.externalId).toBe("id-1");
+    expect(t.handedOff[0].created).toBe(true);
+    expect(out.filed).toEqual({ id: item.id, externalKey: "#1", url: "https://github.com/acme/chat/issues/1" });
+    expect((await listEvents(db, item.id)).filter((e) => e.kind === "comment_posted").map((e) => e.detail)).toEqual([
+      { commentId: comment.id },
+    ]);
+    expect(await getChat(db, chat.id)).toMatchObject({ state: "filed", itemId: item.id });
+  });
+
+  test("confirm file_new creates a ticket with label phil and hands off", async () => {
+    const t = setup({
+      converse: [{ text: "Which page?" }, OPEN, { text: "Got it." }, SETTLED],
+      match: [{ args: { externalId: "id-1", why: "Same work." } }],
+    });
+    t.adapter.search = [ticket(1)];
+    const chat = await createChat(db, project.id);
+    await toConfirm(t, chat.id);
+
+    const { out } = await t.turn(chat.id, { confirm: "file_new" });
+
+    expect(t.adapter.created).toHaveLength(1);
+    expect(t.adapter.created[0].title).toBe(GOAL.title);
+    expect(t.adapter.created[0].labels).toEqual(["phil"]);
+    expect(t.adapter.created[0].body).toContain("## Non-goals");
+    expect(t.adapter.posted).toEqual([]);
+    expect(t.handedOff).toHaveLength(1);
+    const item = t.handedOff[0].item;
+    expect(item.externalId).toBe("id-901");
+    expect(out.filed).toEqual({ id: item.id, externalKey: "#901", url: "https://github.com/acme/chat/issues/901" });
+    expect(await getChat(db, chat.id)).toMatchObject({ state: "filed", itemId: item.id });
+  });
+
+  test("no match shows a draft and file_new creates it", async () => {
+    const t = setup({
+      converse: [{ text: "Which page?" }, OPEN, { text: "Got it." }, SETTLED],
+      match: [{ args: { externalId: null, why: "Nothing close." } }],
+    });
+    t.adapter.recent = [ticket(5, { title: "Dark mode" })];
+    const chat = await createChat(db, project.id);
+
+    const confirm = await toConfirm(t, chat.id);
+    expect(confirm.confirm?.match).toBeNull();
+    expect(confirm.confirm?.draft.title).toBe(GOAL.title);
+
+    const { out } = await t.turn(chat.id, { confirm: "file_new" });
+    expect(t.adapter.created).toHaveLength(1);
+    expect(t.adapter.posted).toEqual([]);
+    expect(out.filed?.externalKey).toBe("#901");
+  });
+
+  test("candidates are search results plus 20 recent open tickets, deduplicated", async () => {
+    const seen: string[][] = [];
+    const t = setup({
+      converse: [{ text: "Got it." }, SETTLED],
+      judge: {
+        async matchTicket(_deps: JudgeDeps, goal: string, candidates: Ticket[]): Promise<Match> {
+          expect(goal).toContain(GOAL.title);
+          seen.push(candidates.map((c) => c.externalId));
+          return { externalId: null, why: "none" };
+        },
+      },
+    });
+    t.adapter.search = [ticket(1), ticket(2)];
+    t.adapter.recent = [ticket(2), ticket(3)];
+    const chat = await createChat(db, project.id);
+
+    await t.turn(chat.id, { text: "Free gift wrap at checkout, no messages." });
+
+    expect(t.adapter.searchCalls).toHaveLength(1);
+    expect(t.adapter.searchCalls[0].opts.open).toBe(true);
+    expect(t.adapter.recentCalls).toEqual([20]);
+    expect(seen).toEqual([["id-1", "id-2", "id-3"]]);
+  });
+
+  test("a confirm double tap posts once and creates nothing more", async () => {
+    const t = setup({
+      converse: [{ text: "Which page?" }, OPEN, { text: "Got it." }, SETTLED],
+      match: [{ args: { externalId: "id-1", why: "Same work." } }],
+    });
+    t.adapter.search = [ticket(1)];
+    const chat = await createChat(db, project.id);
+    await toConfirm(t, chat.id);
+
+    const first = await t.turn(chat.id, { confirm: "use" });
+    const second = await t.turn(chat.id, { confirm: "use" });
+    const third = await t.turn(chat.id, { confirm: "file_new" });
+
+    expect(t.adapter.posted).toHaveLength(1);
+    expect(t.adapter.labelled).toHaveLength(1);
+    expect(t.adapter.created).toEqual([]);
+    expect(t.handedOff).toHaveLength(1);
+    expect(second.out.filed).toEqual(first.out.filed);
+    expect(third.out.filed).toEqual(first.out.filed);
+  });
+
+  test("a tap whose hand-off threw is resumed by the next tap without posting again", async () => {
+    const t = setup({
+      converse: [{ text: "Which page?" }, OPEN, { text: "Got it." }, SETTLED],
+      match: [{ args: { externalId: "id-1", why: "Same work." } }],
+    });
+    t.adapter.search = [ticket(1)];
+    let failures = 1;
+    const handOff = t.deps.handOff;
+    t.deps.handOff = async (item, created) => {
+      if (failures-- > 0) throw new Error("D1 unavailable");
+      await handOff?.(item, created);
+    };
+    const chat = await createChat(db, project.id);
+    await toConfirm(t, chat.id);
+
+    await expect(t.turn(chat.id, { confirm: "use" })).rejects.toThrow("D1 unavailable");
+    expect((await getChat(db, chat.id))?.state).toBe("confirm");
+
+    const { out } = await t.turn(chat.id, { confirm: "use" });
+    expect(out.filed?.externalKey).toBe("#1");
+    expect(t.adapter.posted).toHaveLength(1);
+    expect(t.adapter.labelled).toHaveLength(1);
+    expect(t.handedOff).toHaveLength(1);
+  });
+
+  test("a confirm outside the confirm state is rejected", async () => {
+    const t = setup({ converse: [{ text: "Which page?" }, OPEN, { text: "Got it." }, SETTLED], match: [{ args: { externalId: null, why: "none" } }] });
+    const chat = await createChat(db, project.id);
+
+    // Before any message, and mid-conversation.
+    const early = await t.turn(chat.id, { confirm: "file_new" });
+    expect(early.out.error).toBeDefined();
+    await t.turn(chat.id, { text: "Customers want gift wrap." });
+    const mid = await t.turn(chat.id, { confirm: "use" });
+    expect(mid.out.error).toBeDefined();
+    expect(mid.out.filed).toBeUndefined();
+
+    expect(t.adapter.created).toEqual([]);
+    expect(t.adapter.posted).toEqual([]);
+    expect(t.handedOff).toEqual([]);
+    expect((await getChat(db, chat.id))?.state).toBe("open");
+
+    // The conversation carries on as before.
+    const next = await t.turn(chat.id, { text: "On checkout, free, no messages." });
+    expect(next.out.confirm?.match).toBeNull();
+  });
+
+  test("a confirm for a chat in another project is rejected", async () => {
+    const other = await createProject(db, {
+      name: "Other",
+      sourceKind: "github",
+      sourceRef: `acme/${crypto.randomUUID()}`,
+      repo: "acme/other",
+      status: "active",
+      specMd: "",
+      contextMd: "",
+      policyMd: "",
+      settings: {},
+    });
+    const t = setup();
+    const chat = await createChat(db, other.id);
+    const { out } = await t.turn(chat.id, { text: "Hello" });
+    expect(out.error).toBeDefined();
+    expect(t.converse.prompts).toEqual([]);
+  });
+
+  test("a message at the confirm card goes back to the conversation", async () => {
+    const t = setup({
+      converse: [{ text: "Got it." }, SETTLED, { text: "Sure, gift messages too." }, OPEN],
+      match: [{ args: { externalId: null, why: "none" } }],
+    });
+    const chat = await createChat(db, project.id);
+    await t.turn(chat.id, { text: "Free gift wrap at checkout." });
+    expect((await getChat(db, chat.id))?.state).toBe("confirm");
+
+    const { out } = await t.turn(chat.id, { text: "Actually, add gift messages too." });
+    expect(out).toEqual({ reply: "Sure, gift messages too." });
+    expect((await getChat(db, chat.id))?.state).toBe("open");
+    const confirm = await t.turn(chat.id, { confirm: "file_new" });
+    expect(confirm.out.error).toBeDefined();
+    expect(t.adapter.created).toEqual([]);
+  });
+
+  test("usage is recorded with chatId for the streamed reply and the goal step", async () => {
+    const t = setup({ converse: [{ text: "Which page?" }, OPEN] });
+    const chat = await createChat(db, project.id);
+
+    await t.turn(chat.id, { text: "Customers want gift wrap." });
+
+    const rows = await db.all<{ step: string; model: string; input_tokens: number; output_tokens: number; item_id: string | null }>(
+      "SELECT step, model, input_tokens, output_tokens, item_id FROM model_calls WHERE chat_id = ? ORDER BY at, rowid",
+      [chat.id],
+    );
+    expect(rows).toEqual([
+      { step: "converse", model: "anthropic/claude-sonnet-5.5", input_tokens: FAKE_USAGE.input_tokens, output_tokens: FAKE_USAGE.output_tokens, item_id: null },
+      { step: "converse", model: "anthropic/claude-sonnet-5.5", input_tokens: FAKE_USAGE.input_tokens, output_tokens: FAKE_USAGE.output_tokens, item_id: null },
+    ]);
+  });
+
+  test("a failed reply reports an error and the chat keeps listening", async () => {
+    const t = setup({ converse: [{ fail: "provider timeout" }, { text: "Which page?" }, OPEN] });
+    const chat = await createChat(db, project.id);
+
+    const failed = await t.turn(chat.id, { text: "Customers want gift wrap." });
+    expect(failed.out.error).toBeDefined();
+    expect(failed.out.reply).toBeUndefined();
+
+    const retry = await t.turn(chat.id, { text: "Try again?" });
+    expect(retry.out).toEqual({ reply: "Which page?" });
+    const history = await chatHistory(t.deps, chat.id);
+    expect(history.messages).toEqual([
+      { role: "user", text: "Customers want gift wrap." },
+      { role: "user", text: "Try again?" },
+      { role: "assistant", text: "Which page?" },
+    ]);
+  });
+
+  test("history is rebuilt from the chat thread", async () => {
+    const t = setup({
+      converse: [{ text: "Which page?" }, OPEN, { text: "Got it." }, SETTLED],
+      match: [{ args: { externalId: null, why: "none" } }],
+    });
+    const chat = await createChat(db, project.id);
+    expect(await chatHistory(t.deps, chat.id)).toEqual({ messages: [] });
+    await toConfirm(t, chat.id);
+
+    const history = await chatHistory(t.deps, chat.id);
+    expect(history.messages).toEqual([
+      { role: "user", text: "Customers want gift wrap." },
+      { role: "assistant", text: "Which page?" },
+      { role: "user", text: "On checkout, free, no messages." },
+      { role: "assistant", text: "Got it." },
+    ]);
+    expect(history.confirm?.match).toBeNull();
+    expect(history.confirm?.draft.title).toBe(GOAL.title);
+
+    await t.turn(chat.id, { confirm: "file_new" });
+    const filed = await chatHistory(t.deps, chat.id);
+    const item = (await getItem(db, (await getChat(db, chat.id))?.itemId ?? "")) as Item;
+    expect(filed.confirm).toBeUndefined();
+    expect(filed.filed).toEqual({ id: item.id, externalKey: item.externalKey, url: item.externalUrl });
+  });
+});

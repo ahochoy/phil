@@ -1,4 +1,5 @@
-import type { AIMessage } from "@langchain/core/messages";
+import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
+import { type AIMessage, AIMessageChunk, type BaseMessage } from "@langchain/core/messages";
 import { ChatOpenAI } from "@langchain/openai";
 import type { ProjectSettings, Step } from "../db/repo";
 import type { Env } from "../env";
@@ -57,7 +58,7 @@ function asNumber(value: unknown): number | undefined {
 // Reads tokens and cost off a response message. Token counts come from usage_metadata; OpenRouter's
 // reported cost is looked up in the raw usage object LangChain keeps on response_metadata. When no
 // cost was reported, it is computed from PRICES (zero for a model with no price entry).
-export function usageFrom(message: AIMessage): Usage {
+export function usageFrom(message: Pick<AIMessage | AIMessageChunk, "usage_metadata" | "response_metadata">): Usage {
   const meta = message.usage_metadata;
   const inputTokens = meta?.input_tokens ?? 0;
   const outputTokens = meta?.output_tokens ?? 0;
@@ -81,4 +82,27 @@ export function usageFrom(message: AIMessage): Usage {
   const logId = responseMeta.gatewayLogId;
   if (typeof logId === "string") usage.gatewayLogId = logId;
   return usage;
+}
+
+/**
+ * Streams a plain-text reply, passing each token to onToken, and returns the whole text with its
+ * usage. ChatOpenAI asks for usage in the stream (stream_options.include_usage); it arrives on the
+ * last chunk, so the usage is read off all the chunks merged. Throws if the stream fails part way.
+ */
+export async function streamReply(
+  model: BaseChatModel,
+  messages: BaseMessage[],
+  onToken: (token: string) => void,
+): Promise<{ text: string; usage: Usage }> {
+  let merged: AIMessageChunk | undefined;
+  let text = "";
+  for await (const chunk of await model.stream(messages)) {
+    const token = typeof chunk.content === "string" ? chunk.content : chunk.text;
+    if (token) {
+      text += token;
+      onToken(token);
+    }
+    merged = merged ? merged.concat(chunk) : chunk;
+  }
+  return { text, usage: merged ? usageFrom(merged) : usageFrom(new AIMessageChunk({ content: "" })) };
 }

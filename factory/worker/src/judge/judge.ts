@@ -1,8 +1,10 @@
-// The intake's judgement calls: triage, readiness, mention classification and ticket matching. Each
-// is one structured model call with a static system prompt (cached) and the case in the user message.
+// The intake's judgement calls: triage, readiness, mention classification, ticket matching, and the
+// chat's record step (settleGoal). Each is one structured model call with a static system prompt
+// (cached) and the case in the user message.
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import { type AIMessage, HumanMessage, SystemMessage } from "@langchain/core/messages";
 import { z } from "zod";
+import { goalBody } from "../comments";
 import type { ProjectContext } from "../context";
 import { type Path, type Project, type Step, recordModelCall } from "../db/repo";
 import type { SqlDb } from "../db/sql";
@@ -10,6 +12,7 @@ import type { Env } from "../env";
 import { makeChatModel, modelFor, usageFrom } from "../model/client";
 import type { Ticket } from "../tickets/types";
 import classifyMentionPrompt from "./prompts/classify_mention.md";
+import conversePrompt from "./prompts/converse.md";
 import matchTicketPrompt from "./prompts/match_ticket.md";
 import readinessPrompt from "./prompts/readiness.md";
 import triagePrompt from "./prompts/triage.md";
@@ -20,9 +23,17 @@ import {
   MentionIntentReply,
   Readiness,
   ReadinessReply,
+  Settled,
+  SettledReply,
   Triage,
   TriageReply,
 } from "./schemas";
+
+/** One message of a chat with Phil. */
+export type ChatTurn = { role: "user" | "assistant"; text: string };
+
+/** The goal a chat settled on, as Phil files it: a title and a Markdown body. */
+export type SettledGoal = { settled: false; goal: null } | { settled: true; goal: { title: string; body: string } };
 
 export type JudgeDeps = {
   env: Env;
@@ -83,7 +94,7 @@ export function ticketText(
   return truncate(parts.join("\n"), budgetChars);
 }
 
-function contextText(ctx: ProjectContext): string {
+export function contextText(ctx: ProjectContext): string {
   if (ctx.sections.length === 0) return "(This project has no context written yet.)";
   return ctx.sections.map((s) => `## ${s.label}\n${truncate(s.text, CONTEXT_SECTION_BUDGET_CHARS)}`).join("\n\n");
 }
@@ -230,6 +241,29 @@ export async function matchTicket(deps: JudgeDeps, goal: string, candidates: Tic
     check: (match) =>
       match.externalId === null || ids.has(match.externalId) ? null : `externalId ${match.externalId} is not a candidate`,
   });
+}
+
+/**
+ * The record step after each chat reply: is the goal settled, and if so, what is it? It shares the
+ * converse prompt (one cache prefix for both calls) and reads the whole conversation, Phil's latest
+ * reply included. The body always has the acceptance criteria, constraints and non-goals.
+ */
+export async function settleGoal(deps: JudgeDeps, ctx: ProjectContext, turns: ChatTurn[]): Promise<SettledGoal> {
+  const conversation = turns
+    .map((t) => (t.role === "user" ? `<user>\n${t.text}\n</user>` : `<phil>\n${t.text}\n</phil>`))
+    .join("\n\n");
+  const verdict = await judge<Settled>(deps, {
+    step: "converse",
+    name: "record_goal",
+    prompt: conversePrompt,
+    input:
+      `<project_context>\n${contextText(ctx)}\n</project_context>\n\n<conversation>\n${conversation}\n</conversation>\n\n` +
+      "This is the record step: call record_goal.",
+    reply: SettledReply,
+    result: Settled,
+  });
+  if (!verdict.settled || verdict.goal === null) return { settled: false, goal: null };
+  return { settled: true, goal: { title: verdict.goal.title, body: goalBody(verdict.goal) } };
 }
 
 export type { Match, MentionIntent, Readiness, Triage };

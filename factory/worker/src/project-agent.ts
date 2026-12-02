@@ -15,12 +15,21 @@
 // "Wake" sets items.pending_since to now (the LAST waking event) and arms the alarm. The alarm runs an
 // item once now >= pending_since + COALESCE_MS, so a burst of comments produces one pass. A pass that
 // throws backs off (RETRY_DELAYS_MS) and, after too many in a row, parks the item.
+//
+// Chat: the web app opens a WebSocket here (fetch, then the hibernation API's webSocketMessage). Each
+// chat message runs the chat graph through the same serial chain; a filed chat hands its item to intake
+// through the same lifecycle (new item → `entered`, known item → `revived`) and pause handling. Chat
+// comes from the web app behind Cloudflare Access, as the project's owner, so there's no trust check.
+// A reply streams to the socket that asked; the turn never depends on that socket staying open.
 import "./langgraph-runtime";
+import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import { DurableObject } from "cloudflare:workers";
+import { z } from "zod";
 import { otherComment, statusComment, untrackedComment } from "./comments";
 import {
   type Item,
   type Project,
+  type Step,
   appendEvent,
   getItem,
   getItemByExternal,
@@ -34,6 +43,7 @@ import {
 } from "./db/repo";
 import { type SqlDb, d1Sql } from "./db/sql";
 import type { Env } from "./env";
+import { type ChatDeps, type ChatHistory, type ConfirmCard, type FiledItem, chatHistory, runChatTurn } from "./graphs/chat";
 import { runIntake } from "./graphs/intake";
 import * as judgeModule from "./judge/judge";
 import { githubAdapter } from "./tickets/github";
@@ -64,6 +74,8 @@ export async function adapterFor(env: Env, project: Project): Promise<TicketAdap
 export type AgentHooks = {
   adapter?: (project: Project) => TicketAdapter;
   judge?: Partial<typeof judgeModule>;
+  // Replaces the model behind each chat step.
+  model?: (step: Step) => Promise<BaseChatModel>;
   now?: () => number;
   // Replaces the D1 wrapper, so tests can inject write failures.
   db?: SqlDb;
@@ -79,6 +91,34 @@ const ERROR_RUN_RESETS = new Set(["asked", "ready", "check_failed", "post_failed
 
 function errorMessage(err: unknown): string {
   return (err instanceof Error ? err.message : String(err)).slice(0, ERROR_CHARS);
+}
+
+const MAX_CHAT_TEXT = 20_000;
+
+/** What the chat page sends over the socket. */
+export const ChatClientMessage = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("user"), chatId: z.string().min(1), text: z.string().trim().min(1).max(MAX_CHAT_TEXT) }),
+  z.object({ type: z.literal("confirm"), chatId: z.string().min(1), choice: z.enum(["use", "file_new"]) }),
+  z.object({ type: z.literal("history"), chatId: z.string().min(1) }),
+]);
+export type ChatClientMessage = z.infer<typeof ChatClientMessage>;
+
+/** What the agent sends back. `error` covers bad messages and failed turns; the page shows its text. */
+export type ChatServerMessage =
+  | { type: "token"; text: string }
+  | { type: "reply"; text: string }
+  | ({ type: "confirm" } & ConfirmCard)
+  | { type: "filed"; item: FiledItem }
+  | ({ type: "history" } & ChatHistory)
+  | { type: "error"; message: string };
+
+// Sending to a socket the page has closed throws; the turn carries on regardless.
+function send(ws: WebSocket, message: ChatServerMessage): void {
+  try {
+    ws.send(JSON.stringify(message));
+  } catch {
+    // The page went away. It rebuilds the chat from history when it reconnects.
+  }
 }
 
 function hasPhilLabel(labels: string[]): boolean {
@@ -104,6 +144,35 @@ export class ProjectAgent extends DurableObject<Env> {
   /** Runs every item whose wait has passed, then arms the alarm for the next one. */
   override alarm(): Promise<void> {
     return this.serial(() => this.onAlarm());
+  }
+
+  /**
+   * Opens a chat socket: a WebSocket upgrade with `?projectId=`. The Worker's route checks the
+   * Access token before forwarding here.
+   * The socket is tagged with the project, so it survives hibernation.
+   */
+  override async fetch(request: Request): Promise<Response> {
+    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+      return new Response("Expected a WebSocket upgrade", { status: 426 });
+    }
+    const projectId = new URL(request.url).searchParams.get("projectId");
+    if (!projectId || !(await getProject(this.db, projectId))) return new Response("Unknown project", { status: 404 });
+    const [client, server] = Object.values(new WebSocketPair());
+    this.ctx.acceptWebSocket(server, [projectId]);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  /** One chat message from the page. Turns run through the serial chain, like every other entry point. */
+  override async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
+    let message: ChatClientMessage;
+    try {
+      message = ChatClientMessage.parse(JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw)));
+    } catch {
+      send(ws, { type: "error", message: "I didn't understand that message." });
+      return;
+    }
+    const [projectId] = this.ctx.getTags(ws);
+    await this.serial(() => this.onChatMessage(ws, projectId, message));
   }
 
   private serial<T>(fn: () => Promise<T>): Promise<T> {
@@ -305,27 +374,82 @@ export class ProjectAgent extends DurableObject<Env> {
     }
   }
 
+  // ---------- chat ----------
+
+  private async onChatMessage(ws: WebSocket, projectId: string, message: ChatClientMessage): Promise<void> {
+    const db = this.db;
+    try {
+      const project = await getProject(db, projectId);
+      if (!project) {
+        send(ws, { type: "error", message: "This project no longer exists." });
+        return;
+      }
+      // The alarm finds the project through storage; a chat may be the project's first activity.
+      await this.ctx.storage.put("projectId", projectId);
+      if (message.type === "history") {
+        // Rebuilding history runs no node, so it needs no ticket adapter.
+        send(ws, { type: "history", ...(await chatHistory({ env: this.env, db, project }, message.chatId)) });
+        return;
+      }
+      const deps: ChatDeps = {
+        env: this.env,
+        db,
+        project,
+        adapter: await this.adapter(project),
+        model: this.hooks.model,
+        judge: this.hooks.judge,
+        handOff: (item, created) => this.handOffFromChat(item, created, project.status === "paused"),
+      };
+      const input = message.type === "user" ? { text: message.text } : { confirm: message.choice };
+      const out = await runChatTurn(deps, message.chatId, input, (text) => send(ws, { type: "token", text }));
+      if (out.reply !== undefined) send(ws, { type: "reply", text: out.reply });
+      if (out.confirm) send(ws, { type: "confirm", ...out.confirm });
+      if (out.filed) send(ws, { type: "filed", item: out.filed });
+      if (out.error) send(ws, { type: "error", message: out.error });
+    } catch (err) {
+      // The database, the adapter's setup, or a bug. Recorded for Phil's developers; the page sees a short error.
+      await appendEvent(db, null, "chat_failed", { chatId: message.chatId, step: message.type, error: errorMessage(err) }).catch(() => undefined);
+      send(ws, { type: "error", message: "Something went wrong on Phil's side. Try again in a moment." });
+    }
+  }
+
+  // A filed chat's item enters intake like any other: a new item through start(), a known one through
+  // revive() (un-parked first, since the chat is an explicit request). While paused nothing is scheduled,
+  // and `received_while_paused` is what unpausing looks for.
+  private async handOffFromChat(item: Item, created: boolean, paused: boolean): Promise<void> {
+    if (created) {
+      await this.start(item, "chat", paused);
+    } else {
+      await this.unpark(item);
+      await this.revive(item, "chat", paused);
+    }
+    if (paused) await appendEvent(this.db, item.id, "received_while_paused", { kind: "chat" });
+  }
+
   // ---------- lifecycle ----------
 
-  // New items start at `checking`, before any pass, so a failed first judgement can't put them back to `triaging`.
   private async enter(project: Project, event: TicketEvent, via: "label" | "mention", paused: boolean): Promise<Item> {
-    const db = this.db;
-    const { item } = await upsertItem(db, project.id, {
+    const { item } = await upsertItem(this.db, project.id, {
       kind: project.sourceKind,
       externalId: event.ticket.externalId,
       externalKey: event.ticket.externalKey,
       externalUrl: event.ticket.url,
       title: event.ticket.title,
     });
-    await setItem(db, item.id, { state: "checking" });
-    await appendEvent(db, item.id, "entered", { via });
+    return this.start(item, via, paused);
+  }
+
+  // New items start at `checking`, before any pass, so a failed first judgement can't put them back to `triaging`.
+  private async start(item: Item, via: "label" | "mention" | "chat", paused: boolean): Promise<Item> {
+    await setItem(this.db, item.id, { state: "checking" });
+    await appendEvent(this.db, item.id, "entered", { via });
     const entered = { ...item, state: "checking" as const };
     await this.wake(entered, paused);
     return entered;
   }
 
-  // Reopened while labelled, relabelled, or mentioned: the same item starts again at `checking`.
-  private async revive(item: Item, reason: "reopened" | "relabeled" | "mention", paused: boolean): Promise<void> {
+  // Reopened while labelled, relabelled, mentioned, or filed again from chat: the same item starts again at `checking`.
+  private async revive(item: Item, reason: "reopened" | "relabeled" | "mention" | "chat", paused: boolean): Promise<void> {
     await setItem(this.db, item.id, { state: "checking" });
     await appendEvent(this.db, item.id, "revived", { reason });
     await this.wake(item, paused);

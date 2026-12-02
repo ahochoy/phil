@@ -1,5 +1,6 @@
 // What Phil says on a ticket. Short, specific, one comment per pass (design: comment style).
 import type { Item, Path } from "./db/repo";
+import type { ChatGoal } from "./judge/schemas";
 
 const PATH_LABELS: Record<Path, string> = {
   quick: "quick path",
@@ -19,6 +20,34 @@ export function questionsComment(questions: string[]): string {
 /** A ready ticket: the path and a one-line summary of what Phil will build. */
 export function queuedComment(path: Path, summary: string): string {
   return `Queued (${PATH_LABELS[path]}): ${summary}`;
+}
+
+function bullets(lines: string[], none: string): string {
+  return lines.length > 0 ? lines.map((line) => `- ${line}`).join("\n") : `- ${none}`;
+}
+
+/** A goal agreed in chat, as the body of the ticket Phil files: the objective, then the three sections. */
+export function goalBody(goal: ChatGoal): string {
+  return [
+    goal.objective,
+    "",
+    "## Acceptance criteria",
+    "",
+    bullets(goal.acceptanceCriteria, "None stated."),
+    "",
+    "## Constraints",
+    "",
+    bullets(goal.constraints, "None stated."),
+    "",
+    "## Non-goals",
+    "",
+    bullets(goal.nonGoals, "None stated."),
+  ].join("\n");
+}
+
+/** Phil's one comment on an existing ticket that chat matched: what was agreed. */
+export function agreedGoalComment(goal: { title: string; body: string }): string {
+  return `Agreed in chat with Phil, and queued for a readiness check:\n\n**${goal.title}**\n\n${goal.body}`;
 }
 
 /** The answer to `@phil status`. */
