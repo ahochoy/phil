@@ -1,0 +1,498 @@
+import { applyD1Migrations, runDurableObjectAlarm, runInDurableObject, type D1Migration } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { beforeAll, describe, expect, test } from "vitest";
+import { otherComment, statusComment, untrackedComment } from "../src/comments";
+import {
+  type Item,
+  type Project,
+  appendEvent,
+  createProject,
+  getItem,
+  getItemByExternal,
+  getProject,
+  listEvents,
+  setItem,
+  upsertItem,
+} from "../src/db/repo";
+import { d1Sql } from "../src/db/sql";
+import type { Env } from "../src/env";
+import { JudgeError, type MentionIntent, type Readiness, type Triage } from "../src/judge/judge";
+import { COALESCE_MS, type ProjectAgent, adapterFor } from "../src/project-agent";
+import type { Ticket, TicketAdapter, TicketEvent } from "../src/tickets/types";
+
+const db = d1Sql(env.DB);
+
+beforeAll(async () => {
+  const { TEST_MIGRATIONS } = env as unknown as { TEST_MIGRATIONS: D1Migration[] };
+  await applyD1Migrations(env.DB, TEST_MIGRATIONS);
+});
+
+// A ticket system in memory. Tickets appear on first use, open and labelled `phil` unless set otherwise.
+class FakeAdapter implements TicketAdapter {
+  readonly tickets = new Map<string, Ticket>();
+  readonly posted: { externalId: string; body: string; id: string }[] = [];
+  getCalls = 0;
+  failGet: Error | null = null;
+  private next = 1;
+
+  ticket(externalId: string, overrides: Partial<Ticket> = {}): Ticket {
+    const existing = this.tickets.get(externalId);
+    const ticket: Ticket = existing ?? {
+      externalId,
+      externalKey: `#${externalId}`,
+      url: `https://tickets.test/${externalId}`,
+      title: "Add a gift-wrap option at checkout",
+      body: "Customers can tick 'gift wrap' on the checkout page.",
+      labels: ["phil"],
+      state: "open",
+      comments: [],
+    };
+    Object.assign(ticket, overrides);
+    this.tickets.set(externalId, ticket);
+    return ticket;
+  }
+  async getTicket(externalId: string): Promise<Ticket> {
+    this.getCalls++;
+    if (this.failGet) throw this.failGet;
+    return structuredClone(this.ticket(externalId));
+  }
+  async postComment(externalId: string, body: string): Promise<{ id: string }> {
+    const id = `phil-c${this.next++}`;
+    this.posted.push({ externalId, body, id });
+    return { id };
+  }
+  async searchTickets(): Promise<Ticket[]> {
+    throw new Error("not used");
+  }
+  async recentOpenTickets(): Promise<Ticket[]> {
+    throw new Error("not used");
+  }
+  async createTicket(): Promise<Ticket> {
+    throw new Error("not used");
+  }
+  async addLabel(): Promise<void> {
+    throw new Error("not used");
+  }
+  async removeLabel(): Promise<void> {
+    throw new Error("not used");
+  }
+}
+
+const READY: Readiness = { ready: true, questions: [], missing: [], summary: "Gift wrap at checkout." };
+
+// Judgement calls answered from scripts: triage defaults to quick, readiness to ready; every mention
+// classification must be scripted.
+function fakeJudge() {
+  const calls = { triage: 0, readiness: 0, classify: [] as string[] };
+  const script = {
+    triage: [] as (Triage | JudgeError)[],
+    readiness: [] as (Readiness | JudgeError)[],
+    intents: [] as MentionIntent["intent"][],
+  };
+  const judge = {
+    async triage(): Promise<Triage> {
+      calls.triage++;
+      const next = script.triage.shift() ?? { path: "quick", reasons: ["small change"] };
+      if (next instanceof JudgeError) throw next;
+      return next;
+    },
+    async readiness(): Promise<Readiness> {
+      calls.readiness++;
+      const next = script.readiness.shift() ?? READY;
+      if (next instanceof JudgeError) throw next;
+      return next;
+    },
+    async classifyMention(_deps: unknown, text: string): Promise<MentionIntent> {
+      calls.classify.push(text);
+      const intent = script.intents.shift();
+      if (!intent) throw new Error("classifyMention script exhausted");
+      return { intent };
+    },
+  };
+  return { judge, calls, script };
+}
+
+async function setup(kind: "github" | "linear" = "github") {
+  const project = await createProject(db, {
+    name: "Agent",
+    sourceKind: kind,
+    sourceRef: kind === "github" ? `acme/${crypto.randomUUID()}` : crypto.randomUUID(),
+    repo: "acme/shop",
+    status: "active",
+    specMd: "A tea shop.",
+    contextMd: "",
+    policyMd: "",
+    settings: {},
+  });
+  const stub = env.PROJECT_AGENT.getByName(project.id);
+  const adapter = new FakeAdapter();
+  const { judge, calls, script } = fakeJudge();
+  const clock = { t: Date.now() };
+  await runInDurableObject(stub, (agent: ProjectAgent) => {
+    agent.hooks = { adapter: () => adapter, judge, now: () => clock.t };
+  });
+
+  const event = (kind: TicketEvent["kind"], externalId: string, extra: Partial<TicketEvent> = {}): TicketEvent => {
+    const ticket = adapter.ticket(externalId);
+    return {
+      deliveryId: crypto.randomUUID(),
+      kind,
+      source: { kind: project.sourceKind, ref: project.sourceRef },
+      ticket: { externalId, externalKey: ticket.externalKey, url: ticket.url, title: ticket.title },
+      actor: { id: "alice", isBot: false, isPhil: false },
+      ...extra,
+    };
+  };
+  const send = (e: TicketEvent) => stub.handleEvent(project.id, e);
+  const comment = (externalId: string, body: string, extra: Partial<TicketEvent> = {}) =>
+    event("commented", externalId, { commentId: crypto.randomUUID(), commentBody: body, ...extra });
+  const mention = (externalId: string, body: string, extra: Partial<TicketEvent> = {}) =>
+    event("mention", externalId, { commentId: crypto.randomUUID(), commentBody: body, ...extra });
+  const item = async (externalId: string) => getItemByExternal(db, project.id, project.sourceKind, externalId);
+  // An item already tracked, in the given state.
+  const existing = async (state: Item["state"], patch: Partial<Item> = {}) => {
+    const externalId = String(Math.floor(Math.random() * 1e9));
+    const ticket = adapter.ticket(externalId);
+    const { item: created } = await upsertItem(db, project.id, {
+      kind: project.sourceKind,
+      externalId,
+      externalKey: ticket.externalKey,
+      externalUrl: ticket.url,
+      title: ticket.title,
+    });
+    await setItem(db, created.id, { state, ...patch });
+    return (await getItem(db, created.id)) as Item;
+  };
+  const kinds = async (itemId: string) => (await listEvents(db, itemId)).map((e) => e.kind);
+  const advance = (ms: number) => {
+    clock.t += ms;
+  };
+  const alarm = () => runDurableObjectAlarm(stub);
+  return { project, stub, adapter, judge, calls, script, clock, event, send, comment, mention, item, existing, kinds, advance, alarm };
+}
+
+describe("ProjectAgent", { timeout: 30_000 }, () => {
+  test("a repeated deliveryId is ignored", async () => {
+    const t = await setup();
+    const labeled = t.event("labeled", "101", { label: "phil" });
+    await t.send(labeled);
+    const item = (await t.item("101")) as Item;
+    expect(item.state).toBe("checking");
+
+    // Dropped since; the redelivery of the old label event must not revive it.
+    await setItem(db, item.id, { state: "dropped", pendingSince: null });
+    await t.send(labeled);
+
+    expect((await t.item("101"))?.state).toBe("dropped");
+    expect(await t.kinds(item.id)).toEqual(["entered"]);
+  });
+
+  test("events with actor.isPhil or a comment id in philCommentIds are ignored", async () => {
+    const t = await setup();
+    const item = await t.existing("waiting");
+    await appendEvent(db, item.id, "comment_posted", { commentId: "phil-old" });
+
+    await t.send(t.comment(item.externalId, "I can't start this yet.", { actor: { id: "phil-bot", isBot: true, isPhil: true } }));
+    // A comment Phil posted, delivered with an actor that doesn't look like Phil.
+    await t.send(t.comment(item.externalId, "Queued.", { commentId: "phil-old" }));
+
+    expect((await t.item(item.externalId))?.pendingSince).toBeNull();
+    expect(await t.kinds(item.id)).toEqual(["comment_posted"]);
+  });
+
+  test("Phil's own comment that contains @phil is ignored before its kind is considered", async () => {
+    const t = await setup();
+    const item = await t.existing("waiting");
+
+    await t.send(t.mention(item.externalId, "Say @phil status to see where this stands.", { actor: { id: "phil-bot", isBot: true, isPhil: true } }));
+
+    expect(t.calls.classify).toEqual([]);
+    expect(t.adapter.posted).toEqual([]);
+    expect((await t.item(item.externalId))?.pendingSince).toBeNull();
+  });
+
+  test("bot comments don't wake a waiting item", async () => {
+    const t = await setup();
+    const item = await t.existing("waiting");
+    const bot = { id: "ci-bot", isBot: true, isPhil: false };
+
+    await t.send(t.comment(item.externalId, "Build passed.", { actor: bot }));
+    await t.send(t.mention(item.externalId, "cc @phil", { actor: bot }));
+
+    expect((await t.item(item.externalId))?.pendingSince).toBeNull();
+    expect(t.calls.classify).toEqual([]);
+    expect(await t.alarm()).toBe(false);
+  });
+
+  test("three human comments within COALESCE_MS produce one runIntake", async () => {
+    const t = await setup();
+    const item = await t.existing("waiting", { path: "quick", openQuestions: ["Which page?"] });
+    const start = t.clock.t;
+
+    await t.send(t.comment(item.externalId, "The checkout page."));
+    t.advance(30_000);
+    await t.send(t.comment(item.externalId, "Also the cart."));
+    t.advance(30_000);
+    await t.send(t.comment(item.externalId, "That's all."));
+    // pending_since is the time of the LAST waking event.
+    expect((await t.item(item.externalId))?.pendingSince).toBe(start + 60_000);
+
+    // Not yet COALESCE_MS after the last comment: the alarm runs nothing and reschedules.
+    t.advance(COALESCE_MS - 1);
+    expect(await t.alarm()).toBe(true);
+    expect(t.calls.triage).toBe(0);
+
+    t.advance(1);
+    expect(await t.alarm()).toBe(true);
+    expect(t.calls.triage).toBe(1);
+    const after = (await t.item(item.externalId)) as Item;
+    expect(after).toMatchObject({ state: "ready", pendingSince: null });
+    expect(t.adapter.posted.map((p) => p.externalId)).toEqual([item.externalId]);
+    // Nothing left to run, so no alarm is left either.
+    expect(await t.alarm()).toBe(false);
+  });
+
+  test("labeled phil creates an item and schedules intake", async () => {
+    const t = await setup();
+    await t.send(t.event("labeled", "201", { label: "bug" }));
+    expect(await t.item("201")).toBeNull();
+
+    await t.send(t.event("labeled", "201", { label: "phil" }));
+    const item = (await t.item("201")) as Item;
+    expect(item).toMatchObject({ state: "checking", pendingSince: t.clock.t });
+    expect(await t.kinds(item.id)).toEqual(["entered"]);
+
+    t.advance(COALESCE_MS);
+    await t.alarm();
+    expect(t.calls.triage).toBe(1);
+    expect((await t.item("201"))?.state).toBe("ready");
+    expect(t.adapter.posted).toHaveLength(1);
+    expect(t.adapter.posted[0]).toMatchObject({ externalId: "201", body: "Queued (quick path): Gift wrap at checkout." });
+  });
+
+  test("a new item whose first check fails stays checking, not triaging", async () => {
+    const t = await setup();
+    t.script.triage.push(new JudgeError("triage: invalid structured output after 2 attempts", "triage"));
+    await t.send(t.event("labeled", "211", { label: "phil" }));
+
+    t.advance(COALESCE_MS);
+    await t.alarm();
+
+    const item = (await t.item("211")) as Item;
+    expect(item.state).toBe("checking");
+    expect(await t.kinds(item.id)).toEqual(["entered", "check_failed"]);
+  });
+
+  test("unlabeled or closed drops the item, including a ready item", async () => {
+    const t = await setup();
+    const ready = await t.existing("ready", { path: "full" });
+    const waiting = await t.existing("waiting", { pendingSince: t.clock.t });
+
+    await t.send(t.event("closed", ready.externalId));
+    await t.send(t.event("unlabeled", waiting.externalId, { label: "phil" }));
+    // Removing some other label changes nothing.
+    const other = await t.existing("waiting");
+    await t.send(t.event("unlabeled", other.externalId, { label: "bug" }));
+
+    expect(await t.item(ready.externalId)).toMatchObject({ state: "dropped", pendingSince: null });
+    expect(await t.item(waiting.externalId)).toMatchObject({ state: "dropped", pendingSince: null });
+    expect((await t.item(other.externalId))?.state).toBe("waiting");
+    expect((await listEvents(db, ready.id)).map((e) => [e.kind, e.detail])).toEqual([["dropped", { reason: "closed" }]]);
+    expect((await listEvents(db, waiting.id)).map((e) => [e.kind, e.detail])).toEqual([["dropped", { reason: "unlabeled" }]]);
+  });
+
+  test("Linear unlabeled while phil is still on the ticket keeps the item", async () => {
+    const t = await setup("linear");
+    const kept = await t.existing("waiting");
+    t.adapter.ticket(kept.externalId, { labels: ["Phil", "frontend"] });
+    const gone = await t.existing("waiting");
+    t.adapter.ticket(gone.externalId, { labels: ["frontend"] });
+
+    await t.send(t.event("unlabeled", kept.externalId, { label: "phil" }));
+    await t.send(t.event("unlabeled", gone.externalId, { label: "phil" }));
+
+    expect((await t.item(kept.externalId))?.state).toBe("waiting");
+    expect((await t.item(gone.externalId))?.state).toBe("dropped");
+  });
+
+  test("reopened while labeled revives the same item to checking", async () => {
+    const t = await setup();
+    const item = await t.existing("dropped", { path: "full" });
+    const unlabelled = await t.existing("dropped");
+    t.adapter.ticket(unlabelled.externalId, { labels: [] });
+
+    await t.send(t.event("reopened", item.externalId));
+    await t.send(t.event("reopened", unlabelled.externalId));
+
+    const revived = (await t.item(item.externalId)) as Item;
+    expect(revived).toMatchObject({ id: item.id, state: "checking", pendingSince: t.clock.t });
+    expect((await listEvents(db, item.id)).map((e) => [e.kind, e.detail])).toEqual([["revived", { reason: "reopened" }]]);
+    expect((await t.item(unlabelled.externalId))?.state).toBe("dropped");
+  });
+
+  test("relabel of a dropped item revives it", async () => {
+    const t = await setup();
+    const item = await t.existing("dropped");
+
+    await t.send(t.event("labeled", item.externalId, { label: "phil" }));
+
+    expect(await t.item(item.externalId)).toMatchObject({ id: item.id, state: "checking", pendingSince: t.clock.t });
+    expect(await t.kinds(item.id)).toEqual(["revived"]);
+
+    // Intake resumes for the same item.
+    t.advance(COALESCE_MS);
+    await t.alarm();
+    expect((await t.item(item.externalId))?.state).toBe("ready");
+  });
+
+  test("paused project logs events but runs nothing; unpausing rechecks items with replies received while paused", async () => {
+    const t = await setup();
+    const replied = await t.existing("waiting", { openQuestions: ["Which page?"] });
+    const quiet = await t.existing("waiting", { openQuestions: ["Which page?"] });
+
+    await t.stub.setPaused(t.project.id, true);
+    expect((await getProject(db, t.project.id))?.status).toBe("paused");
+
+    await t.send(t.comment(replied.externalId, "The checkout page."));
+    await t.send(t.mention(replied.externalId, "@phil status"));
+
+    expect((await t.item(replied.externalId))?.pendingSince).toBeNull();
+    expect(t.calls.classify).toEqual([]);
+    expect(t.adapter.posted).toEqual([]);
+    const logged = (await listEvents(db, replied.id)).filter((e) => e.kind === "received_while_paused");
+    expect(logged.map((e) => e.detail.kind)).toEqual(["commented", "mention"]);
+
+    await t.stub.setPaused(t.project.id, false);
+    expect((await getProject(db, t.project.id))?.status).toBe("active");
+    expect((await t.item(replied.externalId))?.pendingSince).toBe(t.clock.t);
+    expect((await t.item(quiet.externalId))?.pendingSince).toBeNull();
+
+    t.advance(COALESCE_MS);
+    await t.alarm();
+    expect(t.calls.triage).toBe(1);
+    expect((await t.item(replied.externalId))?.state).toBe("ready");
+    expect((await t.item(quiet.externalId))?.state).toBe("waiting");
+  });
+
+  test("mention with intent status replies with statusComment and doesn't run intake", async () => {
+    const t = await setup();
+    const item = await t.existing("waiting", { openQuestions: ["Which page?"] });
+    t.script.intents.push("status");
+
+    await t.send(t.mention(item.externalId, "@phil status?"));
+
+    expect(t.calls.classify).toEqual(["@phil status?"]);
+    expect(t.adapter.posted).toEqual([{ externalId: item.externalId, body: statusComment(item), id: "phil-c1" }]);
+    const events = await listEvents(db, item.id);
+    expect(events.find((e) => e.kind === "comment_posted")?.detail).toEqual({ commentId: "phil-c1" });
+    expect((await t.item(item.externalId))?.pendingSince).toBeNull();
+    expect(t.calls.triage).toBe(0);
+  });
+
+  test("mention with intent other replies with otherComment", async () => {
+    const t = await setup();
+    const item = await t.existing("waiting");
+    t.script.intents.push("other");
+
+    await t.send(t.mention(item.externalId, "@phil deploy this to prod"));
+
+    expect(t.adapter.posted.map((p) => [p.externalId, p.body])).toEqual([[item.externalId, otherComment()]]);
+    expect((await listEvents(db, item.id)).find((e) => e.kind === "comment_posted")?.detail).toEqual({ commentId: "phil-c1" });
+    expect((await t.item(item.externalId))?.pendingSince).toBeNull();
+  });
+
+  test("mention with pick_up on a ready item replies with its status instead of a new pass", async () => {
+    const t = await setup();
+    const item = await t.existing("ready", { path: "full" });
+    t.script.intents.push("pick_up");
+
+    await t.send(t.mention(item.externalId, "@phil pick this up"));
+
+    expect(t.adapter.posted.map((p) => p.body)).toEqual([statusComment(item)]);
+    expect((await t.item(item.externalId))?.pendingSince).toBeNull();
+  });
+
+  test("mention with recheck on a waiting item schedules a coalesced pass", async () => {
+    const t = await setup();
+    const item = await t.existing("waiting");
+    t.script.intents.push("recheck");
+
+    await t.send(t.mention(item.externalId, "@phil I answered, please check again"));
+
+    expect(t.adapter.posted).toEqual([]);
+    expect((await t.item(item.externalId))?.pendingSince).toBe(t.clock.t);
+  });
+
+  test("mention with pick_up on an unknown ticket creates the item and schedules intake", async () => {
+    const t = await setup();
+    t.script.intents.push("pick_up");
+
+    await t.send(t.mention("301", "@phil can you take this?"));
+
+    const item = (await t.item("301")) as Item;
+    expect(item).toMatchObject({ state: "checking", pendingSince: t.clock.t });
+    expect(await t.kinds(item.id)).toContain("entered");
+    expect(t.adapter.posted).toEqual([]);
+
+    t.advance(COALESCE_MS);
+    await t.alarm();
+    expect((await t.item("301"))?.state).toBe("ready");
+  });
+
+  test("mention with status on an unknown ticket replies without creating an item", async () => {
+    const t = await setup();
+    t.script.intents.push("status");
+
+    await t.send(t.mention("311", "@phil status"));
+
+    expect(await t.item("311")).toBeNull();
+    expect(t.adapter.posted.map((p) => [p.externalId, p.body])).toEqual([["311", untrackedComment()]]);
+  });
+
+  test("a mention on a dropped item revives it without classifying", async () => {
+    const t = await setup();
+    const item = await t.existing("dropped");
+
+    await t.send(t.mention(item.externalId, "@phil status"));
+
+    expect(t.calls.classify).toEqual([]);
+    expect(await t.item(item.externalId)).toMatchObject({ state: "checking", pendingSince: t.clock.t });
+    expect(await t.kinds(item.id)).toEqual(["revived"]);
+  });
+
+  test("an intake error is recorded and the item retried later, without stopping other items", async () => {
+    const t = await setup();
+    const failing = await t.existing("checking", { pendingSince: t.clock.t });
+    const fine = await t.existing("checking", { pendingSince: t.clock.t });
+    const getTicket = t.adapter.getTicket.bind(t.adapter);
+    t.adapter.getTicket = async (externalId) => {
+      if (externalId === failing.externalId) throw new Error("GitHub get issue failed: 502");
+      return getTicket(externalId);
+    };
+    await t.send(t.comment(fine.externalId, "One more detail."));
+
+    t.advance(COALESCE_MS);
+    await t.alarm();
+
+    expect((await t.item(fine.externalId))?.state).toBe("ready");
+    const errored = (await t.item(failing.externalId)) as Item;
+    expect(errored).toMatchObject({ state: "checking", pendingSince: t.clock.t });
+    const error = (await listEvents(db, failing.id)).find((e) => e.kind === "intake_error");
+    expect(error?.detail).toEqual({ error: "GitHub get issue failed: 502" });
+
+    // The retry runs once the failure clears.
+    t.adapter.getTicket = getTicket;
+    t.advance(COALESCE_MS);
+    await t.alarm();
+    expect((await t.item(failing.externalId))?.state).toBe("ready");
+  });
+});
+
+describe("adapterFor", () => {
+  test("builds a GitHub adapter for the project's repo without calling the network", async () => {
+    const project = { sourceKind: "github", sourceRef: "acme/shop" } as Project;
+    const adapter = await adapterFor(env as unknown as Env, project);
+    expect(typeof adapter.getTicket).toBe("function");
+    await expect(adapterFor(env as unknown as Env, { ...project, sourceRef: "not a repo" })).rejects.toThrow("invalid repo");
+  });
+});

@@ -38,6 +38,11 @@ export function statusComment(item: Item): string {
   }
 }
 
+/** The answer to `@phil status` on a ticket Phil has no item for. `@phil` sits in inline code, so it's no mention. */
+export function untrackedComment(): string {
+  return "I'm not tracking this ticket. Add the `phil` label, or say `@phil pick this up`, and I'll check it's ready to build.";
+}
+
 /**
  * The answer to a mention Phil can't act on in phase 1. Every `@phil` sits in inline code, which
  * isMention ignores, so Phil's own comment never reads as a mention of itself.
