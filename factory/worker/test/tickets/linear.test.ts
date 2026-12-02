@@ -126,6 +126,12 @@ describe("parseLinearWebhook", () => {
     expect(await parseLinearWebhook(await webhook(commentMention), SECRET, APP_USER, async () => null)).toBeNull();
   });
 
+  test("a resolver result with a non-UUID or empty teamId, or a non-UUID projectId, returns null", async () => {
+    for (const bad of [{ teamId: "ENG" }, { teamId: "" }, { projectId: "not-a-uuid" }, { projectId: "" }]) {
+      expect(await parseLinearWebhook(await webhook(commentMention), SECRET, APP_USER, resolver(bad))).toBeNull();
+    }
+  });
+
   test("the resolver receives the Comment's issueId, and is not called for a non-UUID issueId", async () => {
     const seen: string[] = [];
     await parseLinearWebhook(await webhook(commentMention), SECRET, APP_USER, async (id) => (seen.push(id), RESOLVED));
@@ -268,7 +274,7 @@ function makeFetch(handler: (call: Call) => unknown | undefined = () => undefine
 
 const SCOPE_QUERY_MARK = "issue(id: $id) { team { id } project { id } }";
 const IN_SCOPE = { data: { issue: { team: { id: TEAM }, project: { id: PROJECT } } } };
-const gqlCalls =(calls: Call[]) => calls.filter((c) => c.url.pathname === "/graphql");
+const gqlCalls = (calls: Call[]) => calls.filter((c) => c.url.pathname === "/graphql");
 const issueNode = (n: number, extra: Record<string, unknown> = {}) => ({
   id: `00000000-0000-4000-8000-00000000000${n}`,
   identifier: `ENG-${n}`,

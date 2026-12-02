@@ -78,7 +78,11 @@ function bodyDataMentions(bodyData: unknown, userId: string): boolean {
   return mentionsUser(bodyData, userId);
 }
 
-/** Looks up an issue's team, project and display fields; used when a Comment webhook lacks them. */
+/**
+ * Looks up an issue's team, project and display fields; used when a Comment webhook lacks them.
+ * The resolver MUST return null for issues outside the configured team/project. Its teamId and projectId
+ * are validated as UUIDs here, and a malformed result makes the event null.
+ */
 export type ResolveIssue = (issueId: string) => Promise<{ teamId: string; projectId?: string; identifier: string; url: string; title: string } | null>;
 
 /**
@@ -125,7 +129,8 @@ export async function parseLinearWebhook(
     let title = issue.title;
     if (!teamId || identifier === undefined || url === undefined || title === undefined) {
       const resolved = resolveIssue ? await resolveIssue(issueId) : null;
-      if (!resolved) return null;
+      if (!resolved || !UUID.test(resolved.teamId)) return null;
+      if (resolved.projectId != null && !UUID.test(resolved.projectId)) return null;
       teamId = resolved.teamId;
       projectId = resolved.projectId ?? null;
       identifier = resolved.identifier;
