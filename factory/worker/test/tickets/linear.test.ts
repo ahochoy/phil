@@ -1,6 +1,14 @@
 import { beforeEach, describe, expect, test } from "vitest";
 import type { Env } from "../../src/env";
-import { clearLinearTokenCache, linearAccessToken, linearAdapter, linearIssueRef, parseLinearWebhook } from "../../src/tickets/linear";
+import {
+  clearLinearActorCache,
+  clearLinearTokenCache,
+  linearAccessToken,
+  linearActorTrusted,
+  linearAdapter,
+  linearIssueRef,
+  parseLinearWebhook,
+} from "../../src/tickets/linear";
 import { BadSignatureError } from "../../src/tickets/types";
 import commentByApp from "../fixtures/linear/comment_by_app.json";
 import commentMention from "../fixtures/linear/comment_mention.json";
@@ -86,8 +94,8 @@ describe("parseLinearWebhook", () => {
         url: "https://linear.app/acme/issue/ENG-123/crash-on-empty-input",
         title: "Crash on empty input",
       },
-      // Only workspace members can comment on Linear, so every actor is trusted.
-      actor: { id: "55555555-5555-4555-8555-555555555555", isBot: false, isPhil: false, trusted: true },
+      // Provisionally untrusted: guests and integrations can comment too, so the route looks the actor up.
+      actor: { id: "55555555-5555-4555-8555-555555555555", isBot: false, isPhil: false, trusted: false },
       commentId: "88888888-8888-4888-8888-888888888801",
       commentBody: "@phil please take a look at this",
     });
@@ -106,7 +114,7 @@ describe("parseLinearWebhook", () => {
 
   test("a comment by the app user has isPhil true, even when it contains @phil", async () => {
     const event = await parseLinearWebhook(await webhook(commentByApp), SECRET, APP_USER, resolver());
-    expect(event?.actor).toEqual({ id: APP_USER, isBot: true, isPhil: true, trusted: true });
+    expect(event?.actor).toEqual({ id: APP_USER, isBot: true, isPhil: true, trusted: false });
     expect(event?.kind).toBe("mention");
   });
 
@@ -168,7 +176,7 @@ describe("parseLinearWebhook", () => {
     expect(event?.source.ref).toBe(PROJECT);
   });
 
-  test("an Issue created with the phil label is labeled phil, from a trusted person", async () => {
+  test("an Issue created with the phil label is labeled phil, its actor untrusted until the route looks them up", async () => {
     const event = await parseLinearWebhook(await webhook(issueCreatedWithPhil), SECRET, APP_USER);
     expect(event).toEqual({
       deliveryId: "delivery-1",
@@ -181,7 +189,7 @@ describe("parseLinearWebhook", () => {
         url: "https://linear.app/acme/issue/ENG-123/crash-on-empty-input",
         title: "Crash on empty input",
       },
-      actor: { id: "55555555-5555-4555-8555-555555555555", isBot: false, isPhil: false, trusted: true },
+      actor: { id: "55555555-5555-4555-8555-555555555555", isBot: false, isPhil: false, trusted: false },
     });
   });
 
@@ -589,6 +597,43 @@ describe("linearAdapter", () => {
     const gqlError = await adapterFor(graphql.impl).postComment(ISSUE, "x").catch((e: Error) => e);
     expect((gqlError as Error).message).toMatch(/graphql error/);
     expect((gqlError as Error).message).not.toContain("internal detail");
+  });
+});
+
+describe("linearActorTrusted", () => {
+  beforeEach(() => clearLinearActorCache());
+  const PERSON = "55555555-5555-4555-8555-555555555555";
+  const person = { id: PERSON, isBot: false };
+  const answer = (user: Record<string, unknown> | null) => makeFetch(() => ({ data: { user: user && { id: PERSON, ...user } } }));
+
+  test("only a non-guest, active, non-app user is trusted; the ID travels as a variable", async () => {
+    const member = answer({ guest: false, active: true, app: false });
+    expect(await linearActorTrusted("t", person, member.impl)).toBe(true);
+    expect(member.calls[0].json?.query).toContain("user(id: $id) { id guest active app }");
+    expect(member.calls[0].json?.variables).toEqual({ id: PERSON });
+    for (const user of [{ guest: true, active: true, app: false }, { guest: false, active: false, app: false }, { guest: false, active: true, app: true }, null]) {
+      clearLinearActorCache();
+      expect(await linearActorTrusted("t", person, answer(user).impl)).toBe(false);
+    }
+  });
+
+  test("a bot actor or one without a user ID is untrusted with no lookup", async () => {
+    const { calls, impl } = answer({ guest: false, active: true, app: false });
+    expect(await linearActorTrusted("t", { id: PERSON, isBot: true }, impl)).toBe(false);
+    expect(await linearActorTrusted("t", { id: "", isBot: false }, impl)).toBe(false);
+    expect(calls).toHaveLength(0);
+  });
+
+  test("a failed lookup is untrusted and not cached", async () => {
+    const failing = makeFetch(() => new Response("nope", { status: 500 }));
+    expect(await linearActorTrusted("t", person, failing.impl)).toBe(false);
+    const thrown = (async () => {
+      throw new Error("network down");
+    }) as typeof fetch;
+    expect(await linearActorTrusted("t", person, thrown)).toBe(false);
+    const member = answer({ guest: false, active: true, app: false });
+    expect(await linearActorTrusted("t", person, member.impl)).toBe(true);
+    expect(member.calls).toHaveLength(1);
   });
 });
 

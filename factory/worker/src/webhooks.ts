@@ -13,7 +13,7 @@ import { appendEvent, findProjectBySource } from "./db/repo";
 import { d1Sql } from "./db/sql";
 import type { Env } from "./env";
 import { parseGithubWebhook } from "./tickets/github";
-import { linearAccessToken, linearIssueRef, parseLinearWebhook } from "./tickets/linear";
+import { linearAccessToken, linearActorTrusted, linearIssueRef, parseLinearWebhook } from "./tickets/linear";
 import { BadSignatureError, MissingDeliveryError, type TicketEvent } from "./tickets/types";
 
 const accepted = () => json(202, { ok: true });
@@ -31,7 +31,15 @@ async function parse(source: "github" | "linear", request: Request, env: Env): P
   // A Comment webhook carries only the issue ID; the unscoped, read-only lookup finds its team and
   // project for routing. Writes stay in the project's scoped adapter.
   const resolveIssue = async (issueId: string) => linearIssueRef(env, await linearAccessToken(env), issueId);
-  return parseLinearWebhook(request, secret, env.LINEAR_APP_USER_ID, resolveIssue);
+  const event = await parseLinearWebhook(request, secret, env.LINEAR_APP_USER_ID, resolveIssue);
+  // The parser leaves the actor untrusted; a non-guest person in the workspace is trusted after a lookup.
+  // Phil's own events skip it (the loop guard drops them first). A failed token request is untrusted too.
+  if (!event || event.actor.isPhil) return event;
+  const trusted = await linearAccessToken(env).then(
+    (token) => linearActorTrusted(token, event.actor),
+    () => false,
+  );
+  return { ...event, actor: { ...event.actor, trusted } };
 }
 
 export async function handleWebhook(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {

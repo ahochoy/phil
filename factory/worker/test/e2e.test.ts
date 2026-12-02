@@ -10,7 +10,7 @@ import { type Item, type Project, createProject, getItem, listItems, listModelCa
 import { d1Sql } from "../src/db/sql";
 import { COALESCE_MS, type ProjectAgent } from "../src/project-agent";
 import { clearInstallationTokenCache } from "../src/tickets/github";
-import { clearLinearTokenCache } from "../src/tickets/linear";
+import { clearLinearActorCache, clearLinearTokenCache } from "../src/tickets/linear";
 import issuesLabeled from "./fixtures/github/issues_labeled.json";
 import issueCommentPlain from "./fixtures/github/issue_comment_plain.json";
 import commentMention from "./fixtures/linear/comment_mention.json";
@@ -55,6 +55,7 @@ beforeAll(async () => {
 beforeEach(() => {
   clearInstallationTokenCache();
   clearLinearTokenCache();
+  clearLinearActorCache();
 });
 
 afterEach(() => {
@@ -275,6 +276,8 @@ describe("end to end", () => {
         const sent = (await request.json()) as { query: string; variables: Record<string, unknown> };
         graphql.push(sent);
         if (sent.query.includes("commentCreate")) return Response.json({ data: { commentCreate: { success: true, comment: { id: "phil-comment-1" } } } });
+        // The mentioning actor's trust check: a workspace member who isn't a guest.
+        if (sent.query.includes("user(id: $id)")) return Response.json({ data: { user: { id: sent.variables.id, guest: false, active: true, app: false } } });
         if (sent.query.includes("issue(id: $id)") && sent.variables.id === issueId) {
           // The routing lookup and the adapter's scope check both read the issue's team.
           return Response.json({
@@ -305,6 +308,9 @@ describe("end to end", () => {
     expect(creates).toHaveLength(1);
     expect(creates[0].variables).toEqual({ input: { issueId, body: statusComment(waiting) } });
     expect(statusComment(waiting)).toBe("I'm waiting on answers before I can start. I still need:\n\n1. Which input crashes?");
+    // The member's trust was checked once, by user ID as a GraphQL variable.
+    const userLookups = graphql.filter((g) => g.query.includes("user(id: $id)"));
+    expect(userLookups.map((g) => g.variables)).toEqual([{ id: payload.actor.id }]);
     // Every Linear call carried the app-actor token.
     for (const r of seen.filter((s) => s.url === "https://api.linear.app/graphql")) {
       expect(r.headers.get("Authorization")).toBe(`Bearer ${LINEAR_TOKEN}`);

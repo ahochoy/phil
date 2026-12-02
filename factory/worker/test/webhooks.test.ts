@@ -1,15 +1,16 @@
 import { SELF, adminSecretsStore, applyD1Migrations, runInDurableObject, type D1Migration } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
-import { createProject, listItems, type Project, type SourceKind } from "../src/db/repo";
+import { createProject, getItem, listEvents, listItems, setItem, upsertItem, type Project, type SourceKind } from "../src/db/repo";
 import { type SqlDb, d1Sql } from "../src/db/sql";
 import type { ProjectAgent } from "../src/project-agent";
-import { clearLinearTokenCache } from "../src/tickets/linear";
+import { clearLinearActorCache, clearLinearTokenCache } from "../src/tickets/linear";
 import issuesLabeled from "./fixtures/github/issues_labeled.json";
 import pullRequestOpened from "./fixtures/github/pull_request_opened.json";
+import commentMention from "./fixtures/linear/comment_mention.json";
 import commentPlain from "./fixtures/linear/comment_plain.json";
 import issueCreatedWithPhil from "./fixtures/linear/issue_created_with_phil.json";
-import { mockFetch } from "./support/access";
+import { mockFetch, type SeenRequest } from "./support/access";
 
 // Test-only secrets, generated here; the Worker reads them through its Secrets Store bindings.
 const GITHUB_SECRET = `gh-${crypto.randomUUID()}`;
@@ -34,6 +35,7 @@ beforeAll(async () => {
 
 beforeEach(() => {
   clearLinearTokenCache();
+  clearLinearActorCache();
 });
 
 afterEach(() => {
@@ -103,18 +105,45 @@ const unroutedFor = (ref: string) =>
 
 const delivered = (deliveryId: string) => db.first<{ source: string }>("SELECT source FROM deliveries WHERE delivery_id = ?", [deliveryId]);
 
-/** Linear's token endpoint and GraphQL API, answering the routing lookup for ISSUE. */
-function mockLinear(issue: { team: { id: string }; project: { id: string } | null } | null) {
+const GRAPHQL = "https://api.linear.app/graphql";
+// The actor's user lookup answers with this unless a test says otherwise: a workspace member who isn't a guest.
+const MEMBER = { guest: false, active: true, app: false };
+type LinearUser = { guest: boolean; active: boolean; app: boolean } | "error";
+
+/** Linear's token endpoint and GraphQL API, answering the routing lookup for ISSUE and the actor's user lookup. */
+function mockLinear(issue: { team: { id: string }; project: { id: string } | null } | null, user: LinearUser = MEMBER) {
   return mockFetch({
     "https://api.linear.app/oauth/token": () => Response.json({ access_token: LINEAR_TOKEN, expires_in: 3600 }),
-    "https://api.linear.app/graphql": () =>
-      Response.json(
+    [GRAPHQL]: async (request) => {
+      const sent = (await request.json()) as { query: string; variables: Record<string, unknown> };
+      if (sent.query.includes("user(id:")) {
+        if (user === "error") return new Response("upstream failed", { status: 500 });
+        return Response.json({ data: { user: { id: sent.variables.id, ...user } } });
+      }
+      return Response.json(
         issue
           ? { data: { issue: { ...issue, identifier: "ENG-123", url: "https://linear.app/acme/issue/ENG-123", title: "Crash on empty input" } } }
           : { data: null, errors: [{ message: "Entity not found: Issue" }] },
-      ),
+      );
+    },
   });
 }
+
+const userLookups = (seen: SeenRequest[]) =>
+  seen.filter((r) => r.url === GRAPHQL && r.body.includes("user(id:")).map((r) => JSON.parse(r.body) as { query: string; variables: Record<string, unknown> });
+
+const eventsByActor = (kind: string, actorId: string) =>
+  db.all<{ item_id: string | null; detail_json: string }>(
+    "SELECT item_id, detail_json FROM item_events WHERE kind = ? AND json_extract(detail_json, '$.actorId') = ?",
+    [kind, actorId],
+  );
+
+/** issue_created_with_phil on TEAM, by an actor of our choosing. */
+const createdBy = (team: string, actor: { id: string; type: string }) => ({
+  ...issueCreatedWithPhil,
+  actor: { ...issueCreatedWithPhil.actor, ...actor },
+  data: { ...issueCreatedWithPhil.data, teamId: team, projectId: null, creatorId: actor.id },
+});
 
 describe("webhook routes", () => {
   test("webhooks don't require Access but do require a valid signature (401 on bad signature)", async () => {
@@ -234,6 +263,8 @@ describe("webhook routes", () => {
   test("a Linear Issue created with the phil label enters intake; one Phil created is ignored", async () => {
     const team = crypto.randomUUID();
     const project = await seedProject("linear", team);
+    // No routing lookup (the Issue payload carries its team); the person's user lookup answers as a member.
+    mockLinear(null);
     const created = (actorId: string) => ({
       ...issueCreatedWithPhil,
       actor: { ...issueCreatedWithPhil.actor, id: actorId },
@@ -283,6 +314,76 @@ describe("webhook routes", () => {
     expect((await linear(commentPlain)).status).toBe(202);
     const after = await db.first<{ n: number }>("SELECT COUNT(*) AS n FROM item_events WHERE kind = 'unrouted'", []);
     expect(after?.n).toBe(before?.n);
+  });
+
+  test("a Linear guest's @phil mention is untrusted: logged as untrusted_mention, no reply, item unchanged", async () => {
+    const team = crypto.randomUUID();
+    const project = await seedProject("linear", team);
+    const { item } = await upsertItem(db, project.id, {
+      kind: "linear",
+      externalId: ISSUE,
+      externalKey: "ENG-123",
+      externalUrl: "https://linear.app/acme/issue/ENG-123",
+      title: "Crash on empty input",
+    });
+    await setItem(db, item.id, { state: "waiting", path: "quick", openQuestions: ["Which input crashes?"] });
+    const before = await getItem(db, item.id);
+    const guest = crypto.randomUUID();
+    const { seen } = mockLinear({ team: { id: team }, project: null }, { guest: true, active: true, app: false });
+    const payload = { ...commentMention, actor: { ...commentMention.actor, id: guest }, data: { ...commentMention.data, userId: guest } };
+
+    expect((await linear(payload)).status).toBe(202);
+    const events = await eventually(() => listEvents(db, item.id), (found) => found.length > 0);
+    expect(events.map((e) => [e.kind, e.detail])).toEqual([["untrusted_mention", { actorId: guest }]]);
+    expect(await getItem(db, item.id)).toEqual(before);
+    expect(seen.some((r) => r.body.includes("commentCreate"))).toBe(false);
+    // The lookup carried the actor's ID as a GraphQL variable, never in the query text.
+    const lookups = userLookups(seen);
+    expect(lookups).toHaveLength(1);
+    expect(lookups[0].variables).toEqual({ id: guest });
+    expect(lookups[0].query).not.toContain(guest);
+  });
+
+  test("a Linear integration's event is untrusted, with no user lookup", async () => {
+    const team = crypto.randomUUID();
+    const project = await seedProject("linear", team);
+    const integration = crypto.randomUUID();
+    const { seen } = mockLinear(null);
+
+    expect((await linear(createdBy(team, { id: integration, type: "Integration" }))).status).toBe(202);
+    const rows = await eventually(() => eventsByActor("untrusted_event", integration), (found) => found.length > 0);
+    expect(rows.map((r) => JSON.parse(r.detail_json))).toEqual([{ kind: "labeled", actorId: integration }]);
+    expect(await listItems(db, project.id)).toEqual([]);
+    expect(userLookups(seen)).toEqual([]);
+  });
+
+  test("a Linear actor whose user lookup fails (500) is untrusted", async () => {
+    const team = crypto.randomUUID();
+    const project = await seedProject("linear", team);
+    const person = crypto.randomUUID();
+    const { seen } = mockLinear(null, "error");
+
+    expect((await linear(createdBy(team, { id: person, type: "user" }))).status).toBe(202);
+    const rows = await eventually(() => eventsByActor("untrusted_event", person), (found) => found.length > 0);
+    expect(rows.map((r) => JSON.parse(r.detail_json))).toEqual([{ kind: "labeled", actorId: person }]);
+    expect(await listItems(db, project.id)).toEqual([]);
+    expect(userLookups(seen)).toHaveLength(1);
+  });
+
+  test("a second Linear event from the same actor within the cache window makes no second user lookup", async () => {
+    const team = crypto.randomUUID();
+    const project = await seedProject("linear", team);
+    const person = crypto.randomUUID();
+    const { seen } = mockLinear(null);
+
+    const first = crypto.randomUUID();
+    const second = crypto.randomUUID();
+    expect((await linear(createdBy(team, { id: person, type: "user" }), { delivery: first })).status).toBe(202);
+    expect((await linear(createdBy(team, { id: person, type: "user" }), { delivery: second })).status).toBe(202);
+    await eventually(() => delivered(second), (row) => row !== null);
+    // Trusted: the member's labelled issue became an item.
+    await eventually(() => listItems(db, project.id), (found) => found.length === 1);
+    expect(userLookups(seen)).toHaveLength(1);
   });
 
   test("a GitHub delivery without a delivery id is 400, and nothing is routed or recorded", async () => {

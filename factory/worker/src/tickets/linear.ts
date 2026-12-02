@@ -117,8 +117,9 @@ export async function parseLinearWebhook(
       payload.actor?.id === appUserId ||
       (payload.type === "Comment" && payload.data?.userId === appUserId) ||
       (payload.type === "Issue" && payload.action === "create" && payload.data?.creatorId === appUserId),
-    // Only members of the workspace can comment on or edit its issues.
-    trusted: true,
+    // Provisional and fail-closed: a guest, app or integration can also act on issues, so trust needs a
+    // user lookup. The webhook route resolves it with linearActorTrusted after parsing.
+    trusted: false,
   };
   const data = payload.data;
   if (!data) return null;
@@ -276,6 +277,58 @@ export async function linearIssueRef(
     url: issue.url,
     title: issue.title,
   };
+}
+
+// ---------- actor trust ----------
+
+// Per-isolate cache of looked-up actors' trust, keyed by user ID. Only answered lookups are cached.
+const actorTrustCache = new Map<string, { trusted: boolean; expiresAt: number }>();
+const ACTOR_TRUST_TTL_MS = 10 * 60_000;
+const ACTOR_TRUST_CACHE_MAX = 500;
+
+export function clearLinearActorCache(): void {
+  actorTrustCache.clear();
+}
+
+/**
+ * Whether a webhook's actor may make Phil work: only a person in the workspace, so not a guest, a deactivated
+ * account or an app user. A bot actor (an app or integration, any non-"user" type) or one with no ID is
+ * untrusted without a lookup, and a failed lookup is untrusted too (fail closed).
+ */
+export async function linearActorTrusted(
+  accessToken: string,
+  actor: { id: string; isBot: boolean },
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
+  if (actor.isBot || !UUID.test(actor.id)) return false;
+  const now = Date.now();
+  const cached = actorTrustCache.get(actor.id);
+  if (cached && cached.expiresAt > now) return cached.trusted;
+
+  let trusted: boolean;
+  try {
+    const response = await fetchImpl(`${API}/graphql`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${accessToken}` },
+      body: JSON.stringify({ query: `query($id: String!) { user(id: $id) { id guest active app } }`, variables: { id: actor.id } }),
+    });
+    if (!response.ok) return false;
+    const result = (await response.json()) as { data?: { user?: { id?: string; guest?: boolean; active?: boolean; app?: boolean } | null } | null };
+    const user = result.data?.user;
+    if (!user || user.id !== actor.id) return false;
+    trusted = user.guest === false && user.active !== false && user.app !== true;
+  } catch {
+    return false;
+  }
+
+  actorTrustCache.delete(actor.id);
+  if (actorTrustCache.size >= ACTOR_TRUST_CACHE_MAX) {
+    for (const [id, entry] of actorTrustCache) if (entry.expiresAt <= now) actorTrustCache.delete(id);
+    // Still full: drop the oldest entry (a Map iterates in insertion order).
+    if (actorTrustCache.size >= ACTOR_TRUST_CACHE_MAX) actorTrustCache.delete(actorTrustCache.keys().next().value!);
+  }
+  actorTrustCache.set(actor.id, { trusted, expiresAt: now + ACTOR_TRUST_TTL_MS });
+  return trusted;
 }
 
 // ---------- API adapter ----------

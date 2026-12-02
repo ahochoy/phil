@@ -32,7 +32,8 @@ export type TicketEvent = {
   source: { kind: SourceKind; ref: string; parentRef?: string };
   ticket: { externalId: string; externalKey: string; url: string; title: string };
   // trusted: someone who may make Phil work (wake an item, spend on a mention). GitHub: the author
-  // association is OWNER, MEMBER or COLLABORATOR. Linear: always, since only workspace members comment.
+  // association is OWNER, MEMBER or COLLABORATOR. Linear: a workspace user who isn't a guest, a
+  // deactivated account or an app (looked up in the webhook route; never a bot or integration actor).
   actor: { id: string; isBot: boolean; isPhil: boolean; trusted: boolean };
   commentId?: string;
   commentBody?: string;
