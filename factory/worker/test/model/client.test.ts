@@ -131,10 +131,27 @@ describe("usageFrom", () => {
       response_metadata: { model_name: HAIKU },
     });
     const usage = usageFrom(message);
-    expect(usage.costUsd).toBeCloseTo(1000 * 1e-7 + 100 * 5e-7 + 500 * 1e-8, 12);
+    // input_tokens includes the cached ones, so only the 500 uncached are charged at the input rate.
+    expect(usage.costUsd).toBeCloseTo(500 * 1e-7 + 100 * 5e-7 + 500 * 1e-8, 12);
     expect(usage.cacheReadTokens).toBe(500);
     expect(usage.cacheWriteTokens).toBe(0);
     expect(usage.gatewayLogId).toBeUndefined();
     expect(PRICES[HAIKU]).toEqual({ in: 1e-7, out: 5e-7, cacheRead: 1e-8, cacheWrite: 1.25e-7 });
+  });
+
+  test("usageFrom fallback charges cache writes at the write rate", () => {
+    const message = new AIMessage({
+      content: "x",
+      usage_metadata: {
+        input_tokens: 1000,
+        output_tokens: 100,
+        total_tokens: 1100,
+        input_token_details: { cache_read: 300, cache_creation: 200 },
+      },
+      response_metadata: { model_name: HAIKU },
+    });
+    const usage = usageFrom(message);
+    expect(usage.costUsd).toBeCloseTo(500 * 1e-7 + 300 * 1e-8 + 200 * 1.25e-7 + 100 * 5e-7, 12);
+    expect(usage.cacheWriteTokens).toBe(200);
   });
 });

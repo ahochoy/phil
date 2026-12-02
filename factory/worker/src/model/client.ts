@@ -70,8 +70,10 @@ export function usageFrom(message: AIMessage): Usage {
   if (costUsd === undefined) {
     const model = String(responseMeta.model_name ?? responseMeta.model ?? "");
     const price = PRICES[model];
+    // inputTokens (OpenAI format) already includes the cached tokens, so charge those at their own rates.
+    const uncachedInput = Math.max(0, inputTokens - cacheReadTokens - cacheWriteTokens);
     costUsd = price
-      ? inputTokens * price.in + outputTokens * price.out + cacheReadTokens * price.cacheRead + cacheWriteTokens * price.cacheWrite
+      ? uncachedInput * price.in + cacheReadTokens * price.cacheRead + cacheWriteTokens * price.cacheWrite + outputTokens * price.out
       : 0;
   }
 
