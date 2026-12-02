@@ -1,0 +1,486 @@
+// Repository over the app tables in migrations/0002_app.sql. Written against SqlDb, not D1Database.
+// Timestamps are integer milliseconds; IDs come from crypto.randomUUID().
+import type { SqlDb } from "./sql";
+
+export type SourceKind = "linear" | "github";
+export type ItemState = "triaging" | "checking" | "waiting" | "ready" | "dropped";
+export type Path = "quick" | "full" | "high_risk";
+export type Step = "converse" | "readiness" | "triage" | "classify_mention" | "match_ticket";
+
+export type ProjectSettings = {
+  models?: Partial<Record<Step, string>>;
+  trace?: boolean;
+  logPayloads?: boolean;
+};
+
+export type Project = {
+  id: string;
+  name: string;
+  sourceKind: SourceKind;
+  // Linear team ID or Linear project ID, or `owner/repo` for GitHub.
+  sourceRef: string;
+  // Linear only, and only when sourceRef is a Linear project: the ID of that project's team. The
+  // source-overlap rule needs it to tell whether the project sits inside a team another project covers.
+  sourceParentRef?: string;
+  repo: string;
+  status: "active" | "paused";
+  specMd: string;
+  contextMd: string;
+  policyMd: string;
+  settings: ProjectSettings;
+};
+
+export type Item = {
+  id: string;
+  projectId: string;
+  sourceKind: SourceKind;
+  externalId: string;
+  externalKey: string;
+  externalUrl: string;
+  title: string;
+  state: ItemState;
+  path: Path | null;
+  pathReasons: string[];
+  openQuestions: string[];
+  threadId: string;
+  costUsd: number;
+  // Milliseconds timestamp of the oldest event not yet processed; null when nothing is pending.
+  pendingSince: number | null;
+};
+
+export type Chat = {
+  id: string;
+  projectId: string;
+  title: string;
+  itemId: string | null;
+  state: string;
+  createdAt: number;
+};
+
+export type ItemEvent = {
+  id: string;
+  itemId: string | null;
+  at: number;
+  kind: string;
+  detail: Record<string, unknown>;
+};
+
+export class SourceOverlapError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SourceOverlapError";
+  }
+}
+
+// ---------- Projects ----------
+
+type ProjectRow = {
+  id: string;
+  name: string;
+  source_kind: SourceKind;
+  source_ref: string;
+  source_parent_ref: string | null;
+  repo: string;
+  status: "active" | "paused";
+  spec_md: string;
+  context_md: string;
+  policy_md: string;
+  settings_json: string;
+};
+
+function projectFromRow(row: ProjectRow): Project {
+  const project: Project = {
+    id: row.id,
+    name: row.name,
+    sourceKind: row.source_kind,
+    sourceRef: row.source_ref,
+    repo: row.repo,
+    status: row.status,
+    specMd: row.spec_md,
+    contextMd: row.context_md,
+    policyMd: row.policy_md,
+    settings: JSON.parse(row.settings_json) as ProjectSettings,
+  };
+  if (row.source_parent_ref !== null) project.sourceParentRef = row.source_parent_ref;
+  return project;
+}
+
+// No two projects may cover the same source. For Linear, a project inside a covered team overlaps
+// that team, and a team overlaps any covered project inside it. One query covers all three cases:
+// the same ref, an existing team that is the new project's parent, and an existing project whose
+// parent is the new ref (a null parent never matches, since NULL = x is not true).
+async function assertNoOverlap(
+  db: SqlDb,
+  source: { kind: SourceKind; ref: string; parentRef: string | null },
+  excludeId: string | null,
+): Promise<void> {
+  const clash =
+    source.kind === "github"
+      ? await db.first<{ id: string }>(
+          "SELECT id FROM projects WHERE source_kind = 'github' AND source_ref = ? AND id IS NOT ?",
+          [source.ref, excludeId],
+        )
+      : await db.first<{ id: string }>(
+          `SELECT id FROM projects
+           WHERE source_kind = 'linear' AND id IS NOT ?
+             AND (source_ref = ? OR source_ref = ? OR source_parent_ref = ?)`,
+          [excludeId, source.ref, source.parentRef, source.ref],
+        );
+  if (clash) {
+    throw new SourceOverlapError(`${source.kind} source ${source.ref} is already covered by another project`);
+  }
+}
+
+export async function createProject(db: SqlDb, input: Omit<Project, "id">): Promise<Project> {
+  await assertNoOverlap(
+    db,
+    { kind: input.sourceKind, ref: input.sourceRef, parentRef: input.sourceParentRef ?? null },
+    null,
+  );
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  await db.run(
+    `INSERT INTO projects (id, name, source_kind, source_ref, source_parent_ref, repo, status,
+                           spec_md, context_md, policy_md, settings_json, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      id,
+      input.name,
+      input.sourceKind,
+      input.sourceRef,
+      input.sourceParentRef ?? null,
+      input.repo,
+      input.status,
+      input.specMd,
+      input.contextMd,
+      input.policyMd,
+      JSON.stringify(input.settings),
+      now,
+      now,
+    ],
+  );
+  return { ...input, id };
+}
+
+export async function getProject(db: SqlDb, id: string): Promise<Project | null> {
+  const row = await db.first<ProjectRow>("SELECT * FROM projects WHERE id = ?", [id]);
+  return row ? projectFromRow(row) : null;
+}
+
+export async function listProjects(db: SqlDb): Promise<Project[]> {
+  const rows = await db.all<ProjectRow>("SELECT * FROM projects ORDER BY created_at, id", []);
+  return rows.map(projectFromRow);
+}
+
+export async function updateProject(db: SqlDb, id: string, patch: Partial<Omit<Project, "id">>): Promise<Project> {
+  const current = await getProject(db, id);
+  if (!current) throw new Error(`project ${id} not found`);
+  const next: Project = { ...current, ...patch };
+  // An explicit undefined clears the parent, since the spread above would otherwise keep it.
+  if ("sourceParentRef" in patch && patch.sourceParentRef === undefined) delete next.sourceParentRef;
+  const sourceChanged =
+    next.sourceKind !== current.sourceKind ||
+    next.sourceRef !== current.sourceRef ||
+    (next.sourceParentRef ?? null) !== (current.sourceParentRef ?? null);
+  if (sourceChanged) {
+    await assertNoOverlap(db, { kind: next.sourceKind, ref: next.sourceRef, parentRef: next.sourceParentRef ?? null }, id);
+  }
+  await db.run(
+    `UPDATE projects SET name = ?, source_kind = ?, source_ref = ?, source_parent_ref = ?, repo = ?, status = ?,
+                         spec_md = ?, context_md = ?, policy_md = ?, settings_json = ?, updated_at = ?
+     WHERE id = ?`,
+    [
+      next.name,
+      next.sourceKind,
+      next.sourceRef,
+      next.sourceParentRef ?? null,
+      next.repo,
+      next.status,
+      next.specMd,
+      next.contextMd,
+      next.policyMd,
+      JSON.stringify(next.settings),
+      Date.now(),
+      id,
+    ],
+  );
+  return next;
+}
+
+// The project that covers a ticket source. `parentRef` is the Linear team of a Linear project: the
+// project itself wins if a project covers it, otherwise the project covering its team.
+export async function findProjectBySource(
+  db: SqlDb,
+  kind: SourceKind,
+  ref: string,
+  parentRef?: string,
+): Promise<Project | null> {
+  const row = await db.first<ProjectRow>(
+    `SELECT * FROM projects
+     WHERE source_kind = ? AND (source_ref = ? OR source_ref = ?)
+     ORDER BY (source_ref = ?) DESC LIMIT 1`,
+    [kind, ref, parentRef ?? null, ref],
+  );
+  return row ? projectFromRow(row) : null;
+}
+
+// ---------- Items ----------
+
+type ItemRow = {
+  id: string;
+  project_id: string;
+  source_kind: SourceKind;
+  external_id: string;
+  external_key: string;
+  external_url: string;
+  title: string;
+  state: ItemState;
+  path: Path | null;
+  path_reasons_json: string;
+  open_questions_json: string;
+  thread_id: string;
+  cost_usd: number;
+  pending_since: number | null;
+};
+
+function itemFromRow(row: ItemRow): Item {
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    sourceKind: row.source_kind,
+    externalId: row.external_id,
+    externalKey: row.external_key,
+    externalUrl: row.external_url,
+    title: row.title,
+    state: row.state,
+    path: row.path,
+    pathReasons: JSON.parse(row.path_reasons_json) as string[],
+    openQuestions: JSON.parse(row.open_questions_json) as string[],
+    threadId: row.thread_id,
+    costUsd: row.cost_usd,
+    pendingSince: row.pending_since,
+  };
+}
+
+export async function getItem(db: SqlDb, id: string): Promise<Item | null> {
+  const row = await db.first<ItemRow>("SELECT * FROM items WHERE id = ?", [id]);
+  return row ? itemFromRow(row) : null;
+}
+
+export async function getItemByExternal(
+  db: SqlDb,
+  projectId: string,
+  kind: SourceKind,
+  externalId: string,
+): Promise<Item | null> {
+  const row = await db.first<ItemRow>(
+    "SELECT * FROM items WHERE project_id = ? AND source_kind = ? AND external_id = ?",
+    [projectId, kind, externalId],
+  );
+  return row ? itemFromRow(row) : null;
+}
+
+export async function listItems(db: SqlDb, projectId: string): Promise<Item[]> {
+  const rows = await db.all<ItemRow>("SELECT * FROM items WHERE project_id = ? ORDER BY created_at, id", [projectId]);
+  return rows.map(itemFromRow);
+}
+
+// One item per ticket. A known ticket returns its existing item (created: false) with the ticket's
+// key, URL and title refreshed; a new one starts at `triaging`.
+export async function upsertItem(
+  db: SqlDb,
+  projectId: string,
+  ticketRef: { kind: SourceKind; externalId: string; externalKey: string; externalUrl: string; title: string },
+): Promise<{ item: Item; created: boolean }> {
+  const existing = await getItemByExternal(db, projectId, ticketRef.kind, ticketRef.externalId);
+  if (existing) {
+    await db.run("UPDATE items SET external_key = ?, external_url = ?, title = ?, updated_at = ? WHERE id = ?", [
+      ticketRef.externalKey,
+      ticketRef.externalUrl,
+      ticketRef.title,
+      Date.now(),
+      existing.id,
+    ]);
+    const item = (await getItem(db, existing.id)) as Item;
+    return { item, created: false };
+  }
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  await db.run(
+    `INSERT INTO items (id, project_id, source_kind, external_id, external_key, external_url, title,
+                        state, thread_id, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'triaging', ?, ?, ?)`,
+    [id, projectId, ticketRef.kind, ticketRef.externalId, ticketRef.externalKey, ticketRef.externalUrl, ticketRef.title, `item-${id}`, now, now],
+  );
+  return { item: (await getItem(db, id)) as Item, created: true };
+}
+
+const ITEM_COLUMNS: Record<string, { column: string; json?: boolean }> = {
+  sourceKind: { column: "source_kind" },
+  externalId: { column: "external_id" },
+  externalKey: { column: "external_key" },
+  externalUrl: { column: "external_url" },
+  title: { column: "title" },
+  state: { column: "state" },
+  path: { column: "path" },
+  pathReasons: { column: "path_reasons_json", json: true },
+  openQuestions: { column: "open_questions_json", json: true },
+  threadId: { column: "thread_id" },
+  costUsd: { column: "cost_usd" },
+  pendingSince: { column: "pending_since" },
+};
+
+export async function setItem(db: SqlDb, id: string, patch: Partial<Item>): Promise<void> {
+  const sets: string[] = [];
+  const params: unknown[] = [];
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) continue;
+    const spec = ITEM_COLUMNS[key];
+    if (!spec) throw new Error(`cannot set item field ${key}`);
+    sets.push(`${spec.column} = ?`);
+    params.push(spec.json ? JSON.stringify(value) : value);
+  }
+  if (sets.length === 0) return;
+  sets.push("updated_at = ?");
+  params.push(Date.now(), id);
+  await db.run(`UPDATE items SET ${sets.join(", ")} WHERE id = ?`, params);
+}
+
+// ---------- Events and usage ----------
+
+export async function appendEvent(
+  db: SqlDb,
+  itemId: string | null,
+  kind: string,
+  detail: object,
+): Promise<void> {
+  await db.run("INSERT INTO item_events (id, item_id, at, kind, detail_json) VALUES (?, ?, ?, ?, ?)", [
+    crypto.randomUUID(),
+    itemId,
+    Date.now(),
+    kind,
+    JSON.stringify(detail),
+  ]);
+}
+
+export async function listEvents(db: SqlDb, itemId: string): Promise<ItemEvent[]> {
+  const rows = await db.all<{ id: string; item_id: string | null; at: number; kind: string; detail_json: string }>(
+    "SELECT * FROM item_events WHERE item_id = ? ORDER BY at, rowid",
+    [itemId],
+  );
+  return rows.map((r) => ({
+    id: r.id,
+    itemId: r.item_id,
+    at: r.at,
+    kind: r.kind,
+    detail: JSON.parse(r.detail_json) as Record<string, unknown>,
+  }));
+}
+
+// Phil's own comments, so the webhook handler can ignore the events they cause. Each
+// `comment_posted` event records the comment's external ID as `detail.commentId`.
+export async function philCommentIds(db: SqlDb, itemId: string): Promise<Set<string>> {
+  const events = await listEvents(db, itemId);
+  const ids = new Set<string>();
+  for (const event of events) {
+    if (event.kind === "comment_posted" && typeof event.detail.commentId === "string") ids.add(event.detail.commentId);
+  }
+  return ids;
+}
+
+export async function recordModelCall(
+  db: SqlDb,
+  call: {
+    itemId?: string;
+    chatId?: string;
+    step: Step;
+    model: string;
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    cacheWriteTokens: number;
+    costUsd: number;
+    gatewayLogId?: string;
+  },
+): Promise<void> {
+  const statements = [
+    {
+      sql: `INSERT INTO model_calls (id, item_id, chat_id, step, model, input_tokens, output_tokens,
+                                     cache_read_tokens, cache_write_tokens, cost_usd, gateway_log_id, at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      params: [
+        crypto.randomUUID(),
+        call.itemId ?? null,
+        call.chatId ?? null,
+        call.step,
+        call.model,
+        call.inputTokens,
+        call.outputTokens,
+        call.cacheReadTokens,
+        call.cacheWriteTokens,
+        call.costUsd,
+        call.gatewayLogId ?? null,
+        Date.now(),
+      ] as unknown[],
+    },
+  ];
+  if (call.itemId) {
+    statements.push({
+      sql: `UPDATE items SET cost_usd = cost_usd + ?, input_tokens = input_tokens + ?,
+                             output_tokens = output_tokens + ?, cache_read_tokens = cache_read_tokens + ?,
+                             cache_write_tokens = cache_write_tokens + ?
+            WHERE id = ?`,
+      params: [call.costUsd, call.inputTokens, call.outputTokens, call.cacheReadTokens, call.cacheWriteTokens, call.itemId],
+    });
+  }
+  await db.batch(statements);
+}
+
+// ---------- Deliveries and chats ----------
+
+// True the first time a webhook delivery is seen, false for a redelivery.
+export async function recordDelivery(db: SqlDb, source: SourceKind, deliveryId: string): Promise<boolean> {
+  const row = await db.first<{ delivery_id: string }>(
+    "INSERT INTO deliveries (source, delivery_id, at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING RETURNING delivery_id",
+    [source, deliveryId, Date.now()],
+  );
+  return row !== null;
+}
+
+type ChatRow = { id: string; project_id: string; title: string; item_id: string | null; state: string; created_at: number };
+
+function chatFromRow(row: ChatRow): Chat {
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    title: row.title,
+    itemId: row.item_id,
+    state: row.state,
+    createdAt: row.created_at,
+  };
+}
+
+export async function createChat(db: SqlDb, projectId: string): Promise<Chat> {
+  const chat: Chat = { id: crypto.randomUUID(), projectId, title: "New chat", itemId: null, state: "open", createdAt: Date.now() };
+  await db.run("INSERT INTO chats (id, project_id, title, item_id, state, created_at) VALUES (?, ?, ?, ?, ?, ?)", [
+    chat.id,
+    chat.projectId,
+    chat.title,
+    chat.itemId,
+    chat.state,
+    chat.createdAt,
+  ]);
+  return chat;
+}
+
+export async function getChat(db: SqlDb, id: string): Promise<Chat | null> {
+  const row = await db.first<ChatRow>("SELECT * FROM chats WHERE id = ?", [id]);
+  return row ? chatFromRow(row) : null;
+}
+
+export async function setChat(db: SqlDb, id: string, patch: Partial<Pick<Chat, "title" | "itemId" | "state">>): Promise<void> {
+  const current = await getChat(db, id);
+  if (!current) throw new Error(`chat ${id} not found`);
+  const next = { ...current, ...patch };
+  await db.run("UPDATE chats SET title = ?, item_id = ?, state = ? WHERE id = ?", [next.title, next.itemId, next.state, id]);
+}

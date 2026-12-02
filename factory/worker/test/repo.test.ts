@@ -1,0 +1,153 @@
+import { applyD1Migrations, type D1Migration } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { beforeAll, expect, test } from "vitest";
+import { d1Sql } from "../src/db/sql";
+import {
+  SourceOverlapError,
+  appendEvent,
+  createChat,
+  createProject,
+  findProjectBySource,
+  getChat,
+  getItem,
+  listEvents,
+  philCommentIds,
+  recordDelivery,
+  recordModelCall,
+  setChat,
+  setItem,
+  updateProject,
+  upsertItem,
+  type Project,
+} from "../src/db/repo";
+
+const db = d1Sql(env.DB);
+
+beforeAll(async () => {
+  const { TEST_MIGRATIONS } = env as unknown as { TEST_MIGRATIONS: D1Migration[] };
+  await applyD1Migrations(env.DB, TEST_MIGRATIONS);
+});
+
+function projectInput(overrides: Partial<Omit<Project, "id">> = {}): Omit<Project, "id"> {
+  return {
+    name: "p",
+    sourceKind: "github",
+    sourceRef: "acme/app",
+    repo: "acme/app",
+    status: "active",
+    specMd: "",
+    contextMd: "",
+    policyMd: "",
+    settings: {},
+    ...overrides,
+  };
+}
+
+const ticket = (externalId: string) => ({
+  kind: "github" as const,
+  externalId,
+  externalKey: `#${externalId}`,
+  externalUrl: `https://github.com/acme/app/issues/${externalId}`,
+  title: "A ticket",
+});
+
+test("creating a second project on the same GitHub repo throws SourceOverlapError", async () => {
+  await createProject(db, projectInput({ sourceRef: "acme/dup", repo: "acme/dup" }));
+  await expect(createProject(db, projectInput({ sourceRef: "acme/dup", repo: "acme/dup" }))).rejects.toBeInstanceOf(
+    SourceOverlapError,
+  );
+});
+
+test("a Linear project inside a team another project covers throws SourceOverlapError", async () => {
+  await createProject(db, projectInput({ sourceKind: "linear", sourceRef: "team-a", repo: "acme/a" }));
+  await expect(
+    createProject(db, projectInput({ sourceKind: "linear", sourceRef: "proj-1", sourceParentRef: "team-a", repo: "acme/b" })),
+  ).rejects.toBeInstanceOf(SourceOverlapError);
+});
+
+test("a Linear team whose project is covered by another project throws SourceOverlapError", async () => {
+  await createProject(
+    db,
+    projectInput({ sourceKind: "linear", sourceRef: "proj-9", sourceParentRef: "team-z", repo: "acme/z" }),
+  );
+  await expect(
+    createProject(db, projectInput({ sourceKind: "linear", sourceRef: "team-z", repo: "acme/y" })),
+  ).rejects.toBeInstanceOf(SourceOverlapError);
+});
+
+test("updateProject checks overlap when the source changes, but not against itself", async () => {
+  const a = await createProject(db, projectInput({ sourceRef: "acme/upd-a", repo: "acme/upd-a" }));
+  await createProject(db, projectInput({ sourceRef: "acme/upd-b", repo: "acme/upd-b" }));
+  await expect(updateProject(db, a.id, { sourceRef: "acme/upd-b" })).rejects.toBeInstanceOf(SourceOverlapError);
+  const renamed = await updateProject(db, a.id, { name: "renamed", sourceRef: "acme/upd-a", settings: { trace: true } });
+  expect(renamed.name).toBe("renamed");
+  expect(renamed.settings).toEqual({ trace: true });
+});
+
+test("findProjectBySource matches a Linear project, falling back to its team", async () => {
+  const team = await createProject(db, projectInput({ sourceKind: "linear", sourceRef: "team-f", repo: "acme/f" }));
+  expect((await findProjectBySource(db, "linear", "proj-in-f", "team-f"))?.id).toBe(team.id);
+  expect((await findProjectBySource(db, "linear", "team-f"))?.id).toBe(team.id);
+  expect(await findProjectBySource(db, "linear", "proj-x", "team-unknown")).toBeNull();
+});
+
+test("upsertItem returns the same item for the same ticket", async () => {
+  const project = await createProject(db, projectInput({ sourceRef: "acme/items", repo: "acme/items" }));
+  const first = await upsertItem(db, project.id, ticket("1"));
+  expect(first.created).toBe(true);
+  expect(first.item.state).toBe("triaging");
+  const second = await upsertItem(db, project.id, ticket("1"));
+  expect(second.created).toBe(false);
+  expect(second.item.id).toBe(first.item.id);
+
+  await setItem(db, first.item.id, { state: "waiting", path: "full", pathReasons: ["big"], openQuestions: ["why?"] });
+  const reloaded = await getItem(db, first.item.id);
+  expect(reloaded).toMatchObject({ state: "waiting", path: "full", pathReasons: ["big"], openQuestions: ["why?"] });
+});
+
+test("recordDelivery is false for a repeated delivery id", async () => {
+  expect(await recordDelivery(db, "github", "d-1")).toBe(true);
+  expect(await recordDelivery(db, "github", "d-1")).toBe(false);
+  expect(await recordDelivery(db, "linear", "d-1")).toBe(true);
+});
+
+test("recordModelCall adds cost and tokens to the item", async () => {
+  const project = await createProject(db, projectInput({ sourceRef: "acme/cost", repo: "acme/cost" }));
+  const { item } = await upsertItem(db, project.id, ticket("2"));
+  const call = {
+    itemId: item.id,
+    step: "triage" as const,
+    model: "m",
+    inputTokens: 10,
+    outputTokens: 5,
+    cacheReadTokens: 2,
+    cacheWriteTokens: 1,
+    costUsd: 0.001,
+  };
+  await recordModelCall(db, call);
+  await recordModelCall(db, { ...call, costUsd: 0.002 });
+  expect((await getItem(db, item.id))?.costUsd).toBeCloseTo(0.003, 10);
+  const row = await db.first<{ i: number; o: number; r: number; w: number }>(
+    "SELECT input_tokens AS i, output_tokens AS o, cache_read_tokens AS r, cache_write_tokens AS w FROM items WHERE id = ?",
+    [item.id],
+  );
+  expect(row).toEqual({ i: 20, o: 10, r: 4, w: 2 });
+});
+
+test("philCommentIds returns ids from comment_posted events", async () => {
+  const project = await createProject(db, projectInput({ sourceRef: "acme/comments", repo: "acme/comments" }));
+  const { item } = await upsertItem(db, project.id, ticket("3"));
+  await appendEvent(db, item.id, "comment_posted", { commentId: "c-1" });
+  await appendEvent(db, item.id, "triaged", { path: "quick" });
+  await appendEvent(db, item.id, "comment_posted", { commentId: "c-2" });
+  expect(await philCommentIds(db, item.id)).toEqual(new Set(["c-1", "c-2"]));
+  expect((await listEvents(db, item.id)).map((e) => e.kind)).toEqual(["comment_posted", "triaged", "comment_posted"]);
+});
+
+test("chats can be created, read and updated", async () => {
+  const project = await createProject(db, projectInput({ sourceRef: "acme/chat", repo: "acme/chat" }));
+  const chat = await createChat(db, project.id);
+  expect(chat.itemId).toBeNull();
+  await setChat(db, chat.id, { title: "Hello", state: "filed" });
+  expect(await getChat(db, chat.id)).toMatchObject({ title: "Hello", state: "filed" });
+});
