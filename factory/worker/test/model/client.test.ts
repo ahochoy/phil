@@ -79,6 +79,13 @@ describe("makeChatModel", () => {
     expect(logged).not.toContain("test-gateway-token");
   });
 
+  test("makeChatModel bounds each call: a 90 s timeout and at most 2 retries", async () => {
+    const model = await makeChatModel(env, { step: "readiness", model: HAIKU, tag: { item: "item-1" } });
+    expect(model.timeout).toBe(90_000);
+    // maxRetries lives on the model's AsyncCaller, which LangChain marks protected.
+    expect((model.caller as unknown as { maxRetries: number }).maxRetries).toBe(2);
+  });
+
   test("a chat tag goes out as chat metadata", async () => {
     const captured = mockFetch(undefined);
     const model = await makeChatModel(env, { step: "converse", model: HAIKU, tag: { chat: "chat-9" } });

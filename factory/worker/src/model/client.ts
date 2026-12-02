@@ -13,6 +13,9 @@ export const DEFAULT_MODELS: Record<Step, string> = {
   match_ticket: "anthropic/claude-haiku-5.5",
 };
 
+const MODEL_TIMEOUT_MS = 90_000;
+const MODEL_MAX_RETRIES = 2;
+
 export function modelFor(step: Step, settings: ProjectSettings): string {
   return settings.models?.[step] ?? DEFAULT_MODELS[step];
 }
@@ -39,6 +42,10 @@ export async function makeChatModel(
     },
     // Asks OpenRouter to return usage.cost on every response.
     modelKwargs: { usage: { include: true } },
+    // A hung call would hold the project's serial chain (chat and webhooks), so each call is bounded:
+    // 90 s per attempt, and at most 2 retries (LangChain's default is 6, with backoff).
+    timeout: MODEL_TIMEOUT_MS,
+    maxRetries: MODEL_MAX_RETRIES,
   });
 }
 
