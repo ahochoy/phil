@@ -30,6 +30,7 @@ type GhIssue = {
   title: string;
   html_url: string;
   pull_request?: unknown;
+  user?: GhUser;
   author_association?: string;
 };
 
@@ -102,8 +103,14 @@ export async function parseGithubWebhook(request: Request, secret: string, appSl
   return {
     ...base,
     kind,
-    // Issues events carry no association for the sender; the issue's (its author's) is the one given.
-    actor: actorOf(payload.sender, issue.author_association),
+    // Issues events carry no association for the sender, only the issue author's. Acting on someone
+    // else's issue (labelling, closing, reopening, editing it) needs triage or write access, so a sender
+    // who isn't the author is trusted; the author is trusted only through their association.
+    actor: (() => {
+      const actor = actorOf(payload.sender, issue.author_association);
+      const byOther = payload.sender?.id !== undefined && issue.user?.id !== undefined && payload.sender.id !== issue.user.id;
+      return { ...actor, trusted: actor.trusted || byOther };
+    })(),
     ...(payload.label ? { label: payload.label.name } : {}),
   };
 }

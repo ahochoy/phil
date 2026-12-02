@@ -117,6 +117,20 @@ describe("parseGithubWebhook", () => {
     expect(trusted?.actor.trusted).toBe(true);
   });
 
+  test("an issues event by someone other than the issue's author is trusted; by the author, only with a trusted association", async () => {
+    // The fixture's issue is by octo-reporter (1001, association NONE).
+    const byMaintainer = await parseGithubWebhook(await webhook("issues", issuesReopened), SECRET, SLUG);
+    expect(byMaintainer?.actor).toMatchObject({ id: "1002", trusted: true });
+
+    const byAuthor = { ...issuesReopened, sender: issuesReopened.issue.user };
+    const untrusted = await parseGithubWebhook(await webhook("issues", byAuthor), SECRET, SLUG);
+    expect(untrusted?.actor).toMatchObject({ id: "1001", trusted: false });
+
+    const byOwnerAuthor = { ...byAuthor, issue: { ...byAuthor.issue, author_association: "OWNER" } };
+    const trusted = await parseGithubWebhook(await webhook("issues", byOwnerAuthor), SECRET, SLUG);
+    expect(trusted?.actor.trusted).toBe(true);
+  });
+
   test("issues labeled phil is labeled with label phil", async () => {
     const event = await parseGithubWebhook(await webhook("issues", issuesLabeled), SECRET, SLUG);
     expect(event?.kind).toBe("labeled");

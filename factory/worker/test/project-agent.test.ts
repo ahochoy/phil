@@ -86,7 +86,7 @@ function fakeJudge() {
   const calls = { triage: 0, readiness: 0, classify: [] as string[] };
   const script = {
     triage: [] as (Triage | JudgeError)[],
-    readiness: [] as (Readiness | JudgeError)[],
+    readiness: [] as (Readiness | Error)[],
     intents: [] as MentionIntent["intent"][],
   };
   const judge = {
@@ -99,7 +99,8 @@ function fakeJudge() {
     async readiness(): Promise<Readiness> {
       calls.readiness++;
       const next = script.readiness.shift() ?? READY;
-      if (next instanceof JudgeError) throw next;
+      // A JudgeError, or a plain Error such as a provider 429 or timeout.
+      if (next instanceof Error) throw next;
       return next;
     },
     async classifyMention(_deps: unknown, text: string): Promise<MentionIntent> {
@@ -551,6 +552,51 @@ describe("ProjectAgent: trusted actors", { timeout: 30_000 }, () => {
   });
 });
 
+describe("ProjectAgent: untrusted issue events", { timeout: 30_000 }, () => {
+  test("an untrusted author reopening their own labelled issue doesn't revive it; a maintainer reopening it does", async () => {
+    const t = await setup();
+    const item = await t.existing("dropped");
+
+    await t.send(t.event("reopened", item.externalId, { actor: stranger }));
+    expect((await t.item(item.externalId))?.state).toBe("dropped");
+    expect(t.adapter.getCalls).toBe(0);
+    expect((await listEvents(db, item.id)).map((e) => [e.kind, e.detail])).toEqual([
+      ["untrusted_event", { kind: "reopened", actorId: "drive-by" }],
+    ]);
+
+    await t.send(t.event("reopened", item.externalId));
+    expect(await t.item(item.externalId)).toMatchObject({ state: "checking", pendingSince: t.clock.t });
+  });
+
+  test("untrusted labeled and edited events are recorded but create, revive and wake nothing", async () => {
+    const t = await setup();
+    const dropped = await t.existing("dropped");
+    const waiting = await t.existing("waiting");
+
+    await t.send(t.event("labeled", "501", { label: "phil", actor: stranger }));
+    await t.send(t.event("labeled", dropped.externalId, { label: "phil", actor: stranger }));
+    await t.send(t.event("edited", waiting.externalId, { actor: stranger }));
+
+    expect(await t.item("501")).toBeNull();
+    expect((await t.item(dropped.externalId))?.state).toBe("dropped");
+    expect((await t.item(waiting.externalId))?.pendingSince).toBeNull();
+    expect(await t.kinds(dropped.id)).toEqual(["untrusted_event"]);
+    expect((await listEvents(db, waiting.id)).map((e) => e.detail)).toEqual([{ kind: "edited", actorId: "drive-by" }]);
+  });
+
+  test("untrusted closed and unlabeled still drop the item", async () => {
+    const t = await setup();
+    const closed = await t.existing("ready");
+    const unlabeled = await t.existing("waiting");
+
+    await t.send(t.event("closed", closed.externalId, { actor: stranger }));
+    await t.send(t.event("unlabeled", unlabeled.externalId, { label: "phil", actor: stranger }));
+
+    expect((await t.item(closed.externalId))?.state).toBe("dropped");
+    expect((await t.item(unlabeled.externalId))?.state).toBe("dropped");
+  });
+});
+
 describe("ProjectAgent: intake retries", { timeout: 30_000 }, () => {
   test("intake errors back off 2, 4, 8, 16 and 32 minutes, then park the item", async () => {
     const t = await setup();
@@ -582,6 +628,29 @@ describe("ProjectAgent: intake retries", { timeout: 30_000 }, () => {
     // A parked item isn't woken by comments.
     await t.send(t.comment(item.externalId, "Still broken?"));
     expect((await t.item(item.externalId))?.pendingSince).toBeNull();
+  });
+
+  test("readiness errors after a successful triage still back off and park", async () => {
+    const t = await setup();
+    const item = await t.existing("checking");
+    // Triage succeeds every pass (appending `triaged`); readiness fails with a provider error.
+    for (let i = 0; i < 6; i++) t.script.readiness.push(new Error("OpenRouter 429: rate limited"));
+    const errors = async () => (await t.kinds(item.id)).filter((k) => k === "intake_error").length;
+
+    await t.send(t.comment(item.externalId, "Bump."));
+    t.advance(COALESCE_MS);
+    for (const [n, delay] of [2, 4, 8, 16, 32].map((m, i) => [i + 1, m * MINUTE] as const)) {
+      await t.alarm();
+      expect(await errors()).toBe(n);
+      expect(await t.alarmAt()).toBe(t.clock.t + delay);
+      t.advance(delay);
+    }
+
+    await t.alarm();
+    expect(t.calls.triage).toBe(6);
+    expect((await t.kinds(item.id)).at(-1)).toBe("intake_parked");
+    expect((await t.item(item.externalId))?.pendingSince).toBeNull();
+    expect(await t.alarmAt()).toBeNull();
   });
 
   test("a pick_up or recheck mention un-parks a parked item and resets the count", async () => {

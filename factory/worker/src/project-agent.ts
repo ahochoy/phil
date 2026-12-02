@@ -2,8 +2,9 @@
 // about the project's tickets: webhook events (handleEvent), pausing (setPaused) and the coalescing
 // alarm that runs the intake graph.
 //
-// Event handling, after routing, dedup, the loop guard, and dropping comments, edits and mentions from
-// bots or untrusted actors (an untrusted mention is logged as `untrusted_mention`):
+// Event handling, after routing, dedup, the loop guard, ignoring comments, edits and mentions from bots,
+// and ignoring untrusted actors (logged as `untrusted_mention`, or `untrusted_event` for edited,
+// labeled and reopened; an untrusted closed or unlabeled still drops):
 //   labeled phil    new ticket → item at `checking`, `entered`, wake; dropped item → revive
 //   unlabeled phil  drop (Linear re-reads the labels first, since the removed label's name is inferred)
 //   closed          drop, whatever the state, `ready` included
@@ -71,8 +72,10 @@ export type AgentHooks = {
 // After the nth consecutive intake error, the next attempt waits RETRY_DELAYS_MS[n - 1]. One more
 // error after the last delay parks the item until a trusted pick_up or recheck mention.
 const RETRY_DELAYS_MS = [2, 4, 8, 16, 32].map((minutes) => minutes * 60_000);
-// Events that end a run of intake errors: a pass got as far as a judgement, or the item was un-parked.
-const ERROR_RUN_RESETS = new Set(["triaged", "checked", "asked", "ready", "check_failed", "post_failed", "unparked"]);
+// Events that end a run of intake errors: a pass that finished (asked, ready, or ended on a recorded
+// failure), or an un-park. Mid-pass events (`triaged`, `checked`) don't: a pass that triages and then
+// throws in readiness (a provider 429 or timeout) is still a failed pass.
+const ERROR_RUN_RESETS = new Set(["asked", "ready", "check_failed", "post_failed", "unparked"]);
 
 function errorMessage(err: unknown): string {
   return (err instanceof Error ? err.message : String(err)).slice(0, ERROR_CHARS);
@@ -150,10 +153,19 @@ export class ProjectAgent extends DurableObject<Env> {
     // Bots don't wake items and don't get replies (two bots could otherwise talk forever).
     const fromText = event.kind === "commented" || event.kind === "edited" || event.kind === "mention";
     if (fromText && event.actor.isBot) return;
-    // Untrusted people (anyone, on a public GitHub repo) can't make Phil work or spend.
-    if (fromText && !event.actor.trusted) {
-      if (event.kind === "mention") await appendEvent(db, item?.id ?? null, "untrusted_mention", { actorId: event.actor.id });
-      return;
+    // Untrusted people (anyone, on a public GitHub repo, incl. an issue's own author) can't make Phil
+    // work or spend: no wake, revive, new item or reply. Closing and unlabelling still drop the item,
+    // since that can only reduce spend.
+    if (!event.actor.trusted) {
+      if (event.kind === "mention") {
+        await appendEvent(db, item?.id ?? null, "untrusted_mention", { actorId: event.actor.id });
+        return;
+      }
+      if (event.kind === "commented") return;
+      if (event.kind === "edited" || event.kind === "labeled" || event.kind === "reopened") {
+        await appendEvent(db, item?.id ?? null, "untrusted_event", { kind: event.kind, actorId: event.actor.id });
+        return;
+      }
     }
 
     const paused = project.status === "paused";
