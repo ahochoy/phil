@@ -10,7 +10,17 @@ export default defineConfig(async () => {
     plugins: [
       cloudflareTest({
         wrangler: { configPath: "./wrangler.jsonc" },
-        miniflare: { bindings: { TEST_MIGRATIONS: migrations } },
+        miniflare: {
+          bindings: {
+            TEST_MIGRATIONS: migrations,
+            // Fake, test-only configuration for the router's Access check and webhook parsers.
+            ACCESS_TEAM_DOMAIN: "phil-test.cloudflareaccess.com",
+            ACCESS_AUD: "test-access-aud",
+            GITHUB_APP_SLUG: "phil-test",
+            LINEAR_APP_USER_ID: "44444444-4444-4444-8444-444444444444",
+            LINEAR_CLIENT_ID: "test-linear-client",
+          },
+        },
       }),
     ],
   };

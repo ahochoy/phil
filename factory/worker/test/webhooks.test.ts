@@ -1,0 +1,255 @@
+import { SELF, adminSecretsStore, applyD1Migrations, runInDurableObject, type D1Migration } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
+import { createProject, listItems, type Project, type SourceKind } from "../src/db/repo";
+import { type SqlDb, d1Sql } from "../src/db/sql";
+import type { ProjectAgent } from "../src/project-agent";
+import { clearLinearTokenCache } from "../src/tickets/linear";
+import issuesLabeled from "./fixtures/github/issues_labeled.json";
+import pullRequestOpened from "./fixtures/github/pull_request_opened.json";
+import commentPlain from "./fixtures/linear/comment_plain.json";
+import { mockFetch } from "./support/access";
+
+// Test-only secrets, generated here; the Worker reads them through its Secrets Store bindings.
+const GITHUB_SECRET = `gh-${crypto.randomUUID()}`;
+const LINEAR_SECRET = `lin-${crypto.randomUUID()}`;
+const LINEAR_TOKEN = `tok-${crypto.randomUUID()}`;
+const ISSUE = commentPlain.data.issueId;
+
+const db = d1Sql(env.DB);
+
+beforeAll(async () => {
+  const { TEST_MIGRATIONS } = env as unknown as { TEST_MIGRATIONS: D1Migration[] };
+  await applyD1Migrations(env.DB, TEST_MIGRATIONS);
+  for (const [binding, value] of [
+    [env.GITHUB_WEBHOOK_SECRET, GITHUB_SECRET],
+    [env.LINEAR_WEBHOOK_SECRET, LINEAR_SECRET],
+    [env.LINEAR_CLIENT_SECRET, `client-${crypto.randomUUID()}`],
+  ] as const) {
+    using admin = adminSecretsStore(binding);
+    await admin.create(value);
+  }
+});
+
+beforeEach(() => {
+  clearLinearTokenCache();
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+const hex = (buf: ArrayBuffer) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+async function hmac(body: string, secret: string): Promise<string> {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return hex(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(body)));
+}
+
+async function github(event: string, payload: unknown, opts: { signature?: string | null; delivery?: string } = {}): Promise<Response> {
+  const body = JSON.stringify(payload);
+  const headers: Record<string, string> = { "X-GitHub-Event": event, "X-GitHub-Delivery": opts.delivery ?? crypto.randomUUID() };
+  const signature = opts.signature === undefined ? `sha256=${await hmac(body, GITHUB_SECRET)}` : opts.signature;
+  if (signature !== null) headers["X-Hub-Signature-256"] = signature;
+  return SELF.fetch("https://factory.test/webhooks/github", { method: "POST", headers, body });
+}
+
+async function linear(payload: Record<string, unknown>, opts: { signature?: string; delivery?: string } = {}): Promise<Response> {
+  const body = JSON.stringify({ ...payload, webhookTimestamp: Date.now() });
+  return SELF.fetch("https://factory.test/webhooks/linear", {
+    method: "POST",
+    headers: { "Linear-Signature": opts.signature ?? (await hmac(body, LINEAR_SECRET)), "Linear-Delivery": opts.delivery ?? crypto.randomUUID() },
+    body,
+  });
+}
+
+/** issues_labeled (phil) on a repo of our choosing. */
+function labeledOn(repo: string) {
+  return { ...issuesLabeled, repository: { ...issuesLabeled.repository, full_name: repo } };
+}
+
+async function seedProject(sourceKind: SourceKind, sourceRef: string, sourceParentRef?: string): Promise<Project> {
+  return createProject(db, {
+    name: "Hooked",
+    sourceKind,
+    sourceRef,
+    ...(sourceParentRef ? { sourceParentRef } : {}),
+    repo: "acme/shop",
+    status: "active",
+    specMd: "",
+    contextMd: "",
+    policyMd: "",
+    settings: {},
+  });
+}
+
+const uniqueRepo = () => `acme/hook-${crypto.randomUUID().slice(0, 8)}`;
+
+async function eventually<T>(read: () => Promise<T>, done: (value: T) => boolean): Promise<T> {
+  for (let i = 0; i < 300; i++) {
+    const value = await read();
+    if (done(value)) return value;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error("timed out waiting");
+}
+
+const unroutedFor = (ref: string) =>
+  db.all<{ item_id: string | null; detail_json: string }>(
+    "SELECT item_id, detail_json FROM item_events WHERE kind = 'unrouted' AND json_extract(detail_json, '$.source.ref') = ?",
+    [ref],
+  );
+
+const delivered = (deliveryId: string) => db.first<{ source: string }>("SELECT source FROM deliveries WHERE delivery_id = ?", [deliveryId]);
+
+/** Linear's token endpoint and GraphQL API, answering the routing lookup for ISSUE. */
+function mockLinear(issue: { team: { id: string }; project: { id: string } | null } | null) {
+  return mockFetch({
+    "https://api.linear.app/oauth/token": () => Response.json({ access_token: LINEAR_TOKEN, expires_in: 3600 }),
+    "https://api.linear.app/graphql": () =>
+      Response.json(
+        issue
+          ? { data: { issue: { ...issue, identifier: "ENG-123", url: "https://linear.app/acme/issue/ENG-123", title: "Crash on empty input" } } }
+          : { data: null, errors: [{ message: "Entity not found: Issue" }] },
+      ),
+  });
+}
+
+describe("webhook routes", () => {
+  test("webhooks don't require Access but do require a valid signature (401 on bad signature)", async () => {
+    const repo = uniqueRepo();
+    const bad = await github("issues", labeledOn(repo), { signature: `sha256=${await hmac("other", GITHUB_SECRET)}` });
+    expect(bad.status).toBe(401);
+    expect(await bad.json()).toEqual({ error: "unauthorized" });
+    expect((await github("issues", labeledOn(repo), { signature: null })).status).toBe(401);
+    const wrongKey = await github("issues", labeledOn(repo), { signature: `sha256=${await hmac(JSON.stringify(labeledOn(repo)), "guess")}` });
+    expect(wrongKey.status).toBe(401);
+
+    const badLinear = await linear(commentPlain, { signature: await hmac("other", LINEAR_SECRET) });
+    expect(badLinear.status).toBe(401);
+    expect(await badLinear.json()).toEqual({ error: "unauthorized" });
+    // None of these were logged or routed.
+    expect(await unroutedFor(repo)).toEqual([]);
+
+    // Signed correctly, with no Access token at all: accepted.
+    expect((await github("issues", labeledOn(repo))).status).toBe(202);
+  });
+
+  test("a webhook for an unregistered source is 202 and logged, no item", async () => {
+    const repo = uniqueRepo();
+    const res = await github("issues", labeledOn(repo));
+    expect(res.status).toBe(202);
+    const rows = await unroutedFor(repo);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].item_id).toBeNull();
+    expect(JSON.parse(rows[0].detail_json)).toEqual({ source: { kind: "github", ref: repo } });
+    const items = await db.all("SELECT id FROM items WHERE external_key = ?", [`${repo}#42`]);
+    expect(items).toEqual([]);
+  });
+
+  test("a webhook for a registered source reaches that project's ProjectAgent", async () => {
+    const project = await seedProject("github", uniqueRepo());
+    const other = await seedProject("github", uniqueRepo());
+    const delivery = crypto.randomUUID();
+    expect((await github("issues", labeledOn(project.sourceRef), { delivery })).status).toBe(202);
+
+    const items = await eventually(() => listItems(db, project.id), (found) => found.length === 1);
+    expect(items[0]).toMatchObject({ externalId: "42", state: "checking" });
+    expect(await delivered(delivery)).toEqual({ source: "github" });
+    expect(await listItems(db, other.id)).toEqual([]);
+    // The agent armed its coalescing alarm.
+    const stub = env.PROJECT_AGENT.getByName(project.id);
+    expect(await runInDurableObject(stub, (_agent: ProjectAgent, state) => state.storage.getAlarm())).toEqual(expect.any(Number));
+  });
+
+  test("webhooks return 202 before intake finishes", async () => {
+    const project = await seedProject("github", uniqueRepo());
+    const stub = env.PROJECT_AGENT.getByName(project.id);
+    // The agent's database waits on a gate, so its handling can't finish until the test opens it.
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    const real = d1Sql(env.DB);
+    const gated: SqlDb = {
+      all: async (sql, params) => (await gate, real.all(sql, params)),
+      first: async (sql, params) => (await gate, real.first(sql, params)),
+      run: async (sql, params) => (await gate, real.run(sql, params)),
+      batch: async (statements) => (await gate, real.batch(statements)),
+    };
+    await runInDurableObject(stub, (agent: ProjectAgent) => {
+      agent.hooks = { db: gated };
+    });
+
+    const res = await github("issues", labeledOn(project.sourceRef));
+    expect(res.status).toBe(202);
+    expect(await listItems(db, project.id)).toEqual([]);
+
+    open();
+    const items = await eventually(() => listItems(db, project.id), (found) => found.length === 1);
+    expect(items[0].state).toBe("checking");
+  });
+
+  test("an event the parser ignores is 202, with nothing logged or routed", async () => {
+    const repo = uniqueRepo();
+    const delivery = crypto.randomUUID();
+    const pr = { ...pullRequestOpened, repository: { ...pullRequestOpened.repository, full_name: repo } };
+    const res = await github("pull_request", pr, { delivery });
+    expect(res.status).toBe(202);
+    expect(await unroutedFor(repo)).toEqual([]);
+    expect(await delivered(delivery)).toBeNull();
+  });
+
+  test("a Linear comment is routed through the resolver to the project covering the issue's team", async () => {
+    const team = crypto.randomUUID();
+    const project = await seedProject("linear", team);
+    const { seen } = mockLinear({ team: { id: team }, project: null });
+    const delivery = crypto.randomUUID();
+
+    expect((await linear(commentPlain, { delivery })).status).toBe(202);
+    expect(await eventually(() => delivered(delivery), (row) => row !== null)).toEqual({ source: "linear" });
+
+    const lookup = seen.find((r) => r.url === "https://api.linear.app/graphql");
+    expect(lookup?.headers.get("Authorization")).toBe(`Bearer ${LINEAR_TOKEN}`);
+    const sent = JSON.parse(lookup!.body) as { query: string; variables: Record<string, unknown> };
+    expect(sent.variables).toEqual({ id: ISSUE });
+    expect(sent.query).not.toContain(ISSUE);
+    expect(await unroutedFor(team)).toEqual([]);
+    expect(project.sourceKind).toBe("linear");
+  });
+
+  test("a Linear comment in a covered Linear project routes to that project, not its team's", async () => {
+    const team = crypto.randomUUID();
+    const linearProject = crypto.randomUUID();
+    const teamProject = await seedProject("linear", crypto.randomUUID());
+    const covered = await seedProject("linear", linearProject, team);
+    mockLinear({ team: { id: team }, project: { id: linearProject } });
+    const delivery = crypto.randomUUID();
+
+    expect((await linear(commentPlain, { delivery })).status).toBe(202);
+    await eventually(() => delivered(delivery), (row) => row !== null);
+    const stub = env.PROJECT_AGENT.getByName(covered.id);
+    expect(await runInDurableObject(stub, (_agent: ProjectAgent, state) => state.storage.get("projectId"))).toBe(covered.id);
+    expect(teamProject.id).not.toBe(covered.id);
+  });
+
+  test("a Linear comment on an issue no project covers is logged as unrouted", async () => {
+    const team = crypto.randomUUID();
+    mockLinear({ team: { id: team }, project: null });
+    expect((await linear(commentPlain)).status).toBe(202);
+    const rows = await unroutedFor(team);
+    expect(rows).toHaveLength(1);
+    expect(JSON.parse(rows[0].detail_json)).toEqual({ source: { kind: "linear", ref: team, parentRef: team } });
+  });
+
+  test("a Linear comment on an issue Linear can't find is ignored (202)", async () => {
+    mockLinear(null);
+    const before = await db.first<{ n: number }>("SELECT COUNT(*) AS n FROM item_events WHERE kind = 'unrouted'", []);
+    expect((await linear(commentPlain)).status).toBe(202);
+    const after = await db.first<{ n: number }>("SELECT COUNT(*) AS n FROM item_events WHERE kind = 'unrouted'", []);
+    expect(after?.n).toBe(before?.n);
+  });
+
+  test("only POST, and only the known sources", async () => {
+    expect((await SELF.fetch("https://factory.test/webhooks/github")).status).toBe(405);
+    expect((await SELF.fetch("https://factory.test/webhooks/trello", { method: "POST", body: "{}" })).status).toBe(404);
+  });
+});

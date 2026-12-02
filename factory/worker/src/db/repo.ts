@@ -437,6 +437,55 @@ export async function recordModelCall(
   await db.batch(statements);
 }
 
+export type ModelCall = {
+  id: string;
+  itemId: string | null;
+  chatId: string | null;
+  step: Step;
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  costUsd: number;
+  gatewayLogId: string | null;
+  at: number;
+};
+
+type ModelCallRow = {
+  id: string;
+  item_id: string | null;
+  chat_id: string | null;
+  step: Step;
+  model: string;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  cost_usd: number;
+  gateway_log_id: string | null;
+  at: number;
+};
+
+// An item's model calls, oldest first, for the item page's per-step cost.
+export async function listModelCalls(db: SqlDb, itemId: string): Promise<ModelCall[]> {
+  const rows = await db.all<ModelCallRow>("SELECT * FROM model_calls WHERE item_id = ? ORDER BY at, rowid", [itemId]);
+  return rows.map((r) => ({
+    id: r.id,
+    itemId: r.item_id,
+    chatId: r.chat_id,
+    step: r.step,
+    model: r.model,
+    inputTokens: r.input_tokens,
+    outputTokens: r.output_tokens,
+    cacheReadTokens: r.cache_read_tokens,
+    cacheWriteTokens: r.cache_write_tokens,
+    costUsd: r.cost_usd,
+    gatewayLogId: r.gateway_log_id,
+    at: r.at,
+  }));
+}
+
 // ---------- Deliveries and chats ----------
 
 // True the first time a webhook delivery is seen, false for a redelivery.

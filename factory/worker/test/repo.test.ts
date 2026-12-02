@@ -11,6 +11,7 @@ import {
   getChat,
   getItem,
   listEvents,
+  listModelCalls,
   philCommentIds,
   recordDelivery,
   recordModelCall,
@@ -133,6 +134,23 @@ test("recordModelCall adds cost and tokens to the item", async () => {
     [item.id],
   );
   expect(row).toEqual({ i: 20, o: 10, r: 4, w: 2 });
+});
+
+test("listModelCalls returns an item's model calls in order, and only that item's", async () => {
+  const project = await createProject(db, projectInput({ sourceRef: "acme/calls", repo: "acme/calls" }));
+  const { item } = await upsertItem(db, project.id, ticket("4"));
+  const { item: other } = await upsertItem(db, project.id, ticket("5"));
+  const base = { step: "triage" as const, model: "m", inputTokens: 10, outputTokens: 5, cacheReadTokens: 2, cacheWriteTokens: 1, costUsd: 0.001 };
+  await recordModelCall(db, { ...base, itemId: item.id, gatewayLogId: "log-1" });
+  await recordModelCall(db, { ...base, itemId: other.id });
+  await recordModelCall(db, { ...base, itemId: item.id, step: "readiness", model: "big", costUsd: 0.01 });
+
+  const calls = await listModelCalls(db, item.id);
+  expect(calls).toEqual([
+    { id: expect.any(String), itemId: item.id, chatId: null, step: "triage", model: "m", inputTokens: 10, outputTokens: 5, cacheReadTokens: 2, cacheWriteTokens: 1, costUsd: 0.001, gatewayLogId: "log-1", at: expect.any(Number) },
+    expect.objectContaining({ step: "readiness", model: "big", costUsd: 0.01, gatewayLogId: null }),
+  ]);
+  expect(await listModelCalls(db, "missing")).toEqual([]);
 });
 
 test("philCommentIds returns ids from comment_posted events", async () => {

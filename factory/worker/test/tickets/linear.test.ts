@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test } from "vitest";
 import type { Env } from "../../src/env";
-import { clearLinearTokenCache, linearAccessToken, linearAdapter, parseLinearWebhook } from "../../src/tickets/linear";
+import { clearLinearTokenCache, linearAccessToken, linearAdapter, linearIssueRef, parseLinearWebhook } from "../../src/tickets/linear";
 import { BadSignatureError } from "../../src/tickets/types";
 import commentByApp from "../fixtures/linear/comment_by_app.json";
 import commentMention from "../fixtures/linear/comment_mention.json";
@@ -521,5 +521,60 @@ describe("linearAdapter", () => {
     const gqlError = await adapterFor(graphql.impl).postComment(ISSUE, "x").catch((e: Error) => e);
     expect((gqlError as Error).message).toMatch(/graphql error/);
     expect((gqlError as Error).message).not.toContain("internal detail");
+  });
+});
+
+describe("linearIssueRef", () => {
+  const ROUTING = { team: { id: TEAM }, project: { id: PROJECT }, identifier: "ENG-123", url: "https://linear.app/acme/issue/ENG-123", title: "Crash" };
+
+  test("reads the issue's team, project and display fields with the id as a variable", async () => {
+    const { calls, impl } = makeFetch(() => ({ data: { issue: ROUTING } }));
+    expect(await linearIssueRef(fakeEnv(), "lin_oauth_fake", ISSUE, impl)).toEqual({
+      teamId: TEAM,
+      projectId: PROJECT,
+      identifier: "ENG-123",
+      url: "https://linear.app/acme/issue/ENG-123",
+      title: "Crash",
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url.href).toBe("https://api.linear.app/graphql");
+    expect(calls[0].headers.get("Authorization")).toBe("Bearer lin_oauth_fake");
+    expect(calls[0].json?.variables).toEqual({ id: ISSUE });
+    expect(calls[0].json?.query).toContain("issue(id: $id) { team { id } project { id } identifier url title }");
+    expect(calls[0].json?.query).not.toContain(ISSUE);
+    // Read-only: no mutation.
+    expect(calls[0].json?.query).not.toMatch(/mutation/);
+  });
+
+  test("an issue outside any project has no projectId", async () => {
+    const { impl } = makeFetch(() => ({ data: { issue: { ...ROUTING, project: null } } }));
+    const ref = await linearIssueRef(fakeEnv(), "t", ISSUE, impl);
+    expect(ref).toEqual({ teamId: TEAM, identifier: "ENG-123", url: "https://linear.app/acme/issue/ENG-123", title: "Crash" });
+  });
+
+  test("an issue Linear can't find is null", async () => {
+    const missing = makeFetch(() => ({ data: { issue: null } }));
+    expect(await linearIssueRef(fakeEnv(), "t", ISSUE, missing.impl)).toBeNull();
+    const entityNotFound = makeFetch(() => ({ data: null, errors: [{ message: "Entity not found: Issue", extensions: { code: "INVALID_INPUT" } }] }));
+    expect(await linearIssueRef(fakeEnv(), "t", ISSUE, entityNotFound.impl)).toBeNull();
+  });
+
+  test("other failures throw without echoing the response", async () => {
+    const http = makeFetch(() => new Response("secret body", { status: 500 }));
+    const error = await linearIssueRef(fakeEnv(), "t", ISSUE, http.impl).catch((e: Error) => e);
+    expect((error as Error).message).toMatch(/500/);
+    expect((error as Error).message).not.toContain("secret body");
+    const gql = makeFetch(() => ({ errors: [{ message: "rate limited detail" }] }));
+    const gqlError = await linearIssueRef(fakeEnv(), "t", ISSUE, gql.impl).catch((e: Error) => e);
+    expect((gqlError as Error).message).toMatch(/graphql error/);
+    expect((gqlError as Error).message).not.toContain("rate limited detail");
+  });
+
+  test("a non-UUID issue id throws before any fetch", async () => {
+    const { calls, impl } = makeFetch();
+    for (const bad of ["", "ENG-123", `${ISSUE}"`, `${ISSUE}\n`]) {
+      await expect(linearIssueRef(fakeEnv(), "t", bad, impl)).rejects.toThrow("invalid issue id");
+    }
+    expect(calls).toHaveLength(0);
   });
 });

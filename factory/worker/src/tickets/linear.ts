@@ -225,6 +225,48 @@ export async function linearAccessToken(env: Env, fetchImpl: typeof fetch = fetc
   return granted.access_token;
 }
 
+// ---------- routing lookup ----------
+
+/**
+ * Unscoped and read-only: an issue's team, project and display fields, so the webhook route can find the
+ * project that covers it (a Comment webhook carries only the issue ID). Null when Linear has no such issue.
+ * Every write goes through a project's scoped adapter, never through this.
+ */
+export async function linearIssueRef(
+  _env: Env,
+  accessToken: string,
+  issueId: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ teamId: string; projectId?: string; identifier: string; url: string; title: string } | null> {
+  if (!UUID.test(issueId)) throw new Error("invalid issue id");
+  const response = await fetchImpl(`${API}/graphql`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${accessToken}` },
+    body: JSON.stringify({
+      query: `query($id: String!) { issue(id: $id) { team { id } project { id } identifier url title } }`,
+      variables: { id: issueId },
+    }),
+  });
+  if (!response.ok) throw new Error(`Linear issue lookup failed: ${response.status}`);
+  type Ref = { team?: { id: string } | null; project?: { id: string } | null; identifier: string; url: string; title: string };
+  const result = (await response.json()) as { data?: { issue?: Ref | null } | null; errors?: Array<{ message?: string }> };
+  const issue = result.data?.issue;
+  if (!issue) {
+    // Linear answers an unknown ID with an "Entity not found" error rather than a null issue.
+    const notFound = !result.errors?.length || result.errors.every((e) => /not found/i.test(e.message ?? ""));
+    if (notFound) return null;
+    throw new Error("Linear issue lookup failed: graphql error");
+  }
+  if (!issue.team?.id) return null;
+  return {
+    teamId: issue.team.id,
+    ...(issue.project?.id ? { projectId: issue.project.id } : {}),
+    identifier: issue.identifier,
+    url: issue.url,
+    title: issue.title,
+  };
+}
+
 // ---------- API adapter ----------
 
 type GqlIssue = {
