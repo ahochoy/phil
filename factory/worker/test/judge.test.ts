@@ -8,6 +8,7 @@ import { d1Sql } from "../src/db/sql";
 import { JudgeError, classifyMention, matchTicket, readiness, ticketText, triage, type JudgeDeps } from "../src/judge/judge";
 import type { Env } from "../src/env";
 import type { Ticket } from "../src/tickets/types";
+import readinessPrompt from "../src/judge/prompts/readiness.md";
 import { FAKE_USAGE, ScriptedChatModel, type Scripted } from "./support/fake-chat-model";
 
 const db = d1Sql(env.DB);
@@ -116,6 +117,63 @@ describe("readiness", () => {
     expect(await modelCalls(itemId)).toEqual([
       { step: "readiness", model: "anthropic/claude-sonnet-5.5", input_tokens: FAKE_USAGE.input_tokens, output_tokens: FAKE_USAGE.output_tokens },
     ]);
+  });
+
+  test("previous questions go in the human message, numbered, before the ticket", async () => {
+    const { deps, model } = fakeDeps([{ args: { ready: true, questions: [], missing: [] } }]);
+    await readiness(deps, makeTicket(), ctx, "full", ["Which page?", "What copy?"]);
+    const [system, user] = model.prompts[0];
+    const human = text(user);
+    expect(human).toContain("Phil previously asked:\n1. Which page?\n2. What copy?");
+    expect(human.indexOf("Phil previously asked:")).toBeLessThan(human.indexOf("<ticket>"));
+    expect(text(system)).not.toContain("Which page?");
+  });
+
+  test("without previous questions, nothing is added", async () => {
+    const { deps, model } = fakeDeps([
+      { args: { ready: true, questions: [], missing: [] } },
+      { args: { ready: true, questions: [], missing: [] } },
+    ]);
+    await readiness(deps, makeTicket(), ctx, "full");
+    await readiness(deps, makeTicket(), ctx, "full", []);
+    for (const prompt of model.prompts) expect(text(prompt[1])).not.toContain("previously asked");
+  });
+
+  test("the readiness prompt never asks about a design's status", () => {
+    expect(readinessPrompt).not.toContain("whether a design is final");
+  });
+
+  test("ready with questions is invalid: retried once, then the valid output wins", async () => {
+    const { deps, itemId } = fakeDeps([
+      { args: { ready: true, questions: ["Which page?"], missing: [] } },
+      { args: { ready: false, questions: ["Which page?"], missing: ["which page"] } },
+    ]);
+    expect(await readiness(deps, makeTicket(), ctx, "full")).toEqual({
+      ready: false,
+      questions: ["Which page?"],
+      missing: ["which page"],
+    });
+    expect(await modelCalls(itemId)).toHaveLength(2);
+  });
+
+  test("ready with missing gaps is invalid", async () => {
+    const { deps, itemId } = fakeDeps([
+      { args: { ready: true, questions: [], missing: ["designs"] } },
+      { args: { ready: true, questions: [], missing: ["designs"] } },
+    ]);
+    await expect(readiness(deps, makeTicket(), ctx, "full")).rejects.toBeInstanceOf(JudgeError);
+    expect(await modelCalls(itemId)).toHaveLength(2);
+  });
+
+  test("not ready with no questions, twice, throws JudgeError and records both calls", async () => {
+    const { deps, itemId } = fakeDeps([
+      { args: { ready: false, questions: [], missing: ["acceptance criteria"] } },
+      { args: { ready: false, questions: [], missing: [] } },
+    ]);
+    await expect(readiness(deps, makeTicket(), ctx, "full")).rejects.toBeInstanceOf(JudgeError);
+    const calls = await modelCalls(itemId);
+    expect(calls).toHaveLength(2);
+    expect(calls.every((c) => c.input_tokens === FAKE_USAGE.input_tokens)).toBe(true);
   });
 
   test("high-risk readiness includes the Policy section", async () => {

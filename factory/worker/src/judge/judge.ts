@@ -167,17 +167,30 @@ export function triage(deps: JudgeDeps, ticket: Ticket, ctx: ProjectContext): Pr
   });
 }
 
-export function readiness(deps: JudgeDeps, ticket: Ticket, ctx: ProjectContext, path: Path): Promise<Readiness> {
+// `previousQuestions` are the questions Phil asked on an earlier pass; they go in the human message
+// (the system prompt stays static) so the model can judge whether each one is now answered.
+export function readiness(
+  deps: JudgeDeps,
+  ticket: Ticket,
+  ctx: ProjectContext,
+  path: Path,
+  previousQuestions?: string[],
+): Promise<Readiness> {
   // The Policy section is an input on the high-risk path only (design: readiness inputs).
   const sections = path === "high_risk" ? ctx.sections : ctx.sections.filter((s) => s.label !== "Policy");
   const policyNote =
     path === "high_risk" && !sections.some((s) => s.label === "Policy") ? "\n\n(This project has no Policy section.)" : "";
+  const asked =
+    previousQuestions && previousQuestions.length > 0
+      ? `Phil previously asked:\n${previousQuestions.map((q, i) => `${i + 1}. ${q}`).join("\n")}\n\n`
+      : "";
   return judge(deps, {
     step: "readiness",
     name: "readiness",
     prompt: readinessPrompt,
     input:
       `Path: ${path}\n\n<project_context>\n${contextText({ sections })}${policyNote}\n</project_context>\n\n` +
+      asked +
       ticketBlock(deps, ticket),
     reply: ReadinessReply,
     result: Readiness,

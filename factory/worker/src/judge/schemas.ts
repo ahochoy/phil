@@ -7,11 +7,18 @@ export const Triage = z.object({
 });
 export type Triage = z.infer<typeof Triage>;
 
-export const Readiness = z.object({
-  ready: z.boolean(),
-  questions: z.array(z.string()).max(3),
-  missing: z.array(z.string()),
-});
+// A verdict must agree with itself: ready has no questions or gaps, and not ready asks at least one
+// question (Phil holds the ticket on them, so a hold with nothing to ask would stall it silently).
+export const Readiness = z
+  .object({
+    ready: z.boolean(),
+    questions: z.array(z.string()).max(3),
+    missing: z.array(z.string()),
+  })
+  .refine((r) => !r.ready || (r.questions.length === 0 && r.missing.length === 0), {
+    message: "ready is true but questions or missing is not empty",
+  })
+  .refine((r) => r.ready || r.questions.length > 0, { message: "ready is false but there are no questions" });
 export type Readiness = z.infer<typeof Readiness>;
 
 export const MentionIntent = z.object({
