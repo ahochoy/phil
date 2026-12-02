@@ -1,0 +1,222 @@
+// The intake's judgement calls: triage, readiness, mention classification and ticket matching. Each
+// is one structured model call with a static system prompt (cached) and the case in the user message.
+import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
+import { type AIMessage, HumanMessage, SystemMessage } from "@langchain/core/messages";
+import { z } from "zod";
+import type { ProjectContext } from "../context";
+import { type Path, type Project, type Step, recordModelCall } from "../db/repo";
+import type { SqlDb } from "../db/sql";
+import type { Env } from "../env";
+import { makeChatModel, modelFor, usageFrom } from "../model/client";
+import type { Ticket } from "../tickets/types";
+import classifyMentionPrompt from "./prompts/classify_mention.md";
+import matchTicketPrompt from "./prompts/match_ticket.md";
+import readinessPrompt from "./prompts/readiness.md";
+import triagePrompt from "./prompts/triage.md";
+import {
+  Match,
+  MatchReply,
+  MentionIntent,
+  MentionIntentReply,
+  Readiness,
+  ReadinessReply,
+  Triage,
+  TriageReply,
+} from "./schemas";
+
+export type JudgeDeps = {
+  env: Env;
+  db: SqlDb;
+  project: Project;
+  // Tags each call in the gateway's metadata and in model_calls.
+  tag: { item?: string; chat?: string };
+  // Tests pass a fake here; otherwise the step's model is reached through AI Gateway.
+  model?: (step: Step) => Promise<BaseChatModel>;
+  // Phil's identity on the ticket system, so its own comments are left out of the ticket text.
+  phil?: { authorIds?: Set<string>; commentIds?: Set<string> };
+};
+
+/** Thrown when a judgement call returns invalid structured output twice in a row. */
+export class JudgeError extends Error {
+  constructor(
+    message: string,
+    readonly step: Step,
+  ) {
+    super(message);
+    this.name = "JudgeError";
+  }
+}
+
+export const TICKET_BUDGET_CHARS = 24_000;
+const CONTEXT_SECTION_BUDGET_CHARS = 8_000;
+const MENTION_BUDGET_CHARS = 4_000;
+const GOAL_BUDGET_CHARS = 8_000;
+const CANDIDATE_BUDGET_CHARS = 1_500;
+const MAX_ATTEMPTS = 2;
+
+// Cuts text to the budget with a visible marker saying how much was cut.
+export function truncate(text: string, budgetChars: number): string {
+  if (text.length <= budgetChars) return text;
+  let cut = budgetChars;
+  // Don't split a surrogate pair.
+  const last = text.charCodeAt(cut - 1);
+  if (last >= 0xd800 && last <= 0xdbff) cut -= 1;
+  return `${text.slice(0, cut)}\n…(truncated: ${text.length - cut} more characters)`;
+}
+
+// The ticket as the model reads it: title, description, then the comments oldest first, leaving out
+// Phil's own (by author, or by the comment IDs Phil posted). Cut to the budget with a marker.
+export function ticketText(
+  ticket: Ticket,
+  budgetChars = TICKET_BUDGET_CHARS,
+  philAuthorIds?: Set<string>,
+  philCommentIds?: Set<string>,
+): string {
+  const parts = [`Title: ${ticket.title}`, "", "Description:", ticket.body.trim() === "" ? "(empty)" : ticket.body];
+  const comments = ticket.comments.filter((c) => !philAuthorIds?.has(c.author.id) && !philCommentIds?.has(c.id));
+  if (comments.length > 0) {
+    parts.push("", "Comments, oldest first:");
+    for (const c of comments) {
+      parts.push("", `--- Comment by ${c.author.id}${c.author.isBot ? " (a bot)" : ""} at ${c.createdAt}`, c.body);
+    }
+  }
+  return truncate(parts.join("\n"), budgetChars);
+}
+
+function contextText(ctx: ProjectContext): string {
+  if (ctx.sections.length === 0) return "(This project has no context written yet.)";
+  return ctx.sections.map((s) => `## ${s.label}\n${truncate(s.text, CONTEXT_SECTION_BUDGET_CHARS)}`).join("\n\n");
+}
+
+function ticketBlock(deps: JudgeDeps, ticket: Ticket): string {
+  return `<ticket>\n${ticketText(ticket, TICKET_BUDGET_CHARS, deps.phil?.authorIds, deps.phil?.commentIds)}\n</ticket>`;
+}
+
+function defaultModel(deps: JudgeDeps, step: Step, model: string): Promise<BaseChatModel> {
+  return makeChatModel(deps.env, { step, model, tag: deps.tag, logPayloads: deps.project.settings.logPayloads });
+}
+
+type Call<T> = {
+  step: Step;
+  // The tool name the model answers through.
+  name: string;
+  prompt: string;
+  input: string;
+  reply: z.ZodType;
+  result: z.ZodType<T>;
+  // Tidies a parsed reply before validation (for example, caps a list).
+  normalize?: (parsed: Record<string, unknown>) => unknown;
+  // A check the schema can't express; returns the problem, or null when the value is fine.
+  check?: (value: T) => string | null;
+};
+
+// One structured call, retried once on invalid output. Every attempt's usage is recorded, failed ones
+// included, since each one was paid for.
+async function judge<T>(deps: JudgeDeps, call: Call<T>): Promise<T> {
+  const modelName = modelFor(call.step, deps.project.settings);
+  const model = await (deps.model ? deps.model(call.step) : defaultModel(deps, call.step, modelName));
+  const runnable = model.withStructuredOutput(call.reply, { name: call.name, includeRaw: true, method: "functionCalling" });
+  const messages = [
+    // The static prompt is the cache prefix; cache_control marks it for Anthropic models on OpenRouter.
+    new SystemMessage({ content: [{ type: "text", text: call.prompt, cache_control: { type: "ephemeral" } }] }),
+    new HumanMessage(call.input),
+  ];
+
+  let problem = "";
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    const { raw, parsed } = await runnable.invoke(messages);
+    await recordModelCall(deps.db, {
+      itemId: deps.tag.item,
+      chatId: deps.tag.chat,
+      step: call.step,
+      model: modelName,
+      ...usageFrom(raw as AIMessage),
+    });
+    if (parsed === null || typeof parsed !== "object") {
+      problem = "no structured output";
+      continue;
+    }
+    const value = call.normalize ? call.normalize(parsed as Record<string, unknown>) : parsed;
+    const result = call.result.safeParse(value);
+    if (!result.success) {
+      problem = z.prettifyError(result.error);
+      continue;
+    }
+    const checkProblem = call.check?.(result.data) ?? null;
+    if (checkProblem === null) return result.data;
+    problem = checkProblem;
+  }
+  throw new JudgeError(`${call.step}: invalid structured output after ${MAX_ATTEMPTS} attempts: ${problem}`, call.step);
+}
+
+// Keeps the first `max` entries of a list field, when it is a list.
+function capList(parsed: Record<string, unknown>, key: string, max: number): Record<string, unknown> {
+  const list = parsed[key];
+  return Array.isArray(list) ? { ...parsed, [key]: list.slice(0, max) } : parsed;
+}
+
+export function triage(deps: JudgeDeps, ticket: Ticket, ctx: ProjectContext): Promise<Triage> {
+  return judge(deps, {
+    step: "triage",
+    name: "triage",
+    prompt: triagePrompt,
+    input: `<project_context>\n${contextText(ctx)}\n</project_context>\n\n${ticketBlock(deps, ticket)}`,
+    reply: TriageReply,
+    result: Triage,
+    normalize: (parsed) => capList(parsed, "reasons", 5),
+  });
+}
+
+export function readiness(deps: JudgeDeps, ticket: Ticket, ctx: ProjectContext, path: Path): Promise<Readiness> {
+  // The Policy section is an input on the high-risk path only (design: readiness inputs).
+  const sections = path === "high_risk" ? ctx.sections : ctx.sections.filter((s) => s.label !== "Policy");
+  const policyNote =
+    path === "high_risk" && !sections.some((s) => s.label === "Policy") ? "\n\n(This project has no Policy section.)" : "";
+  return judge(deps, {
+    step: "readiness",
+    name: "readiness",
+    prompt: readinessPrompt,
+    input:
+      `Path: ${path}\n\n<project_context>\n${contextText({ sections })}${policyNote}\n</project_context>\n\n` +
+      ticketBlock(deps, ticket),
+    reply: ReadinessReply,
+    result: Readiness,
+    normalize: (parsed) => capList(parsed, "questions", 3),
+  });
+}
+
+export function classifyMention(deps: JudgeDeps, text: string): Promise<MentionIntent> {
+  return judge(deps, {
+    step: "classify_mention",
+    name: "classify_mention",
+    prompt: classifyMentionPrompt,
+    input: `<comment>\n${truncate(text, MENTION_BUDGET_CHARS)}\n</comment>`,
+    reply: MentionIntentReply,
+    result: MentionIntent,
+  });
+}
+
+export async function matchTicket(deps: JudgeDeps, goal: string, candidates: Ticket[]): Promise<Match> {
+  if (candidates.length === 0) return { externalId: null, why: "There were no candidate tickets." };
+  const ids = new Set(candidates.map((t) => t.externalId));
+  const list = candidates
+    .map(
+      (t) =>
+        `<candidate externalId="${t.externalId}" key="${t.externalKey}">\nTitle: ${t.title}\n\n` +
+        `${truncate(t.body.trim() === "" ? "(no description)" : t.body, CANDIDATE_BUDGET_CHARS)}\n</candidate>`,
+    )
+    .join("\n\n");
+  return judge(deps, {
+    step: "match_ticket",
+    name: "match_ticket",
+    prompt: matchTicketPrompt,
+    input: `<goal>\n${truncate(goal, GOAL_BUDGET_CHARS)}\n</goal>\n\n<candidates>\n${list}\n</candidates>`,
+    reply: MatchReply,
+    result: Match,
+    // A made-up ID would put Phil's comment on the wrong ticket, so it counts as invalid output.
+    check: (match) =>
+      match.externalId === null || ids.has(match.externalId) ? null : `externalId ${match.externalId} is not a candidate`,
+  });
+}
+
+export type { Match, MentionIntent, Readiness, Triage };

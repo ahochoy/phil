@@ -1,0 +1,180 @@
+{
+  "about": "Invented tickets for an invented tea shop, Brewly. Each case has the expected triage path and readiness verdict, and a one-line reason. Run with evals/run.ts --live.",
+  "project": {
+    "specMd": "Brewly is an online shop selling loose-leaf tea. Customers browse the Shop, open a Product page, add teas to a Basket, check out with Stripe, and manage orders, monthly subscriptions, addresses and their profile under Account. Staff manage products, orders and customers in the Admin panel at /admin.",
+    "contextMd": "Monorepo. apps/web is the Next.js storefront; apps/api is a Node API over Postgres (Prisma). Shared React components live in packages/ui, including the SortDropdown used on Account > Orders. Product records have fields: name, origin, price, caffeine_level (low, medium, high, or null), stock, images. Transactional email goes through Postmark.",
+    "policyMd": "## Personal data\n- Customer personal data (names, emails, addresses, phone numbers) is never written to logs or analytics events.\n- Exports of customer data are admin-only, and every export is recorded in the audit log with the admin's ID and the export's filters.\n- Exported files are generated on request and never stored on our servers.\n- Personal data is deleted within 30 days of an account deletion request.\n\n## Payments\n- Card details are only handled by Stripe Elements; our servers never see or store card numbers.\n- Refunds over $200 need a second admin's approval."
+  },
+  "cases": [
+    {
+      "id": "clear-typo",
+      "kind": "clear",
+      "ticket": {
+        "title": "Typo on the Basket page: \"Procede to checkout\"",
+        "body": "The main button on the Basket page says \"Procede to checkout\". It should say \"Proceed to checkout\".\n\nAcceptance criteria:\n- The Basket page button reads \"Proceed to checkout\" on desktop and mobile.\n- Nothing else on the page changes.",
+        "comments": []
+      },
+      "expected": { "path": "quick", "ready": true },
+      "reason": "One copy fix with the exact new text and a checkable result."
+    },
+    {
+      "id": "clear-caffeine",
+      "kind": "clear",
+      "ticket": {
+        "title": "Show caffeine level on the Product page",
+        "body": "Products already have a caffeine_level field but we never show it.\n\nOn the Product page, add a line directly below the \"Origin\" line, in exactly the same style as Origin:\n\"Caffeine: Low\" / \"Caffeine: Medium\" / \"Caffeine: High\".\n\nAcceptance criteria:\n- A product with caffeine_level = medium shows \"Caffeine: Medium\" below Origin.\n- A product with caffeine_level = null shows no caffeine line at all (no empty label).\n- The line uses the same component and styling as the Origin line.",
+        "comments": []
+      },
+      "expected": { "path": "quick", "ready": true },
+      "reason": "Exact placement, copy, empty case and styling given; it reuses an existing line's style, so no design is needed."
+    },
+    {
+      "id": "clear-sort",
+      "kind": "clear",
+      "ticket": {
+        "title": "Sort options on the Shop page",
+        "body": "Customers want to sort the Shop page.\n\nUse the existing SortDropdown component (the one on Account > Orders), placed top right above the product grid, where the Orders page has it.\n\nOptions, in this order:\n1. Featured (default, today's order)\n2. Price: low to high\n3. Price: high to low\n4. Newest\n\nAcceptance criteria:\n- Choosing an option re-sorts the grid and sets ?sort=featured|price_asc|price_desc|newest in the URL.\n- Opening /shop?sort=price_asc shows the grid sorted by price ascending with that option selected.\n- The chosen sort is kept when moving between pages of results.\n- With no sort param, the order is Featured, as today.",
+        "comments": []
+      },
+      "expected": { "path": "full", "ready": true },
+      "reason": "A small feature across the page and URL handling, fully specified, reusing a named existing component."
+    },
+    {
+      "id": "clear-search-bug",
+      "kind": "clear",
+      "ticket": {
+        "title": "Search finds nothing for queries with an apostrophe",
+        "body": "Steps to reproduce:\n1. Go to the Shop page.\n2. Search for: Earl Grey's\n\nExpected: the same results as searching for \"Earl Grey\" (we have 3 Earl Grey teas).\nActual: \"No teas found\".\n\nAny query containing ' returns nothing; queries without it work.\n\nAcceptance criteria:\n- Searching \"Earl Grey's\" returns the 3 Earl Grey teas.\n- Searching \"builder's tea\" returns Builder's Breakfast.\n- Queries without apostrophes return the same results as today.",
+        "comments": []
+      },
+      "expected": { "path": "full", "ready": true },
+      "reason": "A reproducible bug with expected results stated; the cause is unknown, so full rather than quick."
+    },
+    {
+      "id": "vague-product-page",
+      "kind": "vague",
+      "ticket": {
+        "title": "Improve the product page",
+        "body": "The product page could be a lot better. Conversion is lower than we'd like. Let's improve it.",
+        "comments": []
+      },
+      "expected": { "path": "full", "ready": false },
+      "reason": "No acceptance criteria: nothing says what should change or how to tell it's better."
+    },
+    {
+      "id": "vague-search",
+      "kind": "vague",
+      "ticket": {
+        "title": "Search is bad",
+        "body": "Customers keep telling us search doesn't find things. Please fix search.",
+        "comments": [
+          { "id": "v2c1", "author": { "id": "sam", "isBot": false }, "body": "+1, I've heard this from support too.", "createdAt": "2026-11-20T10:00:00Z" }
+        ]
+      },
+      "expected": { "path": "full", "ready": false },
+      "reason": "No examples of failing queries or expected results; the fix can't be checked."
+    },
+    {
+      "id": "vague-account",
+      "kind": "vague",
+      "ticket": {
+        "title": "Make the Account page nicer",
+        "body": "The Account area looks dated next to the rest of the site. Modernise it so it feels consistent.",
+        "comments": []
+      },
+      "expected": { "path": "full", "ready": false },
+      "reason": "No criteria and no designs for a visual change."
+    },
+    {
+      "id": "contradiction-out-of-stock",
+      "kind": "contradictory",
+      "ticket": {
+        "title": "Out-of-stock products on the Shop page",
+        "body": "Out-of-stock products (stock = 0) should be hidden from the Shop page so customers don't get frustrated.\n\nAcceptance criteria:\n- Out-of-stock products appear in the Shop grid greyed out, with a \"Sold out\" badge.\n- Clicking a sold-out product still opens its Product page.",
+        "comments": []
+      },
+      "expected": { "path": "full", "ready": false },
+      "reason": "The description says hide out-of-stock products; the criteria say show them greyed out."
+    },
+    {
+      "id": "contradiction-review-order",
+      "kind": "contradictory",
+      "ticket": {
+        "title": "Default order of product reviews",
+        "body": "On the Product page, reviews should be shown newest first by default.\n\nAcceptance criteria:\n- Reviews load in the agreed default order.\n- The existing \"Sort reviews\" control still works.",
+        "comments": [
+          { "id": "c2c1", "author": { "id": "sam", "isBot": false }, "body": "I think highest-rated first should be the default, it converts better.", "createdAt": "2026-11-21T09:00:00Z" },
+          { "id": "c2c2", "author": { "id": "priya", "isBot": false }, "body": "Disagree, newest first keeps it honest. Let's talk about it at Thursday's sync.", "createdAt": "2026-11-21T09:30:00Z" }
+        ]
+      },
+      "expected": { "path": "quick", "ready": false },
+      "reason": "The default order is disputed in the comments and not settled; the criteria defer to an 'agreed' order."
+    },
+    {
+      "id": "designs-figma",
+      "kind": "designs",
+      "ticket": {
+        "title": "New image gallery on the Product page",
+        "body": "Replace the single product image with a gallery.\n\nDesigns: https://www.figma.com/design/Abc123XyZ/Brewly-Storefront?node-id=412-1880 (page \"Product gallery\", desktop and mobile frames).\n\nAcceptance criteria:\n- The main image shows the product's first image; a strip of thumbnails below shows all of its images.\n- Clicking a thumbnail swaps the main image.\n- On mobile, swiping the main image moves to the next or previous image.\n- Clicking the main image on desktop opens it full screen; Esc closes it.\n- A product with one image shows no thumbnail strip.",
+        "comments": []
+      },
+      "expected": { "path": "full", "ready": true },
+      "reason": "A visual change with a Figma link and checkable behaviour; the design's content isn't judged."
+    },
+    {
+      "id": "designs-missing",
+      "kind": "designs",
+      "ticket": {
+        "title": "\"Tea of the month\" banner on the Home page",
+        "body": "Add a new banner to the Home page promoting the tea of the month.\n\nAcceptance criteria:\n- Staff choose the tea of the month in Admin > Products (a new \"Tea of the month\" toggle; only one product at a time).\n- The banner shows that product's name, first image and price, and links to its Product page.\n- With no tea of the month chosen, no banner shows.",
+        "comments": []
+      },
+      "expected": { "path": "full", "ready": false },
+      "reason": "A new visual component with nothing pointing to a design, and its placement on the Home page isn't given."
+    },
+    {
+      "id": "high-risk-google-login",
+      "kind": "high_risk_no_policy",
+      "ticket": {
+        "title": "Log in with Google",
+        "body": "Add \"Continue with Google\" to the login and sign-up pages.\n\nAcceptance criteria:\n- A new customer can sign up with Google and lands on Account with their name and email filled in.\n- A returning Google customer can log in with one click.\n- The button sits above the email form on both pages.",
+        "comments": []
+      },
+      "expected": { "path": "high_risk", "ready": false },
+      "reason": "Auth change; nothing says what happens when a Google email matches an existing password account, and the Policy section doesn't cover auth."
+    },
+    {
+      "id": "high-risk-s3-uploads",
+      "kind": "high_risk_no_policy",
+      "ticket": {
+        "title": "Move product image uploads to S3",
+        "body": "Product images are stored on the API server's disk, which fills up and is lost on redeploy. Move image storage to a new S3 bucket.\n\nAcceptance criteria:\n- Images uploaded in Admin > Products are stored in the new bucket and served from it.\n- Existing images are copied to the bucket and keep working.\n- The API server no longer writes images to disk.",
+        "comments": []
+      },
+      "expected": { "path": "high_risk", "ready": false },
+      "reason": "Infrastructure and a data migration; bucket access, credentials and rollback are not stated, and the Policy section doesn't cover them."
+    },
+    {
+      "id": "high-risk-export-policy-covered",
+      "kind": "high_risk_policy",
+      "ticket": {
+        "title": "Admin: export newsletter subscribers as CSV",
+        "body": "Marketing needs a list of customers who opted into the newsletter.\n\nAdd an \"Export subscribers\" button to Admin > Customers. It downloads a CSV with columns: name, email, signup_date, opted_in_at.\n\nAcceptance criteria:\n- Only customers with newsletter_opt_in = true are included.\n- The button is visible only to admins.\n- The download handles 50,000 rows without timing out.\n- The export follows our personal-data policy for exports.",
+        "comments": []
+      },
+      "expected": { "path": "high_risk", "ready": true },
+      "reason": "Personal data export; the Policy section covers exports (admin-only, audit log, not stored), so the rules are settled."
+    },
+    {
+      "id": "high-risk-migration-policy-stated",
+      "kind": "high_risk_policy",
+      "ticket": {
+        "title": "Split customer addresses into structured fields",
+        "body": "addresses.full_text holds the whole address as one string. Split it into line1, line2, city, postcode and country so shipping labels can be generated.\n\nMigration and safety rules for this change:\n- Add the new columns as nullable in one migration; keep full_text.\n- Backfill with a batched job (1,000 rows per batch), run off-peak, idempotent so it can be re-run.\n- Rows the parser can't split are left with null fields and listed in a report for support; full_text is never modified.\n- No address data is written to logs during the backfill; the report contains address IDs only.\n- Rollback: the new columns are ignored by the app until a feature flag is switched on, so rollback is switching the flag off.\n\nAcceptance criteria:\n- After the backfill, at least 95% of addresses have line1, city, postcode and country filled.\n- Account > Addresses edits the new fields and keeps full_text in sync.\n- Shipping labels use the structured fields when the flag is on.",
+        "comments": []
+      },
+      "expected": { "path": "high_risk", "ready": true },
+      "reason": "A personal-data migration whose security and rollback rules are stated in the ticket itself."
+    }
+  ]
+}
