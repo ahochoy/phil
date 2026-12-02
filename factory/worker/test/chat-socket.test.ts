@@ -1,0 +1,333 @@
+import { applyD1Migrations, runDurableObjectAlarm, runInDurableObject, type D1Migration } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { beforeAll, describe, expect, test } from "vitest";
+import { createChat, createProject, getItemByExternal, listEvents, setItem, upsertItem } from "../src/db/repo";
+import { d1Sql } from "../src/db/sql";
+import { readiness } from "../src/judge/judge";
+import { COALESCE_MS, type ProjectAgent } from "../src/project-agent";
+import type { Ticket, TicketAdapter } from "../src/tickets/types";
+import { type Scripted, ScriptedChatModel } from "./support/fake-chat-model";
+
+const db = d1Sql(env.DB);
+
+beforeAll(async () => {
+  const { TEST_MIGRATIONS } = env as unknown as { TEST_MIGRATIONS: D1Migration[] };
+  await applyD1Migrations(env.DB, TEST_MIGRATIONS);
+});
+
+function ticket(n: number): Ticket {
+  return {
+    externalId: `id-${n}`,
+    externalKey: `#${n}`,
+    url: `https://github.com/acme/shop/issues/${n}`,
+    title: `Ticket ${n}`,
+    body: `Body of ticket ${n}.`,
+    labels: [],
+    state: "open",
+    author: "alice",
+    comments: [],
+  };
+}
+
+class FakeAdapter implements TicketAdapter {
+  search: Ticket[] = [];
+  readonly created: { title: string; body: string; labels: string[] }[] = [];
+  readonly posted: { externalId: string; body: string; id: string }[] = [];
+  readonly labelled: { externalId: string; label: string }[] = [];
+  private next = 1;
+
+  async searchTickets(): Promise<Ticket[]> {
+    return structuredClone(this.search);
+  }
+  async recentOpenTickets(): Promise<Ticket[]> {
+    return [];
+  }
+  async createTicket(input: { title: string; body: string; labels: string[] }): Promise<Ticket> {
+    this.created.push(input);
+    return { ...ticket(900 + this.created.length), title: input.title, body: input.body, labels: input.labels };
+  }
+  async postComment(externalId: string, body: string): Promise<{ id: string }> {
+    const id = `phil-c${this.next++}`;
+    this.posted.push({ externalId, body, id });
+    return { id };
+  }
+  async addLabel(externalId: string, label: string): Promise<void> {
+    this.labelled.push({ externalId, label });
+  }
+  // For intake: the matched ticket, `id-<n>`.
+  async getTicket(externalId: string): Promise<Ticket> {
+    return ticket(Number(externalId.replace("id-", "")));
+  }
+  async removeLabel(): Promise<void> {
+    throw new Error("not used");
+  }
+}
+
+const GOAL = {
+  title: "Add a gift-wrap option at checkout",
+  objective: "Customers can ask for gift wrap at checkout.",
+  acceptanceCriteria: ["A 'Gift wrap' tickbox appears on the checkout page"],
+  constraints: ["Gift wrap is free"],
+  nonGoals: ["Gift messages"],
+};
+const SETTLED: Scripted = { args: { settled: true, goal: GOAL } };
+const OPEN: Scripted = { args: { settled: false, goal: null } };
+
+type ServerMessage = { type: string; [key: string]: unknown };
+
+async function setup(converse: Scripted[], match: Scripted[] = []) {
+  const project = await createProject(db, {
+    name: "Socket",
+    sourceKind: "github",
+    sourceRef: `acme/${crypto.randomUUID()}`,
+    repo: "acme/shop",
+    status: "active",
+    specMd: "A tea shop.",
+    contextMd: "",
+    policyMd: "",
+    settings: {},
+  });
+  const chat = await createChat(db, project.id);
+  const stub = env.PROJECT_AGENT.getByName(project.id);
+  const adapter = new FakeAdapter();
+  const converseModel = new ScriptedChatModel(converse);
+  const matchModel = new ScriptedChatModel(match);
+  await runInDurableObject(stub, (agent: ProjectAgent) => {
+    agent.hooks = { adapter: () => adapter, model: async (step) => (step === "match_ticket" ? matchModel : converseModel) };
+  });
+
+  const connect = async () => {
+    const res = await stub.fetch(`https://agent.test/chat?projectId=${project.id}`, { headers: { Upgrade: "websocket" } });
+    expect(res.status).toBe(101);
+    const ws = res.webSocket as WebSocket;
+    ws.accept();
+    const received: ServerMessage[] = [];
+    ws.addEventListener("message", (e) => {
+      received.push(JSON.parse(e.data as string) as ServerMessage);
+    });
+    const send = (message: unknown) => ws.send(typeof message === "string" ? message : JSON.stringify(message));
+    // Waits until `count` messages of the type have arrived.
+    const waitFor = async (type: string, count = 1): Promise<ServerMessage[]> => {
+      for (let i = 0; i < 500; i++) {
+        const found = received.filter((m) => m.type === type);
+        if (found.length >= count) return found;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      throw new Error(`timed out waiting for ${count} ${type}; got ${JSON.stringify(received)}`);
+    };
+    return { ws, received, send, waitFor };
+  };
+  const alarmAt = () => runInDurableObject(stub, (_agent: ProjectAgent, state) => state.storage.getAlarm());
+  return { project, chat, stub, adapter, converseModel, connect, alarmAt };
+}
+
+describe("chat over WebSocket", { timeout: 30_000 }, () => {
+  test("tokens stream then a reply arrives", async () => {
+    const t = await setup([{ text: "Where should it go: the cart or checkout?" }, OPEN]);
+    const c = await t.connect();
+
+    c.send({ type: "user", chatId: t.chat.id, text: "Customers want gift wrap." });
+    const [reply] = await c.waitFor("reply");
+
+    expect(reply).toEqual({ type: "reply", text: "Where should it go: the cart or checkout?" });
+    const replyAt = c.received.indexOf(reply);
+    const tokens = c.received.slice(0, replyAt);
+    expect(tokens.length).toBeGreaterThan(1);
+    expect(tokens.every((m) => m.type === "token")).toBe(true);
+    expect(tokens.map((m) => m.text).join("")).toBe(reply.text);
+  });
+
+  test("history after reconnect is rebuilt from the checkpoint", async () => {
+    const t = await setup([{ text: "Which page?" }, OPEN]);
+    const first = await t.connect();
+    first.send({ type: "user", chatId: t.chat.id, text: "Customers want gift wrap." });
+    await first.waitFor("reply");
+    first.ws.close(1000, "bye");
+
+    const second = await t.connect();
+    second.send({ type: "history", chatId: t.chat.id });
+    const [history] = await second.waitFor("history");
+
+    expect(history).toEqual({
+      type: "history",
+      messages: [
+        { role: "user", text: "Customers want gift wrap." },
+        { role: "assistant", text: "Which page?" },
+      ],
+    });
+  });
+
+  test("a socket closed mid-stream: the reply still completes and appears in history on reconnect", async () => {
+    const t = await setup([{ text: "Which page should the gift-wrap tickbox go on?" }, OPEN]);
+    const gate = { after: 2, reached: false, open: false };
+    t.converseModel.gate = gate;
+
+    const first = await t.connect();
+    first.send({ type: "user", chatId: t.chat.id, text: "Customers want gift wrap." });
+    await first.waitFor("token", 2);
+    expect(gate.reached).toBe(true);
+    first.ws.close(1001, "page closed");
+    gate.open = true;
+
+    const second = await t.connect();
+    second.send({ type: "history", chatId: t.chat.id });
+    const [history] = await second.waitFor("history");
+
+    expect(history.messages).toEqual([
+      { role: "user", text: "Customers want gift wrap." },
+      { role: "assistant", text: "Which page should the gift-wrap tickbox go on?" },
+    ]);
+    const usage = await db.all<{ step: string }>("SELECT step FROM model_calls WHERE chat_id = ?", [t.chat.id]);
+    expect(usage.map((r) => r.step)).toEqual(["converse", "converse"]);
+  });
+
+  test("confirm shows the card, then filed hands the item to intake on the agent's schedule", async () => {
+    const t = await setup([{ text: "Got it." }, SETTLED], [{ args: { externalId: "id-1", why: "Same work." } }]);
+    t.adapter.search = [ticket(1)];
+    const c = await t.connect();
+
+    c.send({ type: "user", chatId: t.chat.id, text: "Free gift wrap at checkout, no messages." });
+    const [card] = await c.waitFor("confirm");
+    expect(card.match).toEqual({
+      externalKey: "#1",
+      url: "https://github.com/acme/shop/issues/1",
+      title: "Ticket 1",
+      author: "alice",
+      preview: "Body of ticket 1.",
+    });
+    expect((card.draft as { title: string }).title).toBe(GOAL.title);
+
+    c.send({ type: "confirm", chatId: t.chat.id, choice: "use" });
+    const [filed] = await c.waitFor("filed");
+
+    const item = await getItemByExternal(db, t.project.id, "github", "id-1");
+    expect(filed).toEqual({ type: "filed", item: { id: item?.id, externalKey: "#1", url: "https://github.com/acme/shop/issues/1" } });
+    expect(item?.state).toBe("checking");
+    expect(item?.pendingSince).not.toBeNull();
+    expect(await t.alarmAt()).not.toBeNull();
+    const events = await listEvents(db, item?.id ?? "");
+    expect(events.map((e) => e.kind)).toEqual(["comment_posted", "chat_goal", "entered"]);
+    expect(events[2].detail).toEqual({ via: "chat" });
+    expect(t.adapter.posted).toHaveLength(1);
+    expect(t.adapter.labelled).toEqual([{ externalId: "id-1", label: "phil" }]);
+  });
+
+  test("after a use hand-off, intake's readiness reads the agreed goal", async () => {
+    const t = await setup([{ text: "Got it." }, SETTLED], [{ args: { externalId: "id-1", why: "Same work." } }]);
+    t.adapter.search = [ticket(1)];
+    const readinessModel = new ScriptedChatModel([{ args: { ready: true, questions: [], missing: [], summary: "Gift wrap at checkout." } }]);
+    const clock = { t: Date.now() };
+    await runInDurableObject(t.stub, (agent: ProjectAgent) => {
+      agent.hooks = {
+        ...agent.hooks,
+        now: () => clock.t,
+        judge: {
+          triage: async () => ({ path: "quick", reasons: ["small change"] }),
+          readiness: (...args: Parameters<typeof readiness>) => {
+            const [deps, ...rest] = args;
+            return readiness({ ...deps, model: async () => readinessModel }, ...rest);
+          },
+        },
+      };
+    });
+    const c = await t.connect();
+    c.send({ type: "user", chatId: t.chat.id, text: "Free gift wrap at checkout, no messages." });
+    await c.waitFor("confirm");
+    c.send({ type: "confirm", chatId: t.chat.id, choice: "use" });
+    await c.waitFor("filed");
+
+    clock.t += COALESCE_MS;
+    await runDurableObjectAlarm(t.stub);
+
+    expect(readinessModel.prompts).toHaveLength(1);
+    const human = readinessModel.prompts[0][1].text;
+    expect(human).toContain("Agreed in chat with the project owner:");
+    expect(human).toContain("A 'Gift wrap' tickbox appears on the checkout page");
+    expect(human.indexOf("Agreed in chat")).toBeLessThan(human.indexOf("<ticket>"));
+    expect((await getItemByExternal(db, t.project.id, "github", "id-1"))?.state).toBe("ready");
+  });
+
+  test("a matched item that is already ready stays ready: no intake pass and no Queued comment", async () => {
+    const t = await setup([{ text: "Got it." }, SETTLED], [{ args: { externalId: "id-1", why: "Same work." } }]);
+    t.adapter.search = [ticket(1)];
+    const { item: existing } = await upsertItem(db, t.project.id, {
+      kind: "github",
+      externalId: "id-1",
+      externalKey: "#1",
+      externalUrl: "https://github.com/acme/shop/issues/1",
+      title: "Ticket 1",
+    });
+    await setItem(db, existing.id, { state: "ready", path: "quick" });
+    const c = await t.connect();
+    c.send({ type: "user", chatId: t.chat.id, text: "Free gift wrap at checkout." });
+    await c.waitFor("confirm");
+
+    c.send({ type: "confirm", chatId: t.chat.id, choice: "use" });
+    const [filed] = await c.waitFor("filed");
+
+    expect(filed).toEqual({ type: "filed", item: { id: existing.id, externalKey: "#1", url: "https://github.com/acme/shop/issues/1" } });
+    const item = await getItemByExternal(db, t.project.id, "github", "id-1");
+    expect(item?.state).toBe("ready");
+    expect(item?.pendingSince).toBeNull();
+    expect(await t.alarmAt()).toBeNull();
+    expect(t.adapter.posted).toHaveLength(1);
+    expect(t.adapter.posted[0].body).toMatch(/^Agreed in chat with the project owner:/);
+    expect(t.adapter.posted.some((p) => p.body.startsWith("Queued"))).toBe(false);
+    expect((await listEvents(db, existing.id)).map((e) => e.kind)).toEqual(["comment_posted", "chat_goal"]);
+  });
+
+  test("a double-tapped confirm posts once and both taps get filed", async () => {
+    const t = await setup([{ text: "Got it." }, SETTLED], [{ args: { externalId: "id-1", why: "Same work." } }]);
+    t.adapter.search = [ticket(1)];
+    const c = await t.connect();
+    c.send({ type: "user", chatId: t.chat.id, text: "Free gift wrap at checkout." });
+    await c.waitFor("confirm");
+
+    c.send({ type: "confirm", chatId: t.chat.id, choice: "use" });
+    c.send({ type: "confirm", chatId: t.chat.id, choice: "use" });
+    const filed = await c.waitFor("filed", 2);
+
+    expect(filed[1]).toEqual(filed[0]);
+    expect(t.adapter.posted).toHaveLength(1);
+    expect(t.adapter.labelled).toHaveLength(1);
+    expect(t.adapter.created).toEqual([]);
+  });
+
+  test("a paused project's hand-off queues the item without running intake, and filed still goes out", async () => {
+    const t = await setup([{ text: "Got it." }, SETTLED], [{ args: { externalId: null, why: "none" } }]);
+    await t.stub.setPaused(t.project.id, true);
+    const c = await t.connect();
+    c.send({ type: "user", chatId: t.chat.id, text: "Free gift wrap at checkout." });
+    await c.waitFor("confirm");
+
+    c.send({ type: "confirm", chatId: t.chat.id, choice: "file_new" });
+    const [filed] = await c.waitFor("filed");
+
+    const item = await getItemByExternal(db, t.project.id, "github", "id-901");
+    expect((filed.item as { id: string }).id).toBe(item?.id);
+    expect(item?.state).toBe("checking");
+    expect(item?.pendingSince).toBeNull();
+    expect(await t.alarmAt()).toBeNull();
+    expect((await listEvents(db, item?.id ?? "")).map((e) => e.kind)).toEqual(["chat_goal", "entered", "received_while_paused"]);
+
+    // Resuming the project schedules it.
+    await t.stub.setPaused(t.project.id, false);
+    const resumed = await getItemByExternal(db, t.project.id, "github", "id-901");
+    expect(resumed?.pendingSince).not.toBeNull();
+    expect(await t.alarmAt()).not.toBeNull();
+  });
+
+  test("bad messages and unknown chats get an error, and the socket stays usable", async () => {
+    const t = await setup([{ text: "Which page?" }, OPEN]);
+    const c = await t.connect();
+
+    c.send("not json");
+    c.send({ type: "user", chatId: t.chat.id });
+    c.send({ type: "user", chatId: crypto.randomUUID(), text: "Hello" });
+    await c.waitFor("error", 3);
+
+    c.send({ type: "user", chatId: t.chat.id, text: "Customers want gift wrap." });
+    const [reply] = await c.waitFor("reply");
+    expect(reply.text).toBe("Which page?");
+  });
+});

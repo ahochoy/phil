@@ -1,0 +1,15 @@
+{
+  "action": "unlabeled",
+  "issue": {
+    "number": 42,
+    "title": "Crash on empty input",
+    "html_url": "https://github.com/acme/widgets/issues/42",
+    "state": "open",
+    "user": { "login": "octo-reporter", "id": 1001, "type": "User" },
+    "author_association": "NONE",
+    "labels": []
+  },
+  "label": { "name": "phil" },
+  "repository": { "full_name": "acme/widgets" },
+  "sender": { "login": "octo-maintainer", "id": 1002, "type": "User" }
+}

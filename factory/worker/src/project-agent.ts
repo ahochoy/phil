@@ -1,0 +1,609 @@
+// The ProjectAgent: one Durable Object per project (named by the project ID). It serializes everything
+// about the project's tickets: webhook events (handleEvent), pausing (setPaused) and the coalescing
+// alarm that runs the intake graph.
+//
+// Event handling, after routing, dedup, the loop guard, ignoring comments, edits and mentions from bots,
+// and ignoring untrusted actors (logged as `untrusted_mention`, or `untrusted_event` for edited,
+// labeled and reopened; an untrusted closed or unlabeled still drops):
+//   labeled phil    new ticket → item at `checking`, `entered`, wake; dropped item → revive
+//   unlabeled phil  drop (Linear re-reads the labels first, since the removed label's name is inferred)
+//   closed          drop, whatever the state, `ready` included
+//   reopened        dropped item still labelled phil → revive
+//   commented/edited  on a triaging/checking/waiting item → wake
+//   mention         dropped item → revive if open and labelled; otherwise classify and reply or wake (see onMention)
+//
+// "Wake" sets items.pending_since to now (the LAST waking event) and arms the alarm. The alarm runs an
+// item once now >= pending_since + COALESCE_MS, so a burst of comments produces one pass. A pass that
+// throws backs off (RETRY_DELAYS_MS) and, after too many in a row, parks the item.
+//
+// Chat: the web app opens a WebSocket here (fetch, then the hibernation API's webSocketMessage). Each
+// chat message runs the chat graph through the same serial chain; a filed chat hands its item to intake
+// through the same lifecycle (new item → `entered`, known item → `revived`) and pause handling. Chat
+// comes from the web app behind Cloudflare Access, as the project's owner, so there's no trust check.
+// A reply streams to the socket that asked; the turn never depends on that socket staying open.
+import "./langgraph-runtime";
+import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
+import { DurableObject } from "cloudflare:workers";
+import { z } from "zod";
+import { otherComment, statusComment, untrackedComment } from "./comments";
+import {
+  type Item,
+  type Project,
+  type Step,
+  appendEvent,
+  getItem,
+  getItemByExternal,
+  getProject,
+  itemAttention,
+  listEvents,
+  philCommentIds,
+  recordDelivery,
+  setItem,
+  updateProject,
+  upsertItem,
+} from "./db/repo";
+import { type SqlDb, d1Sql } from "./db/sql";
+import type { Env } from "./env";
+import { type ChatDeps, type ChatHistory, type ConfirmCard, type FiledItem, chatHistory, runChatTurn } from "./graphs/chat";
+import { runIntake } from "./graphs/intake";
+import * as judgeModule from "./judge/judge";
+import { githubAdapter } from "./tickets/github";
+import { linearAccessToken, linearAdapter } from "./tickets/linear";
+import type { TicketAdapter, TicketEvent } from "./tickets/types";
+
+/** How long after the last waking event the alarm waits before running an item. */
+export const COALESCE_MS = 120_000;
+const PHIL_LABEL = "phil";
+const ACTIVE_STATES: ReadonlySet<Item["state"]> = new Set(["triaging", "checking", "waiting"]);
+const ERROR_CHARS = 500;
+
+/** The ticket adapter for a project's source. Linear fetches (or reuses) the app-actor token. */
+export async function adapterFor(env: Env, project: Project): Promise<TicketAdapter> {
+  if (project.sourceKind === "github") return githubAdapter(env, project.sourceRef);
+  return linearAdapter(env, await linearAccessToken(env), {
+    teamId: project.sourceParentRef ?? project.sourceRef,
+    projectId: project.sourceParentRef ? project.sourceRef : undefined,
+  });
+}
+
+/**
+ * Test seam. Tests set these on the instance through `runInDurableObject`; production leaves them unset.
+ * - adapter: replaces adapterFor
+ * - judge: replaces judgement calls (classifyMention here, triage and readiness in the intake graph)
+ * - now: the clock used for pending_since and the alarm
+ */
+export type AgentHooks = {
+  adapter?: (project: Project) => TicketAdapter;
+  judge?: Partial<typeof judgeModule>;
+  // Replaces the model behind each chat step.
+  model?: (step: Step) => Promise<BaseChatModel>;
+  now?: () => number;
+  // Replaces the D1 wrapper, so tests can inject write failures.
+  db?: SqlDb;
+};
+
+// After the nth consecutive intake error, the next attempt waits RETRY_DELAYS_MS[n - 1]. One more
+// error after the last delay parks the item until a trusted pick_up or recheck mention.
+const RETRY_DELAYS_MS = [2, 4, 8, 16, 32].map((minutes) => minutes * 60_000);
+// Events that end a run of intake errors: a pass that finished (asked, ready, or ended on a recorded
+// check_failed), or an un-park. Mid-pass events (`triaged`, `checked`) don't: a pass that triages and
+// then throws in readiness (a provider 429 or timeout) is still a failed pass. Nor does `post_failed`:
+// runIntake throws PostFailedError after it, so a post failure is an intake error and backs off.
+const ERROR_RUN_RESETS = new Set(["asked", "ready", "check_failed", "unparked"]);
+
+function errorMessage(err: unknown): string {
+  return (err instanceof Error ? err.message : String(err)).slice(0, ERROR_CHARS);
+}
+
+const MAX_CHAT_TEXT = 20_000;
+
+/** What the chat page sends over the socket. */
+export const ChatClientMessage = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("user"), chatId: z.string().min(1), text: z.string().trim().min(1).max(MAX_CHAT_TEXT) }),
+  z.object({ type: z.literal("confirm"), chatId: z.string().min(1), choice: z.enum(["use", "file_new"]) }),
+  z.object({ type: z.literal("history"), chatId: z.string().min(1) }),
+]);
+export type ChatClientMessage = z.infer<typeof ChatClientMessage>;
+
+/** What the agent sends back. `error` covers bad messages and failed turns; the page shows its text. */
+export type ChatServerMessage =
+  | { type: "token"; text: string }
+  | { type: "reply"; text: string }
+  | ({ type: "confirm" } & ConfirmCard)
+  | { type: "filed"; item: FiledItem }
+  | ({ type: "history" } & ChatHistory)
+  | { type: "error"; message: string };
+
+// Sending to a socket the page has closed throws; the turn carries on regardless.
+function send(ws: WebSocket, message: ChatServerMessage): void {
+  try {
+    ws.send(JSON.stringify(message));
+  } catch {
+    // The page went away. It rebuilds the chat from history when it reconnects.
+  }
+}
+
+function hasPhilLabel(labels: string[]): boolean {
+  return labels.some((label) => label.toLowerCase() === PHIL_LABEL);
+}
+
+export class ProjectAgent extends DurableObject<Env> {
+  hooks: AgentHooks = {};
+  // Every entry point runs through this chain, one at a time, so an event never lands in the middle
+  // of an intake pass (a drop can't be overwritten by the pass that was running).
+  private chain: Promise<unknown> = Promise.resolve();
+
+  /** Handles one normalized webhook event for the project. Task 11 routes events here. */
+  handleEvent(projectId: string, event: TicketEvent): Promise<void> {
+    return this.serial(() => this.onEvent(projectId, event));
+  }
+
+  /** Pauses or resumes the project. Resuming wakes every live item with a reply received while paused. */
+  setPaused(projectId: string, paused: boolean): Promise<void> {
+    return this.serial(() => this.onPaused(projectId, paused));
+  }
+
+  /** Runs every item whose wait has passed, then arms the alarm for the next one. */
+  override alarm(): Promise<void> {
+    return this.serial(() => this.onAlarm());
+  }
+
+  /**
+   * Opens a chat socket: a WebSocket upgrade with `?projectId=`. The Worker's route checks the
+   * Access token before forwarding here.
+   * The socket is tagged with the project, so it survives hibernation.
+   */
+  override async fetch(request: Request): Promise<Response> {
+    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+      return new Response("Expected a WebSocket upgrade", { status: 426 });
+    }
+    const projectId = new URL(request.url).searchParams.get("projectId");
+    if (!projectId || !(await getProject(this.db, projectId))) return new Response("Unknown project", { status: 404 });
+    const [client, server] = Object.values(new WebSocketPair());
+    this.ctx.acceptWebSocket(server, [projectId]);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  /** One chat message from the page. Turns run through the serial chain, like every other entry point. */
+  override async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
+    let message: ChatClientMessage;
+    try {
+      message = ChatClientMessage.parse(JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw)));
+    } catch {
+      send(ws, { type: "error", message: "I didn't understand that message." });
+      return;
+    }
+    const [projectId] = this.ctx.getTags(ws);
+    await this.serial(() => this.onChatMessage(ws, projectId, message));
+  }
+
+  private serial<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.chain.then(fn, fn);
+    this.chain = run.catch(() => undefined);
+    return run;
+  }
+
+  private get db(): SqlDb {
+    return this.hooks.db ?? d1Sql(this.env.DB);
+  }
+
+  private now(): number {
+    return this.hooks.now?.() ?? Date.now();
+  }
+
+  private judge(): typeof judgeModule {
+    return { ...judgeModule, ...this.hooks.judge };
+  }
+
+  private adapter(project: Project): Promise<TicketAdapter> {
+    return this.hooks.adapter ? Promise.resolve(this.hooks.adapter(project)) : adapterFor(this.env, project);
+  }
+
+  // Linear knows the app user; GitHub comment authors are numeric user IDs and only the bot slug is
+  // configured, so there Phil's own comments are left out by their recorded comment IDs instead.
+  private philAuthorIds(project: Project): Set<string> {
+    return project.sourceKind === "linear" ? new Set([this.env.LINEAR_APP_USER_ID]) : new Set();
+  }
+
+  // ---------- events ----------
+
+  private async onEvent(projectId: string, event: TicketEvent): Promise<void> {
+    const db = this.db;
+    const project = await getProject(db, projectId);
+    if (!project || project.sourceKind !== event.source.kind) {
+      await appendEvent(db, null, "unrouted", { projectId, kind: event.kind, source: event.source });
+      return;
+    }
+    await this.ctx.storage.put("projectId", projectId);
+    if (!(await recordDelivery(db, event.source.kind, event.deliveryId))) return;
+
+    // Loop guard, before the kind: Phil's own comment can contain `@phil` and parse as a mention.
+    if (event.actor.isPhil) return;
+    let item = await getItemByExternal(db, projectId, project.sourceKind, event.ticket.externalId);
+    if (event.commentId && (await this.isPhilComment(item, event.commentId))) return;
+    // Bots don't wake items and don't get replies (two bots could otherwise talk forever).
+    const fromText = event.kind === "commented" || event.kind === "edited" || event.kind === "mention";
+    if (fromText && event.actor.isBot) return;
+    // Untrusted people (anyone, on a public GitHub repo, incl. an issue's own author) can't make Phil
+    // work or spend: no wake, revive, new item or reply. Closing and unlabelling still drop the item,
+    // since that can only reduce spend.
+    if (!event.actor.trusted) {
+      if (event.kind === "mention") {
+        await appendEvent(db, item?.id ?? null, "untrusted_mention", { actorId: event.actor.id });
+        return;
+      }
+      if (event.kind === "commented") return;
+      if (event.kind === "edited" || event.kind === "labeled" || event.kind === "reopened") {
+        await appendEvent(db, item?.id ?? null, "untrusted_event", { kind: event.kind, actorId: event.actor.id });
+        return;
+      }
+    }
+
+    const paused = project.status === "paused";
+    switch (event.kind) {
+      case "labeled":
+        item = await this.onLabeled(project, item, event, paused);
+        break;
+      case "unlabeled":
+        await this.onUnlabeled(project, item, event);
+        break;
+      case "closed":
+        if (item && item.state !== "dropped") await this.drop(item, "closed");
+        break;
+      case "reopened":
+        await this.onReopened(project, item, paused);
+        break;
+      case "commented":
+      case "edited":
+        if (item && ACTIVE_STATES.has(item.state)) await this.wake(item, paused);
+        break;
+      case "mention":
+        // While paused a mention is only logged: no model call, no reply.
+        if (!paused) await this.onMention(project, item, event);
+        break;
+    }
+    if (paused) await appendEvent(db, item?.id ?? null, "received_while_paused", { kind: event.kind, deliveryId: event.deliveryId });
+  }
+
+  // A comment Phil posted: on a tracked item, by its recorded IDs; on an untracked ticket (a reply to a
+  // mention), by the item-less `comment_posted` events.
+  private async isPhilComment(item: Item | null, commentId: string): Promise<boolean> {
+    if (item) return (await philCommentIds(this.db, item.id)).has(commentId);
+    const row = await this.db.first<{ id: string }>(
+      "SELECT id FROM item_events WHERE item_id IS NULL AND kind = 'comment_posted' AND json_extract(detail_json, '$.commentId') = ?",
+      [commentId],
+    );
+    return row !== null;
+  }
+
+  private async onLabeled(project: Project, item: Item | null, event: TicketEvent, paused: boolean): Promise<Item | null> {
+    if (event.label?.toLowerCase() !== PHIL_LABEL) return item;
+    if (!item) return this.enter(project, event, "label", paused);
+    if (item.state === "dropped") await this.revive(item, "relabeled", paused);
+    return item;
+  }
+
+  private async onUnlabeled(project: Project, item: Item | null, event: TicketEvent): Promise<void> {
+    if (event.label?.toLowerCase() !== PHIL_LABEL || !item || item.state === "dropped") return;
+    // Linear's update payload has label IDs only, so "phil was removed" is inferred. Check the ticket.
+    if (project.sourceKind === "linear") {
+      let labels: string[];
+      try {
+        labels = (await (await this.adapter(project)).getTicket(item.externalId)).labels;
+      } catch (err) {
+        await appendEvent(this.db, item.id, "label_check_failed", { error: errorMessage(err) });
+        return;
+      }
+      if (hasPhilLabel(labels)) return;
+    }
+    await this.drop(item, "unlabeled");
+  }
+
+  private async onReopened(project: Project, item: Item | null, paused: boolean): Promise<void> {
+    if (!item || item.state !== "dropped") return;
+    let labels: string[];
+    try {
+      labels = (await (await this.adapter(project)).getTicket(item.externalId)).labels;
+    } catch (err) {
+      await appendEvent(this.db, item.id, "label_check_failed", { error: errorMessage(err) });
+      return;
+    }
+    if (hasPhilLabel(labels)) await this.revive(item, "reopened", paused);
+  }
+
+  /**
+   * Mentions (trusted actors only). A dropped item counts as pick_up, with no model call: it revives if
+   * the ticket is open and labelled phil, gets its status if open without the label, and nothing if
+   * closed. Otherwise the comment is classified:
+   * - status: reply with the item's status (or "not tracking" on an untracked ticket)
+   * - other: reply with what Phil can do
+   * - pick_up: a ready item gets its status (no second "Queued")
+   * - recheck: a ready item goes back to `checking` and gets a new pass (the ticket may have changed)
+   * - pick_up / recheck: a live item is un-parked and woken; an untracked ticket gets a new item
+   * A status reply on an item that needs attention (parked, or its last pass check_failed) says to
+   * try `@phil recheck`.
+   */
+  private async onMention(project: Project, item: Item | null, event: TicketEvent): Promise<void> {
+    if (item?.state === "dropped") {
+      let ticket: Awaited<ReturnType<TicketAdapter["getTicket"]>>;
+      try {
+        ticket = await (await this.adapter(project)).getTicket(item.externalId);
+      } catch (err) {
+        await appendEvent(this.db, item.id, "label_check_failed", { error: errorMessage(err) });
+        return;
+      }
+      if (ticket.state !== "open") return;
+      if (!hasPhilLabel(ticket.labels)) return this.reply(project, item, item.externalId, statusComment(item));
+      await this.unpark(item);
+      await this.revive(item, "mention", false);
+      return;
+    }
+    const db = this.db;
+    let intent: judgeModule.MentionIntent["intent"];
+    try {
+      ({ intent } = await this.judge().classifyMention(
+        {
+          env: this.env,
+          db,
+          project,
+          tag: item ? { item: item.id } : {},
+          phil: { authorIds: this.philAuthorIds(project), commentIds: item ? await philCommentIds(db, item.id) : new Set() },
+        },
+        event.commentBody ?? "",
+      ));
+    } catch (err) {
+      await appendEvent(db, item?.id ?? null, "mention_failed", { ticket: event.ticket.externalId, error: errorMessage(err) });
+      return;
+    }
+    await appendEvent(db, item?.id ?? null, "mention", { ticket: event.ticket.externalId, intent });
+
+    if (intent === "other") return this.reply(project, item, event.ticket.externalId, otherComment());
+    if (!item) {
+      if (intent === "status") return this.reply(project, null, event.ticket.externalId, untrackedComment());
+      await this.enter(project, event, "mention", false);
+      return;
+    }
+    if (intent === "status" || (item.state === "ready" && intent === "pick_up")) {
+      return this.reply(project, item, item.externalId, statusComment(item, await itemAttention(db, item)));
+    }
+    if (item.state === "ready") {
+      await setItem(db, item.id, { state: "checking" });
+      await appendEvent(db, item.id, "recheck_requested", { from: "ready" });
+    }
+    await this.unpark(item);
+    await this.wake(item, false);
+  }
+
+  private async reply(project: Project, item: Item | null, externalId: string, body: string): Promise<void> {
+    const db = this.db;
+    try {
+      const { id } = await (await this.adapter(project)).postComment(externalId, body);
+      // Item-less replies keep the ticket, so the loop guard and the history can find them.
+      await appendEvent(db, item?.id ?? null, "comment_posted", item ? { commentId: id } : { commentId: id, ticket: externalId });
+    } catch (err) {
+      await appendEvent(db, item?.id ?? null, "post_failed", { purpose: "mention_reply", ticket: externalId, error: errorMessage(err) });
+    }
+  }
+
+  // ---------- chat ----------
+
+  private async onChatMessage(ws: WebSocket, projectId: string, message: ChatClientMessage): Promise<void> {
+    const db = this.db;
+    try {
+      const project = await getProject(db, projectId);
+      if (!project) {
+        send(ws, { type: "error", message: "This project no longer exists." });
+        return;
+      }
+      // The alarm finds the project through storage; a chat may be the project's first activity.
+      await this.ctx.storage.put("projectId", projectId);
+      if (message.type === "history") {
+        // Rebuilding history runs no node, so it needs no ticket adapter.
+        send(ws, { type: "history", ...(await chatHistory({ env: this.env, db, project }, message.chatId)) });
+        return;
+      }
+      const deps: ChatDeps = {
+        env: this.env,
+        db,
+        project,
+        adapter: await this.adapter(project),
+        model: this.hooks.model,
+        judge: this.hooks.judge,
+        handOff: (item, created) => this.handOffFromChat(item, created, project.status === "paused"),
+      };
+      const input = message.type === "user" ? { text: message.text } : { confirm: message.choice };
+      const out = await runChatTurn(deps, message.chatId, input, (text) => send(ws, { type: "token", text }));
+      if (out.reply !== undefined) send(ws, { type: "reply", text: out.reply });
+      if (out.confirm) send(ws, { type: "confirm", ...out.confirm });
+      if (out.filed) send(ws, { type: "filed", item: out.filed });
+      if (out.error) send(ws, { type: "error", message: out.error });
+    } catch (err) {
+      // The database, the adapter's setup, or a bug. Recorded for Phil's developers; the page sees a short error.
+      await appendEvent(db, null, "chat_failed", { chatId: message.chatId, step: message.type, error: errorMessage(err) }).catch(() => undefined);
+      send(ws, { type: "error", message: "Something went wrong on Phil's side. Try again in a moment." });
+    }
+  }
+
+  // A filed chat's item enters intake like any other: a new item through start(), a known one through
+  // revive() (un-parked first, since the chat is an explicit request). While paused nothing is scheduled,
+  // and `received_while_paused` is what unpausing looks for.
+  private async handOffFromChat(item: Item, created: boolean, paused: boolean): Promise<void> {
+    if (created) {
+      await this.start(item, "chat", paused);
+    } else {
+      await this.unpark(item);
+      await this.revive(item, "chat", paused);
+    }
+    if (paused) await appendEvent(this.db, item.id, "received_while_paused", { kind: "chat" });
+  }
+
+  // ---------- lifecycle ----------
+
+  private async enter(project: Project, event: TicketEvent, via: "label" | "mention", paused: boolean): Promise<Item> {
+    const { item } = await upsertItem(this.db, project.id, {
+      kind: project.sourceKind,
+      externalId: event.ticket.externalId,
+      externalKey: event.ticket.externalKey,
+      externalUrl: event.ticket.url,
+      title: event.ticket.title,
+    });
+    return this.start(item, via, paused);
+  }
+
+  // New items start at `checking`, before any pass, so a failed first judgement can't put them back to `triaging`.
+  private async start(item: Item, via: "label" | "mention" | "chat", paused: boolean): Promise<Item> {
+    await setItem(this.db, item.id, { state: "checking" });
+    await appendEvent(this.db, item.id, "entered", { via });
+    const entered = { ...item, state: "checking" as const };
+    await this.wake(entered, paused);
+    return entered;
+  }
+
+  // Reopened while labelled, relabelled, mentioned, or filed again from chat: the same item starts again at `checking`.
+  private async revive(item: Item, reason: "reopened" | "relabeled" | "mention" | "chat", paused: boolean): Promise<void> {
+    await setItem(this.db, item.id, { state: "checking" });
+    await appendEvent(this.db, item.id, "revived", { reason });
+    await this.wake(item, paused);
+  }
+
+  private async drop(item: Item, reason: "closed" | "unlabeled"): Promise<void> {
+    await setItem(this.db, item.id, { state: "dropped", pendingSince: null });
+    await appendEvent(this.db, item.id, "dropped", { reason });
+  }
+
+  // Coalescing: pending_since is the time of the LAST waking event. While paused nothing is scheduled;
+  // the `received_while_paused` event is what unpausing looks for.
+  // A parked item (see RETRY_DELAYS_MS) is not woken; only unpark() lets it run again.
+  private async wake(item: Item, paused: boolean): Promise<void> {
+    if (paused || (await this.isParked(item.id))) return;
+    await setItem(this.db, item.id, { pendingSince: this.now() });
+    await this.scheduleNext(item.projectId);
+  }
+
+  private async scheduleNext(projectId: string): Promise<void> {
+    const row = await this.db.first<{ next: number | null }>(
+      "SELECT MIN(pending_since) AS next FROM items WHERE project_id = ? AND pending_since IS NOT NULL",
+      [projectId],
+    );
+    if (row?.next == null) {
+      await this.ctx.storage.deleteAlarm();
+      return;
+    }
+    // An item still overdue here is one the alarm couldn't settle (its bookkeeping failed). Try again
+    // after another wait rather than at once, so a broken database can't spin the alarm.
+    const at = row.next + COALESCE_MS;
+    const now = this.now();
+    await this.ctx.storage.setAlarm(at > now ? at : now + COALESCE_MS);
+  }
+
+  private async isParked(itemId: string): Promise<boolean> {
+    const row = await this.db.first<{ kind: string }>(
+      "SELECT kind FROM item_events WHERE item_id = ? AND kind IN ('intake_parked', 'unparked') ORDER BY at DESC, rowid DESC LIMIT 1",
+      [itemId],
+    );
+    return row?.kind === "intake_parked";
+  }
+
+  // An explicit, trusted pick_up or recheck: run a parked item again, with the error count reset.
+  private async unpark(item: Item): Promise<void> {
+    if (await this.isParked(item.id)) await appendEvent(this.db, item.id, "unparked", {});
+  }
+
+  // Intake errors in a row, newest back to the last event that ends a run (ERROR_RUN_RESETS).
+  private async consecutiveErrors(itemId: string): Promise<number> {
+    const kinds = (await listEvents(this.db, itemId)).map((e) => e.kind);
+    let count = 0;
+    for (let i = kinds.length - 1; i >= 0 && !ERROR_RUN_RESETS.has(kinds[i]); i--) {
+      if (kinds[i] === "intake_error") count++;
+    }
+    return count;
+  }
+
+  // ---------- pausing ----------
+
+  private async onPaused(projectId: string, paused: boolean): Promise<void> {
+    const db = this.db;
+    await this.ctx.storage.put("projectId", projectId);
+    await updateProject(db, projectId, { status: paused ? "paused" : "active" });
+    if (paused) {
+      // item_events.at is wall-clock time, so the pause start is too.
+      await this.ctx.storage.put("pausedAt", Date.now());
+      return;
+    }
+    const pausedAt = (await this.ctx.storage.get<number>("pausedAt")) ?? 0;
+    await this.ctx.storage.delete("pausedAt");
+    const rows = await db.all<{ id: string }>(
+      `SELECT DISTINCT i.id FROM items i JOIN item_events e ON e.item_id = i.id
+       WHERE i.project_id = ? AND e.kind = 'received_while_paused' AND e.at >= ?
+         AND i.state IN ('triaging', 'checking', 'waiting')`,
+      [projectId, pausedAt],
+    );
+    const now = this.now();
+    for (const { id } of rows) {
+      if (!(await this.isParked(id))) await setItem(db, id, { pendingSince: now });
+    }
+    await this.scheduleNext(projectId);
+  }
+
+  // ---------- the alarm ----------
+
+  private async onAlarm(): Promise<void> {
+    const db = this.db;
+    const projectId = await this.ctx.storage.get<string>("projectId");
+    if (!projectId) return;
+    const project = await getProject(db, projectId);
+    // Paused: pending items keep their pending_since; unpausing reschedules.
+    if (!project || project.status === "paused") return;
+
+    const due = await db.all<{ id: string }>(
+      "SELECT id FROM items WHERE project_id = ? AND pending_since IS NOT NULL AND pending_since <= ? ORDER BY pending_since",
+      [projectId, this.now() - COALESCE_MS],
+    );
+    for (const { id } of due) {
+      // Nothing about one item may stop the others. If even the bookkeeping fails, the item keeps its
+      // pending_since and scheduleNext arms the alarm for another try.
+      try {
+        await this.runDue(project, id);
+      } catch {
+        // Already left pending; nothing else to record if the database itself is failing.
+      }
+    }
+    await this.scheduleNext(projectId);
+  }
+
+  // One due item. pending_since is cleared only once the pass is settled (it ran, or its error is
+  // recorded and the retry set); the serial chain means no event can arrive in between.
+  private async runDue(project: Project, id: string): Promise<void> {
+    const db = this.db;
+    const item = await getItem(db, id);
+    if (!item) return;
+    if (!ACTIVE_STATES.has(item.state)) {
+      await setItem(db, id, { pendingSince: null });
+      return;
+    }
+    try {
+      await runIntake({
+        env: this.env,
+        db,
+        project,
+        item,
+        adapter: await this.adapter(project),
+        judge: this.hooks.judge,
+        philAuthorIds: this.philAuthorIds(project),
+      });
+    } catch (err) {
+      // Network, rate limit, anything unexpected: record it and back off (RETRY_DELAYS_MS).
+      await appendEvent(db, id, "intake_error", { error: errorMessage(err) });
+      const errors = await this.consecutiveErrors(id);
+      if (errors > RETRY_DELAYS_MS.length) {
+        await appendEvent(db, id, "intake_parked", { errors });
+        await setItem(db, id, { pendingSince: null });
+        return;
+      }
+      // Due when now >= pending_since + COALESCE_MS, so this runs it RETRY_DELAYS_MS[errors - 1] from now.
+      await setItem(db, id, { pendingSince: this.now() + RETRY_DELAYS_MS[errors - 1] - COALESCE_MS });
+      return;
+    }
+    await setItem(db, id, { pendingSince: null });
+  }
+}

@@ -1,0 +1,509 @@
+import type { Env } from "../env";
+import { isMention } from "./mention";
+import { BadSignatureError, type Ticket, type TicketAdapter, type TicketComment, type TicketEvent } from "./types";
+
+export { BadSignatureError };
+
+const API = "https://api.linear.app";
+const MAX_WEBHOOK_AGE_MS = 60_000;
+const CLOSED_TYPES = new Set(["completed", "canceled"]);
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// ---------- webhooks ----------
+
+function hexToBytes(hex: string): Uint8Array | null {
+  if (hex.length === 0 || hex.length % 2 !== 0 || /[^0-9a-f]/i.test(hex)) return null;
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+/** HMAC-SHA256 over the raw bytes; `subtle.verify` compares in constant time. */
+async function verifySignature(body: ArrayBuffer, header: string | null, secret: string): Promise<boolean> {
+  if (!header) return false;
+  const expected = hexToBytes(header);
+  if (!expected) return false;
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+  return crypto.subtle.verify("HMAC", key, expected, body);
+}
+
+type LinearActor = { id?: string; type?: string } | null | undefined;
+type WebhookLabel = { id?: string; name?: string };
+type WebhookState = { type?: string } | null | undefined;
+type WebhookIssue = {
+  id: string;
+  identifier?: string;
+  title?: string;
+  url?: string;
+  description?: string | null;
+  teamId?: string;
+  team?: { id?: string };
+  projectId?: string | null;
+  project?: { id?: string } | null;
+  labelIds?: string[];
+  labels?: WebhookLabel[];
+  state?: WebhookState;
+  completedAt?: string | null;
+  canceledAt?: string | null;
+};
+
+type WebhookPayload = {
+  action?: string;
+  type?: string;
+  actor?: LinearActor;
+  url?: string;
+  webhookTimestamp?: number;
+  data?: Record<string, unknown>;
+  updatedFrom?: Record<string, unknown>;
+};
+
+/** True when a ProseMirror body tree has a node whose attrs.id is the given user (a mention of the app user). */
+function mentionsUser(node: unknown, userId: string): boolean {
+  if (!userId || node === null || typeof node !== "object") return false;
+  if (Array.isArray(node)) return node.some((child) => mentionsUser(child, userId));
+  const record = node as Record<string, unknown>;
+  const attrs = record.attrs as Record<string, unknown> | undefined;
+  if (attrs && attrs.id === userId) return true;
+  return Object.values(record).some((value) => mentionsUser(value, userId));
+}
+
+function bodyDataMentions(bodyData: unknown, userId: string): boolean {
+  if (typeof bodyData === "string") {
+    try {
+      return mentionsUser(JSON.parse(bodyData), userId);
+    } catch {
+      return false;
+    }
+  }
+  return mentionsUser(bodyData, userId);
+}
+
+/**
+ * Looks up an issue's team, project and display fields; used when a Comment webhook lacks them.
+ * The resolver MUST return null for issues outside the configured team/project. Its teamId and projectId
+ * are validated as UUIDs here, and a malformed result makes the event null.
+ */
+export type ResolveIssue = (issueId: string) => Promise<{ teamId: string; projectId?: string; identifier: string; url: string; title: string } | null>;
+
+/**
+ * Verifies and maps a Linear webhook to a TicketEvent. Returns null for events Phil does not act on.
+ * Throws BadSignatureError on a bad or missing signature, a stale timestamp, or a missing delivery id.
+ */
+export async function parseLinearWebhook(
+  request: Request,
+  secret: string,
+  appUserId: string,
+  resolveIssue?: ResolveIssue,
+): Promise<TicketEvent | null> {
+  if (!appUserId) throw new Error("LINEAR_APP_USER_ID is not configured");
+  const raw = await request.arrayBuffer();
+  if (!(await verifySignature(raw, request.headers.get("Linear-Signature"), secret))) throw new BadSignatureError();
+
+  const payload = JSON.parse(new TextDecoder().decode(raw)) as WebhookPayload;
+  if (typeof payload.webhookTimestamp !== "number" || Math.abs(Date.now() - payload.webhookTimestamp) > MAX_WEBHOOK_AGE_MS) {
+    throw new BadSignatureError("stale or missing webhook timestamp");
+  }
+  // The dedup keys on the delivery id, so an empty one is never acceptable.
+  const deliveryId = request.headers.get("Linear-Delivery");
+  if (!deliveryId) throw new BadSignatureError("missing delivery id");
+
+  const actorType = payload.actor?.type?.toLowerCase();
+  const actor = {
+    id: payload.actor?.id ?? "",
+    isBot: actorType !== undefined && actorType !== "user",
+    // For comments, data.userId also identifies the author, and for a new issue data.creatorId its
+    // creator, so Phil's own comments and tickets (createTicket, from chat) are caught even if actor is odd.
+    isPhil:
+      payload.actor?.id === appUserId ||
+      (payload.type === "Comment" && payload.data?.userId === appUserId) ||
+      (payload.type === "Issue" && payload.action === "create" && payload.data?.creatorId === appUserId),
+    // Provisional and fail-closed: a guest, app or integration can also act on issues, so trust needs a
+    // user lookup. The webhook route resolves it with linearActorTrusted after parsing.
+    trusted: false,
+  };
+  const data = payload.data;
+  if (!data) return null;
+
+  if (payload.type === "Comment" && payload.action === "create") {
+    // Linear's documented Comment payload has only id, body, issueId and userId, so the issue usually needs resolving.
+    const issue = (data.issue ?? {}) as { id?: string; title?: string; identifier?: string; url?: string; teamId?: string; team?: { id?: string }; projectId?: string | null; project?: { id?: string } | null };
+    const issueId = typeof data.issueId === "string" ? data.issueId : (issue.id ?? "");
+    if (!UUID.test(issueId)) return null;
+    let teamId = issue.teamId ?? issue.team?.id;
+    let projectId: string | null | undefined = issue.projectId ?? issue.project?.id ?? null;
+    let identifier = issue.identifier;
+    let url = issue.url;
+    let title = issue.title;
+    if (!teamId || identifier === undefined || url === undefined || title === undefined) {
+      const resolved = resolveIssue ? await resolveIssue(issueId) : null;
+      if (!resolved || !UUID.test(resolved.teamId)) return null;
+      if (resolved.projectId != null && !UUID.test(resolved.projectId)) return null;
+      teamId = resolved.teamId;
+      projectId = resolved.projectId ?? null;
+      identifier = resolved.identifier;
+      url = resolved.url;
+      title = resolved.title;
+    }
+    const body = typeof data.body === "string" ? data.body : "";
+    const mentioned = isMention(body, ["phil"]) || bodyDataMentions(data.bodyData, appUserId);
+    return {
+      deliveryId,
+      kind: mentioned ? "mention" : "commented",
+      source: { kind: "linear", ref: projectId ?? teamId, parentRef: teamId },
+      ticket: { externalId: issueId, externalKey: identifier, url, title },
+      actor,
+      commentId: String(data.id ?? ""),
+      commentBody: body,
+    };
+  }
+
+  if (payload.type === "Issue" && (payload.action === "update" || payload.action === "create")) {
+    const issue = data as unknown as WebhookIssue;
+    const from = payload.updatedFrom ?? {};
+    const teamId = issue.teamId ?? issue.team?.id;
+    if (!issue.id || !teamId) return null;
+    const projectId = issue.projectId ?? issue.project?.id ?? null;
+    const base = {
+      deliveryId,
+      source: { kind: "linear" as const, ref: projectId ?? teamId, parentRef: teamId },
+      ticket: { externalId: issue.id, externalKey: issue.identifier ?? "", url: issue.url ?? "", title: issue.title ?? "" },
+      actor,
+    };
+
+    // A new issue that already carries phil is picked up like one labelled later. A closed one isn't.
+    if (payload.action === "create") {
+      const hasPhil = (issue.labels ?? []).some((l) => l.name?.toLowerCase() === "phil");
+      const closed = CLOSED_TYPES.has(issue.state?.type ?? "");
+      return hasPhil && !closed ? { ...base, kind: "labeled", label: "phil" } : null;
+    }
+
+    // Priority when one update changes several things: closed/reopened > labeled/unlabeled (phil only) > edited.
+    if ("stateId" in from) {
+      const nowClosed = CLOSED_TYPES.has(issue.state?.type ?? "");
+      const fromState = from.state as WebhookState;
+      const wasClosed = fromState?.type ? CLOSED_TYPES.has(fromState.type) : Boolean(from.completedAt) || Boolean(from.canceledAt);
+      if (nowClosed && !wasClosed) return { ...base, kind: "closed" };
+      if (!nowClosed && wasClosed) return { ...base, kind: "reopened" };
+    }
+
+    if (Array.isArray(from.labelIds)) {
+      const before = new Set(from.labelIds as string[]);
+      const now = new Set(issue.labelIds ?? []);
+      const nameOf = new Map((issue.labels ?? []).map((l) => [l.id, l.name?.toLowerCase()]));
+      const philNow = [...now].some((id) => nameOf.get(id) === "phil");
+      const addedPhil = [...now].some((id) => !before.has(id) && nameOf.get(id) === "phil");
+      // updatedFrom has label ids only, so a removed label's name is unknown. Removing phil is inferred: some label
+      // left and phil is no longer present. Removing any other label while phil remains is not an unlabel.
+      const removedSome = [...before].some((id) => !now.has(id));
+      if (addedPhil) return { ...base, kind: "labeled", label: "phil" };
+      if (removedSome && !philNow) return { ...base, kind: "unlabeled", label: "phil" };
+    }
+
+    if ("description" in from) return { ...base, kind: "edited" };
+  }
+
+  return null;
+}
+
+// ---------- app authentication ----------
+
+// Per-isolate cache of app-actor tokens, keyed by client id.
+const tokenCache = new Map<string, { token: string; expiresAt: number }>();
+const TOKEN_REFRESH_MARGIN_MS = 60_000;
+
+export function clearLinearTokenCache(): void {
+  tokenCache.clear();
+}
+
+/** Obtains the app-actor token via the OAuth client_credentials grant (tokens last 30 days, no refresh token). */
+export async function linearAccessToken(env: Env, fetchImpl: typeof fetch = fetch): Promise<string> {
+  const cached = tokenCache.get(env.LINEAR_CLIENT_ID);
+  if (cached && cached.expiresAt - TOKEN_REFRESH_MARGIN_MS > Date.now()) return cached.token;
+
+  const response = await fetchImpl(`${API}/oauth/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "client_credentials",
+      scope: "read,write",
+      client_id: env.LINEAR_CLIENT_ID,
+      client_secret: await env.LINEAR_CLIENT_SECRET.get(),
+    }),
+  });
+  if (!response.ok) throw new Error(`Linear token request failed: ${response.status}`);
+  const granted = (await response.json()) as { access_token?: string; expires_in?: number };
+  if (!granted.access_token || typeof granted.expires_in !== "number") throw new Error("Linear token request failed: malformed response");
+  tokenCache.set(env.LINEAR_CLIENT_ID, { token: granted.access_token, expiresAt: Date.now() + granted.expires_in * 1000 });
+  return granted.access_token;
+}
+
+// ---------- routing lookup ----------
+
+/**
+ * Unscoped and read-only: an issue's team, project and display fields, so the webhook route can find the
+ * project that covers it (a Comment webhook carries only the issue ID). Null when Linear has no such issue.
+ * Every write goes through a project's scoped adapter, never through this.
+ */
+export async function linearIssueRef(
+  _env: Env,
+  accessToken: string,
+  issueId: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ teamId: string; projectId?: string; identifier: string; url: string; title: string } | null> {
+  if (!UUID.test(issueId)) throw new Error("invalid issue id");
+  const response = await fetchImpl(`${API}/graphql`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${accessToken}` },
+    body: JSON.stringify({
+      query: `query($id: String!) { issue(id: $id) { team { id } project { id } identifier url title } }`,
+      variables: { id: issueId },
+    }),
+  });
+  if (!response.ok) throw new Error(`Linear issue lookup failed: ${response.status}`);
+  type Ref = { team?: { id: string } | null; project?: { id: string } | null; identifier: string; url: string; title: string };
+  const result = (await response.json()) as { data?: { issue?: Ref | null } | null; errors?: Array<{ message?: string }> };
+  const issue = result.data?.issue;
+  if (!issue) {
+    // Linear answers an unknown ID with an "Entity not found" error rather than a null issue.
+    const notFound = !result.errors?.length || result.errors.every((e) => /not found/i.test(e.message ?? ""));
+    if (notFound) return null;
+    throw new Error("Linear issue lookup failed: graphql error");
+  }
+  if (!issue.team?.id) return null;
+  return {
+    teamId: issue.team.id,
+    ...(issue.project?.id ? { projectId: issue.project.id } : {}),
+    identifier: issue.identifier,
+    url: issue.url,
+    title: issue.title,
+  };
+}
+
+// ---------- actor trust ----------
+
+// Per-isolate cache of looked-up actors' trust, keyed by user ID. Only answered lookups are cached.
+const actorTrustCache = new Map<string, { trusted: boolean; expiresAt: number }>();
+const ACTOR_TRUST_TTL_MS = 10 * 60_000;
+const ACTOR_TRUST_CACHE_MAX = 500;
+
+export function clearLinearActorCache(): void {
+  actorTrustCache.clear();
+}
+
+/**
+ * Whether a webhook's actor may make Phil work: only a person in the workspace, so not a guest, a deactivated
+ * account or an app user. A bot actor (an app or integration, any non-"user" type) or one with no ID is
+ * untrusted without a lookup, and a failed lookup is untrusted too (fail closed).
+ */
+export async function linearActorTrusted(
+  accessToken: string,
+  actor: { id: string; isBot: boolean },
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
+  if (actor.isBot || !UUID.test(actor.id)) return false;
+  const now = Date.now();
+  const cached = actorTrustCache.get(actor.id);
+  if (cached && cached.expiresAt > now) return cached.trusted;
+
+  let trusted: boolean;
+  try {
+    const response = await fetchImpl(`${API}/graphql`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${accessToken}` },
+      body: JSON.stringify({ query: `query($id: String!) { user(id: $id) { id guest active app } }`, variables: { id: actor.id } }),
+    });
+    if (!response.ok) return false;
+    const result = (await response.json()) as { data?: { user?: { id?: string; guest?: boolean; active?: boolean; app?: boolean } | null } | null };
+    const user = result.data?.user;
+    if (!user || user.id !== actor.id) return false;
+    trusted = user.guest === false && user.active !== false && user.app !== true;
+  } catch {
+    return false;
+  }
+
+  actorTrustCache.delete(actor.id);
+  if (actorTrustCache.size >= ACTOR_TRUST_CACHE_MAX) {
+    for (const [id, entry] of actorTrustCache) if (entry.expiresAt <= now) actorTrustCache.delete(id);
+    // Still full: drop the oldest entry (a Map iterates in insertion order).
+    if (actorTrustCache.size >= ACTOR_TRUST_CACHE_MAX) actorTrustCache.delete(actorTrustCache.keys().next().value!);
+  }
+  actorTrustCache.set(actor.id, { trusted, expiresAt: now + ACTOR_TRUST_TTL_MS });
+  return trusted;
+}
+
+// ---------- API adapter ----------
+
+type GqlIssue = {
+  id: string;
+  identifier: string;
+  title: string;
+  description?: string | null;
+  url: string;
+  state?: { type?: string } | null;
+  labels?: { nodes: Array<{ name: string }> };
+  team?: { id: string } | null;
+  project?: { id: string } | null;
+  creator?: { name?: string | null; displayName?: string | null } | null;
+  comments?: {
+    nodes: Array<{ id: string; body: string; createdAt: string; user?: { id: string; guest?: boolean } | null; botActor?: { id: string } | null }>;
+  };
+};
+
+const ISSUE_FIELDS = `id identifier title description url state { type } labels { nodes { name } } team { id } project { id } creator { name displayName }`;
+// User.guest (Boolean!): a guest is limited to some teams and isn't one of the workspace's people.
+const COMMENT_FIELDS = `comments(first: 100) { nodes { id body createdAt user { id guest } botActor { id } } }`;
+
+function issueId(externalId: string): string {
+  if (!UUID.test(externalId)) throw new Error("invalid issue id");
+  return externalId;
+}
+
+export function linearAdapter(
+  _env: Env,
+  accessToken: string,
+  scope: { teamId: string; projectId?: string },
+  fetchImpl: typeof fetch = fetch,
+): TicketAdapter {
+  const { teamId, projectId } = scope;
+  if (!UUID.test(teamId)) throw new Error("invalid team id");
+  if (projectId !== undefined && !UUID.test(projectId)) throw new Error("invalid project id");
+
+  /** Every value travels as a GraphQL variable; query text is constant, so nothing can be injected into it. */
+  async function gql<T>(query: string, variables: Record<string, unknown>, what: string): Promise<T> {
+    const response = await fetchImpl(`${API}/graphql`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${accessToken}` },
+      body: JSON.stringify({ query, variables }),
+    });
+    if (!response.ok) throw new Error(`Linear ${what} failed: ${response.status}`);
+    const result = (await response.json()) as { data?: T; errors?: unknown[] };
+    if (result.errors?.length || !result.data) throw new Error(`Linear ${what} failed: graphql error`);
+    return result.data;
+  }
+
+  const inScope = (issue: GqlIssue) => issue.team?.id === teamId && (projectId === undefined || issue.project?.id === projectId);
+
+  const scopeFilter = (extra: Record<string, unknown> = {}) => ({
+    team: { id: { eq: teamId } },
+    ...(projectId !== undefined ? { project: { id: { eq: projectId } } } : {}),
+    state: { type: { nin: [...CLOSED_TYPES] } },
+    ...extra,
+  });
+
+  /** The token is workspace-wide, so every write first confirms the issue belongs to this team/project. */
+  async function assertInScope(externalId: string): Promise<void> {
+    const data = await gql<{ issue: GqlIssue | null }>(
+      `query($id: String!) { issue(id: $id) { team { id } project { id } } }`,
+      { id: externalId },
+      "scope check",
+    );
+    if (!data.issue || !inScope(data.issue)) throw new Error("issue out of scope");
+  }
+
+  const toComment = (c: NonNullable<GqlIssue["comments"]>["nodes"][number]): TicketComment => ({
+    id: c.id,
+    author: { id: c.user?.id ?? c.botActor?.id ?? "", isBot: !c.user },
+    body: c.body,
+    createdAt: c.createdAt,
+    // Only a workspace user who isn't a guest. A comment from a bot actor (an integration) or synced
+    // from outside Linear (no user) is not one of the ticket's people.
+    trusted: c.user?.guest === false,
+  });
+
+  const toTicket = (issue: GqlIssue): Ticket => ({
+    externalId: issue.id,
+    externalKey: issue.identifier,
+    url: issue.url,
+    title: issue.title,
+    body: issue.description ?? "",
+    labels: (issue.labels?.nodes ?? []).map((l) => l.name),
+    state: CLOSED_TYPES.has(issue.state?.type ?? "") ? "closed" : "open",
+    author: issue.creator?.name || issue.creator?.displayName || "unknown",
+    comments: (issue.comments?.nodes ?? []).map(toComment),
+  });
+
+  async function labelId(name: string, create: boolean): Promise<string | null> {
+    const found = await gql<{ team: { labels: { nodes: Array<{ id: string; name: string }> } } }>(
+      `query($teamId: String!, $name: String!) { team(id: $teamId) { labels(filter: { name: { eqIgnoreCase: $name } }) { nodes { id name } } } }`,
+      { teamId, name },
+      "label lookup",
+    );
+    const existing = found.team.labels.nodes[0];
+    if (existing) return existing.id;
+    if (!create) return null;
+    const created = await gql<{ issueLabelCreate: { issueLabel: { id: string } } }>(
+      `mutation($input: IssueLabelCreateInput!) { issueLabelCreate(input: $input) { success issueLabel { id } } }`,
+      { input: { name, teamId } },
+      "create label",
+    );
+    return created.issueLabelCreate.issueLabel.id;
+  }
+
+  return {
+    async getTicket(id) {
+      const externalId = issueId(id);
+      const data = await gql<{ issue: GqlIssue | null }>(
+        `query($id: String!) { issue(id: $id) { ${ISSUE_FIELDS} ${COMMENT_FIELDS} } }`,
+        { id: externalId },
+        "get issue",
+      );
+      if (!data.issue || !inScope(data.issue)) throw new Error("issue not found in this team or project");
+      return toTicket(data.issue);
+    },
+
+    async searchTickets(text, opts) {
+      const data = await gql<{ searchIssues: { nodes: GqlIssue[] } }>(
+        `query($term: String!, $first: Int!, $filter: IssueFilter) { searchIssues(term: $term, first: $first, filter: $filter) { nodes { ${ISSUE_FIELDS} } } }`,
+        { term: text, first: opts.limit, filter: scopeFilter() },
+        "search issues",
+      );
+      return data.searchIssues.nodes.filter(inScope).map(toTicket);
+    },
+
+    async recentOpenTickets(limit) {
+      const data = await gql<{ issues: { nodes: GqlIssue[] } }>(
+        `query($first: Int!, $filter: IssueFilter) { issues(first: $first, filter: $filter, orderBy: updatedAt) { nodes { ${ISSUE_FIELDS} } } }`,
+        { first: limit, filter: scopeFilter() },
+        "list issues",
+      );
+      return data.issues.nodes.filter(inScope).map(toTicket);
+    },
+
+    async createTicket(input) {
+      const labelIds: string[] = [];
+      for (const label of input.labels) labelIds.push((await labelId(label, true))!);
+      const data = await gql<{ issueCreate: { issue: GqlIssue } }>(
+        `mutation($input: IssueCreateInput!) { issueCreate(input: $input) { success issue { ${ISSUE_FIELDS} } } }`,
+        { input: { teamId, ...(projectId !== undefined ? { projectId } : {}), title: input.title, description: input.body, labelIds } },
+        "create issue",
+      );
+      return toTicket(data.issueCreate.issue);
+    },
+
+    async postComment(id, body) {
+      const externalId = issueId(id);
+      await assertInScope(externalId);
+      const data = await gql<{ commentCreate: { comment: { id: string } } }>(
+        `mutation($input: CommentCreateInput!) { commentCreate(input: $input) { success comment { id } } }`,
+        { input: { issueId: externalId, body } },
+        "post comment",
+      );
+      return { id: data.commentCreate.comment.id };
+    },
+
+    async addLabel(id, label) {
+      const externalId = issueId(id);
+      await assertInScope(externalId);
+      const lid = (await labelId(label, true))!;
+      await gql(`mutation($id: String!, $labelId: String!) { issueAddLabel(id: $id, labelId: $labelId) { success } }`, { id: externalId, labelId: lid }, "add label");
+    },
+
+    async removeLabel(id, label) {
+      const externalId = issueId(id);
+      await assertInScope(externalId);
+      const lid = await labelId(label, false);
+      if (!lid) return; // label does not exist, so it is already gone
+      await gql(`mutation($id: String!, $labelId: String!) { issueRemoveLabel(id: $id, labelId: $labelId) { success } }`, { id: externalId, labelId: lid }, "remove label");
+    },
+  };
+}

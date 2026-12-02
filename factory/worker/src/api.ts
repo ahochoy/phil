@@ -1,0 +1,245 @@
+// The JSON API behind Cloudflare Access (index.ts checks the token first). Every error is `{error}`,
+// with a short message and never a stack or a secret.
+//
+//   GET   /api/projects                 → 200 {projects}
+//   POST  /api/projects                 → 201 {project}; 409 on an overlapping source
+//   PATCH /api/projects/:id             → 200 {project}; status goes through the agent's setPaused
+//   GET   /api/projects/:id/items       → 200 {items}, each with needsAttention (repo.ts, NeedsAttention)
+//   POST  /api/projects/:id/chats       → 201 {chat}
+//   GET   /api/projects/:id/chat        → 101, the chat WebSocket, handled by the project's ProjectAgent
+//   GET   /api/items/:id                → 200 {item (with needsAttention), events, modelCalls}
+import { z } from "zod";
+import {
+  type Project,
+  SourceOverlapError,
+  createChat,
+  createProject,
+  getItem,
+  getProject,
+  itemAttention,
+  listEvents,
+  listItemsWithAttention,
+  listModelCalls,
+  listProjects,
+  updateProject,
+} from "./db/repo";
+import { d1Sql } from "./db/sql";
+import type { Env } from "./env";
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// owner/repo, as GitHub allows them; "." and ".." aren't repositories.
+const GITHUB_REPO = /^[A-Za-z0-9-]{1,39}\/(?!\.\.?$)[A-Za-z0-9._-]{1,100}$/;
+const MAX_BODY_BYTES = 1_000_000;
+const MAX_MD_CHARS = 100_000;
+
+export function json(status: number, body: unknown): Response {
+  return Response.json(body, { status });
+}
+
+export const errorResponse = (status: number, error: string) => json(status, { error });
+
+// ---------- validation ----------
+
+const Step = z.enum(["converse", "readiness", "triage", "classify_mention", "match_ticket"]);
+const Settings = z.strictObject({
+  models: z.partialRecord(Step, z.string().trim().min(1).max(200)).optional(),
+  trace: z.boolean().optional(),
+  logPayloads: z.boolean().optional(),
+});
+const Markdown = z.string().max(MAX_MD_CHARS);
+const fields = {
+  name: z.string().trim().min(1).max(200),
+  sourceKind: z.enum(["github", "linear"]),
+  sourceRef: z.string(),
+  repo: z.string().regex(GITHUB_REPO, "repo must be owner/repo"),
+  status: z.enum(["active", "paused"]),
+  specMd: Markdown,
+  contextMd: Markdown,
+  policyMd: Markdown,
+  settings: Settings,
+};
+
+const CreateProject = z.strictObject({
+  ...fields,
+  sourceParentRef: z.string().optional(),
+  status: fields.status.default("active"),
+  specMd: Markdown.default(""),
+  contextMd: Markdown.default(""),
+  policyMd: Markdown.default(""),
+  settings: Settings.default({}),
+});
+
+const PatchProject = z.strictObject({
+  name: fields.name.optional(),
+  sourceKind: fields.sourceKind.optional(),
+  sourceRef: fields.sourceRef.optional(),
+  sourceParentRef: z.string().nullable().optional(),
+  repo: fields.repo.optional(),
+  status: fields.status.optional(),
+  specMd: Markdown.optional(),
+  contextMd: Markdown.optional(),
+  policyMd: Markdown.optional(),
+  settings: Settings.optional(),
+});
+
+/** The source rules: GitHub is `owner/repo` with no parent; Linear refs are UUIDs (a project's parent is its team). */
+function sourceError(kind: Project["sourceKind"], ref: string, parentRef: string | undefined): string | null {
+  if (kind === "github") {
+    if (!GITHUB_REPO.test(ref)) return "a GitHub sourceRef must be owner/repo";
+    if (parentRef !== undefined) return "a GitHub source has no sourceParentRef";
+    return null;
+  }
+  if (!UUID.test(ref)) return "a Linear sourceRef must be a team or project ID (UUID)";
+  if (parentRef !== undefined && !UUID.test(parentRef)) return "a Linear sourceParentRef must be a team ID (UUID)";
+  return null;
+}
+
+class BadRequest extends Error {
+  constructor(
+    message: string,
+    readonly status = 400,
+  ) {
+    super(message);
+  }
+}
+
+// A JSON body must say so. A cross-site form can only send text/plain, urlencoded or multipart without
+// a CORS preflight, so this also backs up the Origin check.
+async function readBody(request: Request): Promise<unknown> {
+  const mediaType = request.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
+  if (mediaType !== "application/json") throw new BadRequest("Content-Type must be application/json", 415);
+  const text = await request.text();
+  if (text.length > MAX_BODY_BYTES) throw new BadRequest("request body too large");
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new BadRequest("invalid JSON body");
+  }
+}
+
+function parse<T>(schema: z.ZodType<T>, value: unknown): T {
+  const result = schema.safeParse(value);
+  if (!result.success) {
+    const issue = result.error.issues[0];
+    const where = issue.path.length ? `${issue.path.join(".")}: ` : "";
+    throw new BadRequest(`${where}${issue.message}`);
+  }
+  return result.data;
+}
+
+// ---------- routes ----------
+
+/** Handles /api/*. The caller has already checked Access. */
+export async function handleApi(request: Request, env: Env): Promise<Response> {
+  try {
+    return await route(request, env);
+  } catch (err) {
+    if (err instanceof BadRequest) return errorResponse(err.status, err.message);
+    throw err;
+  }
+}
+
+async function route(request: Request, env: Env): Promise<Response> {
+  const db = d1Sql(env.DB);
+  const segments = new URL(request.url).pathname.split("/").filter(Boolean).slice(1); // drop "api"
+  const method = request.method;
+  const allow = (...methods: string[]) => (methods.includes(method) ? null : errorResponse(405, "method not allowed"));
+
+  // /api/projects
+  if (segments.length === 1 && segments[0] === "projects") {
+    const refused = allow("GET", "POST");
+    if (refused) return refused;
+    if (method === "GET") return json(200, { projects: await listProjects(db) });
+    const input = parse(CreateProject, await readBody(request));
+    const problem = sourceError(input.sourceKind, input.sourceRef, input.sourceParentRef);
+    if (problem) return errorResponse(400, problem);
+    try {
+      return json(201, { project: await createProject(db, input) });
+    } catch (err) {
+      if (err instanceof SourceOverlapError) return errorResponse(409, "another project already covers this source");
+      throw err;
+    }
+  }
+
+  // /api/projects/:id[/items|/chats|/chat]
+  if (segments[0] === "projects" && segments.length <= 3) {
+    const id = segments[1];
+    if (!UUID.test(id)) return errorResponse(404, "project not found");
+    const sub = segments[2];
+    if (sub === undefined) {
+      const refused = allow("PATCH");
+      return refused ?? patchProject(request, env, id);
+    }
+    if (sub === "items") {
+      const refused = allow("GET");
+      if (refused) return refused;
+      if (!(await getProject(db, id))) return errorResponse(404, "project not found");
+      return json(200, { items: await listItemsWithAttention(db, id) });
+    }
+    if (sub === "chats") {
+      const refused = allow("POST");
+      if (refused) return refused;
+      if (!(await getProject(db, id))) return errorResponse(404, "project not found");
+      return json(201, { chat: await createChat(db, id) });
+    }
+    if (sub === "chat") {
+      const refused = allow("GET");
+      if (refused) return refused;
+      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return errorResponse(426, "expected a WebSocket upgrade");
+      if (!(await getProject(db, id))) return errorResponse(404, "project not found");
+      // The agent's fetch takes the upgrade with `?projectId=` and tags the socket with the project.
+      const agentUrl = `https://project-agent/chat?projectId=${encodeURIComponent(id)}`;
+      return env.PROJECT_AGENT.getByName(id).fetch(new Request(agentUrl, { headers: request.headers }));
+    }
+  }
+
+  // /api/items/:id
+  if (segments.length === 2 && segments[0] === "items") {
+    const refused = allow("GET");
+    if (refused) return refused;
+    const id = segments[1];
+    const item = UUID.test(id) ? await getItem(db, id) : null;
+    if (!item) return errorResponse(404, "item not found");
+    const [events, modelCalls, needsAttention] = await Promise.all([listEvents(db, id), listModelCalls(db, id), itemAttention(db, item)]);
+    return json(200, { item: { ...item, needsAttention }, events, modelCalls });
+  }
+
+  return errorResponse(404, "not found");
+}
+
+/**
+ * Status goes through the ProjectAgent's setPaused (so pausing and resuming run in the project's serial
+ * chain and resuming re-checks what arrived meanwhile); every other field through updateProject. Any
+ * source field replaces the source: kind and ref default to the current ones, and the parent is only
+ * what the request gives.
+ */
+async function patchProject(request: Request, env: Env, id: string): Promise<Response> {
+  const db = d1Sql(env.DB);
+  const input = parse(PatchProject, await readBody(request));
+  const current = await getProject(db, id);
+  if (!current) return errorResponse(404, "project not found");
+
+  const { status, sourceKind, sourceRef, sourceParentRef, ...rest } = input;
+  const patch: Partial<Omit<Project, "id">> = { ...rest };
+  if (sourceKind !== undefined || sourceRef !== undefined || sourceParentRef !== undefined) {
+    const kind = sourceKind ?? current.sourceKind;
+    const ref = sourceRef ?? current.sourceRef;
+    const parent = sourceParentRef ?? undefined;
+    const problem = sourceError(kind, ref, parent);
+    if (problem) return errorResponse(400, problem);
+    Object.assign(patch, { sourceKind: kind, sourceRef: ref, sourceParentRef: parent });
+  }
+
+  if (Object.keys(patch).length > 0) {
+    try {
+      await updateProject(db, id, patch);
+    } catch (err) {
+      if (err instanceof SourceOverlapError) return errorResponse(409, "another project already covers this source");
+      throw err;
+    }
+  }
+  if (status !== undefined && status !== current.status) {
+    await env.PROJECT_AGENT.getByName(id).setPaused(id, status === "paused");
+  }
+  return json(200, { project: await getProject(db, id) });
+}

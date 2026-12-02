@@ -1,0 +1,21 @@
+{
+  "_fixture": "documented: field set follows the Comment create sample at linear.app/developers/webhooks (data has only id, body, issueId, userId); values are fake",
+  "action": "create",
+  "type": "Comment",
+  "actor": { "id": "55555555-5555-4555-8555-555555555555", "type": "user", "name": "Dana Dev", "email": "dana@example.com", "url": "https://linear.app/acme/profiles/dana" },
+  "data": {
+    "id": "88888888-8888-4888-8888-888888888801",
+    "createdAt": "2026-12-02T10:00:00.000Z",
+    "updatedAt": "2026-12-02T10:00:00.000Z",
+    "archivedAt": null,
+    "body": "@phil please take a look at this",
+    "edited": false,
+    "issueId": "33333333-3333-4333-8333-333333333333",
+    "userId": "55555555-5555-4555-8555-555555555555"
+  },
+  "url": "https://linear.app/acme/issue/ENG-123/crash-on-empty-input#comment-88888888-8888-4888-8888-888888888801",
+  "createdAt": "2026-12-02T10:00:00.000Z",
+  "organizationId": "99999999-9999-4999-8999-999999999999",
+  "webhookTimestamp": 0,
+  "webhookId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+}

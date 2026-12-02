@@ -1,0 +1,28 @@
+{
+  "name": "worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "test:node": "vitest run --config vitest.node.config.ts",
+    "eval": "esbuild evals/run.ts --bundle --platform=node --format=esm --loader:.md=text --log-level=warning --outfile=node_modules/.cache/phil-evals/run.mjs && node node_modules/.cache/phil-evals/run.mjs"
+  },
+  "dependencies": {
+    "@langchain/core": "1.5.1",
+    "@langchain/langgraph": "1.7.6",
+    "@langchain/langgraph-checkpoint": "1.2.3",
+    "@langchain/openai": "1.8.6",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.10.2",
+    "@cloudflare/workers-types": "5.20261201.1",
+    "@langchain/langgraph-checkpoint-validation": "1.2.1",
+    "@types/better-sqlite3": "9.6.0",
+    "better-sqlite3": "13.2.0",
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2",
+    "wrangler": "4.170.0"
+  }
+}

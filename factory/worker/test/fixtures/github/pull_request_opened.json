@@ -1,0 +1,13 @@
+{
+  "action": "opened",
+  "number": 43,
+  "pull_request": {
+    "number": 43,
+    "title": "Fix crash on empty input",
+    "html_url": "https://github.com/acme/widgets/pull/43",
+    "state": "open",
+    "user": { "login": "octo-maintainer", "id": 1002, "type": "User" }
+  },
+  "repository": { "full_name": "acme/widgets" },
+  "sender": { "login": "octo-maintainer", "id": 1002, "type": "User" }
+}

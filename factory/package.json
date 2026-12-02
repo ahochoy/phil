@@ -1,0 +1,15 @@
+{
+  "name": "phil-factory",
+  "private": true,
+  "type": "module",
+  "workspaces": ["worker", "web"],
+  "engines": { "node": ">=22" },
+  "packageManager": "npm@11.21.3",
+  "allowScripts": {
+    "better-sqlite3@13.2.0": true
+  },
+  "scripts": {
+    "test": "npm test --workspaces --if-present",
+    "test:node": "npm run test:node --workspaces --if-present"
+  }
+}
