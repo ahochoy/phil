@@ -38,7 +38,8 @@ CREATE TABLE items (
   output_tokens INTEGER NOT NULL DEFAULT 0,
   cache_read_tokens INTEGER NOT NULL DEFAULT 0,
   cache_write_tokens INTEGER NOT NULL DEFAULT 0,
-  -- Milliseconds timestamp of the last event not yet processed; used to coalesce events. NULL if none.
+  -- Milliseconds timestamp of the LAST waking event, reset on every event; NULL if none pending.
+  -- The alarm runs the item once now >= pending_since + COALESCE_MS (this coalesces events).
   pending_since INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,

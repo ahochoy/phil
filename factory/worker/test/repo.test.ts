@@ -96,6 +96,7 @@ test("upsertItem returns the same item for the same ticket", async () => {
   const first = await upsertItem(db, project.id, ticket("1"));
   expect(first.created).toBe(true);
   expect(first.item.state).toBe("triaging");
+  expect(first.item.threadId).toBe(`item:${first.item.id}`);
   const second = await upsertItem(db, project.id, ticket("1"));
   expect(second.created).toBe(false);
   expect(second.item.id).toBe(first.item.id);

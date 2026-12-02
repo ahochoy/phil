@@ -44,7 +44,8 @@ export type Item = {
   openQuestions: string[];
   threadId: string;
   costUsd: number;
-  // Milliseconds timestamp of the oldest event not yet processed; null when nothing is pending.
+  // Milliseconds timestamp of the LAST waking event, reset on every event; null when nothing is
+  // pending. The alarm runs the item once now >= pendingSince + COALESCE_MS.
   pendingSince: number | null;
 };
 
@@ -310,7 +311,7 @@ export async function upsertItem(
     `INSERT INTO items (id, project_id, source_kind, external_id, external_key, external_url, title,
                         state, thread_id, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, 'triaging', ?, ?, ?)`,
-    [id, projectId, ticketRef.kind, ticketRef.externalId, ticketRef.externalKey, ticketRef.externalUrl, ticketRef.title, `item-${id}`, now, now],
+    [id, projectId, ticketRef.kind, ticketRef.externalId, ticketRef.externalKey, ticketRef.externalUrl, ticketRef.title, `item:${id}`, now, now],
   );
   return { item: (await getItem(db, id)) as Item, created: true };
 }
