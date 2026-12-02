@@ -180,7 +180,7 @@ type GhIssueFull = GhIssue & {
   labels?: Array<string | { name?: string }>;
 };
 
-type GhComment = { id: number; body: string; created_at: string; user: { id: number; type: string } };
+type GhComment = { id: number; body: string; created_at: string; user: { id: number; type: string }; author_association?: string };
 
 const REPO_PATTERN = /^[\w.-]+\/[\w.-]+$/;
 
@@ -250,6 +250,8 @@ export function githubAdapter(env: Env, repo: string, fetchImpl: typeof fetch = 
     author: { id: String(c.user.id), isBot: c.user.type === "Bot" },
     body: c.body,
     createdAt: c.created_at,
+    // The same rule as for events: only the repo's people shape what Phil builds.
+    trusted: c.author_association !== undefined && TRUSTED_ASSOCIATIONS.has(c.author_association),
   });
 
   // Keep only issues that belong to this repo (search can return others) and are not pull requests.

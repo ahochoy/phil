@@ -425,7 +425,39 @@ describe("githubAdapter", () => {
     });
     const ticket = await githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl).getTicket("9");
     expect(ticket.state).toBe("closed");
-    expect(ticket.comments).toEqual([{ id: "31", author: { id: "2", isBot: true }, body: "first", createdAt: "2026-12-01T00:00:00Z" }]);
+    // No author_association: not one of the ticket's people.
+    expect(ticket.comments).toEqual([
+      { id: "31", author: { id: "2", isBot: true }, body: "first", createdAt: "2026-12-01T00:00:00Z", trusted: false },
+    ]);
+  });
+
+  test("a comment is trusted only when its author_association is OWNER, MEMBER or COLLABORATOR", async () => {
+    const { pkcs8Pem } = await makeKey();
+    const associations = ["OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "MANNEQUIN", "NONE"];
+    const { impl } = makeFetch((c) => {
+      if (c.url.pathname === "/repos/acme/widgets/issues/9") return issueJson(9);
+      if (c.url.pathname === "/repos/acme/widgets/issues/9/comments") {
+        return associations.map((author_association, i) => ({
+          id: 40 + i,
+          body: author_association,
+          created_at: "2026-12-01T00:00:00Z",
+          user: { id: 100 + i, type: "User" },
+          author_association,
+        }));
+      }
+      return undefined;
+    });
+    const ticket = await githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl).getTicket("9");
+    expect(Object.fromEntries(ticket.comments.map((c) => [c.body, c.trusted]))).toEqual({
+      OWNER: true,
+      MEMBER: true,
+      COLLABORATOR: true,
+      CONTRIBUTOR: false,
+      FIRST_TIME_CONTRIBUTOR: false,
+      FIRST_TIMER: false,
+      MANNEQUIN: false,
+      NONE: false,
+    });
   });
 
   test("createTicket posts the issue and returns it", async () => {

@@ -164,7 +164,7 @@ describe("end to end", () => {
     const reply = "Only the empty-string case: show 'Enter a value' under the field instead of crashing.";
 
     // GitHub: the app's installation and token, the issue, its comments, and comment posts.
-    const comments: { id: number; body: string; created_at: string; user: { id: number; type: string } }[] = [];
+    const comments: { id: number; body: string; created_at: string; user: { id: number; type: string }; author_association: string }[] = [];
     let nextId = 7001;
     const issue = {
       number: 42,
@@ -195,7 +195,7 @@ describe("end to end", () => {
         if (request.method === "GET") return Response.json(comments);
         const { body } = (await request.json()) as { body: string };
         // Phil's comments come back on later reads, authored by the app's bot user.
-        comments.push({ id: nextId, body, created_at: new Date().toISOString(), user: { id: 5000, type: "Bot" } });
+        comments.push({ id: nextId, body, created_at: new Date().toISOString(), user: { id: 5000, type: "Bot" }, author_association: "NONE" });
         return Response.json({ id: nextId++ }, { status: 201 });
       },
     });
@@ -229,7 +229,7 @@ describe("end to end", () => {
       comment: { ...issueCommentPlain.comment, id: 900010, body: reply, user: { login: "octo-maintainer", id: 1002, type: "User" }, author_association: "COLLABORATOR" },
       sender: { login: "octo-maintainer", id: 1002, type: "User" },
     };
-    comments.push({ id: 900010, body: reply, created_at: new Date().toISOString(), user: { id: 1002, type: "User" } });
+    comments.push({ id: 900010, body: reply, created_at: new Date().toISOString(), user: { id: 1002, type: "User" }, author_association: "COLLABORATOR" });
     expect((await githubWebhook("issue_comment", humanReply)).status).toBe(202);
     await eventually(item, (found) => found?.pendingSince != null);
 

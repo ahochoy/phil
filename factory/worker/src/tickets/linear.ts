@@ -338,6 +338,8 @@ export function linearAdapter(
     author: { id: c.user?.id ?? c.botActor?.id ?? "", isBot: !c.user },
     body: c.body,
     createdAt: c.createdAt,
+    // Only members of the workspace can comment on its issues.
+    trusted: true,
   });
 
   const toTicket = (issue: GqlIssue): Ticket => ({

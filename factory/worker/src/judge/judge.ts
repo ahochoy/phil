@@ -10,7 +10,7 @@ import { type Path, type Project, type Step, recordModelCall } from "../db/repo"
 import type { SqlDb } from "../db/sql";
 import type { Env } from "../env";
 import { makeChatModel, modelFor, usageFrom } from "../model/client";
-import type { Ticket } from "../tickets/types";
+import type { Ticket, TicketComment } from "../tickets/types";
 import classifyMentionPrompt from "./prompts/classify_mention.md";
 import conversePrompt from "./prompts/converse.md";
 import matchTicketPrompt from "./prompts/match_ticket.md";
@@ -75,23 +75,55 @@ export function truncate(text: string, budgetChars: number): string {
   return `${text.slice(0, cut)}\n…(truncated: ${text.length - cut} more characters)`;
 }
 
+// A comment cut at the budget's edge is kept (its start, with a marker) only when this much of it fits.
+const MIN_PARTIAL_COMMENT_CHARS = 500;
+
+function commentHeader(c: TicketComment): string {
+  const who = c.trusted ? c.author.id : `an outside contributor (not authoritative): ${c.author.id}`;
+  return `--- Comment by ${who}${c.author.isBot ? " (a bot)" : ""} at ${c.createdAt}`;
+}
+
 // The ticket as the model reads it: title, description, then the comments oldest first, leaving out
-// Phil's own (by author, or by the comment IDs Phil posted). Cut to the budget with a marker.
+// Phil's own (by author, or by the comment IDs Phil posted). The parts are budgeted separately, so a
+// long description can't push out the latest replies, which usually hold the answers:
+// - the title in full;
+// - the description cut to half the budget, with its own marker;
+// - the rest filled with comments chosen newest first and shown oldest first, with a marker saying
+//   how many earlier ones were left out.
+// The total stays within the budget plus the markers.
 export function ticketText(
   ticket: Ticket,
   budgetChars = TICKET_BUDGET_CHARS,
   philAuthorIds?: Set<string>,
   philCommentIds?: Set<string>,
 ): string {
-  const parts = [`Title: ${ticket.title}`, "", "Description:", ticket.body.trim() === "" ? "(empty)" : ticket.body];
+  const description = ticket.body.trim() === "" ? "(empty)" : ticket.body;
+  const head = [`Title: ${ticket.title}`, "", "Description:", truncate(description, Math.floor(budgetChars / 2))].join("\n");
   const comments = ticket.comments.filter((c) => !philAuthorIds?.has(c.author.id) && !philCommentIds?.has(c.id));
-  if (comments.length > 0) {
-    parts.push("", "Comments, oldest first:");
-    for (const c of comments) {
-      parts.push("", `--- Comment by ${c.author.id}${c.author.isBot ? " (a bot)" : ""} at ${c.createdAt}`, c.body);
+  if (comments.length === 0) return head;
+
+  const heading = "\n\nComments, oldest first:";
+  let remaining = budgetChars - head.length - heading.length;
+  const blocks: string[] = [];
+  let i = comments.length - 1;
+  for (; i >= 0; i--) {
+    const header = commentHeader(comments[i]);
+    const block = `\n\n${header}\n${comments[i].body}`;
+    if (block.length <= remaining) {
+      blocks.unshift(block);
+      remaining -= block.length;
+      continue;
     }
+    const room = remaining - header.length - 3;
+    if (room >= MIN_PARTIAL_COMMENT_CHARS) {
+      blocks.unshift(`\n\n${header}\n${truncate(comments[i].body, room)}`);
+      i--;
+    }
+    break;
   }
-  return truncate(parts.join("\n"), budgetChars);
+  const omitted = i + 1;
+  const marker = omitted > 0 ? `\n…(${omitted} earlier comment${omitted === 1 ? "" : "s"} omitted)` : "";
+  return head + heading + marker + blocks.join("");
 }
 
 export function contextText(ctx: ProjectContext): string {

@@ -18,7 +18,8 @@ declare const process: { argv: string[]; env: Record<string, string | undefined>
 type Case = {
   id: string;
   kind: string;
-  ticket: { title: string; body: string; comments: TicketComment[] };
+  // A fixture comment may leave out `trusted`; it then counts as from the ticket's people.
+  ticket: { title: string; body: string; comments: Array<Omit<TicketComment, "trusted"> & { trusted?: boolean }> };
   expected: { path: Triage["path"]; ready: boolean };
   reason: string;
 };
@@ -115,7 +116,7 @@ async function main(): Promise<void> {
       labels: ["phil"],
       state: "open",
       author: "unknown",
-      comments: c.ticket.comments,
+      comments: c.ticket.comments.map((comment) => ({ ...comment, trusted: comment.trusted ?? true })),
     };
     const deps: JudgeDeps = { env, db, project, tag: { item: `eval:${c.id}` } };
     const row: Row = { c };

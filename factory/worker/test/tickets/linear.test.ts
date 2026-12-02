@@ -415,7 +415,10 @@ describe("linearAdapter", () => {
     const { impl } = makeFetch(() => ({ data: { issue: withComments } }));
     const ticket = await adapterFor(impl).getTicket(ISSUE);
     expect(ticket.state).toBe("closed");
-    expect(ticket.comments).toEqual([{ id: "c1", author: { id: "bot-1", isBot: true }, body: "first", createdAt: "2026-12-01T00:00:00Z" }]);
+    // Linear comments are always trusted: only workspace members can comment.
+    expect(ticket.comments).toEqual([
+      { id: "c1", author: { id: "bot-1", isBot: true }, body: "first", createdAt: "2026-12-01T00:00:00Z", trusted: true },
+    ]);
 
     const foreign = makeFetch(() => ({ data: { issue: issueNode(2, { team: { id: OTHER_TEAM } }) } }));
     await expect(adapterFor(foreign.impl).getTicket(ISSUE)).rejects.toThrow(/not found/);

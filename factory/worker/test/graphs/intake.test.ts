@@ -48,12 +48,12 @@ class FakeAdapter implements TicketAdapter {
     if (this.failPost) throw new Error("ticket system is down");
     const id = `phil-c${this.next++}`;
     this.posted.push({ externalId, body, id });
-    this.ticket.comments.push({ id, author: { id: PHIL, isBot: true }, body, createdAt: new Date().toISOString() });
+    this.ticket.comments.push({ id, author: { id: PHIL, isBot: true }, body, createdAt: new Date().toISOString(), trusted: true });
     return { id };
   }
   // A human reply on the ticket.
   reply(body: string): void {
-    this.ticket.comments.push({ id: `h${this.next++}`, author: { id: "alice", isBot: false }, body, createdAt: new Date().toISOString() });
+    this.ticket.comments.push({ id: `h${this.next++}`, author: { id: "alice", isBot: false }, body, createdAt: new Date().toISOString(), trusted: true });
   }
   async searchTickets(): Promise<Ticket[]> {
     throw new Error("not used");
