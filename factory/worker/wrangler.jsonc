@@ -4,6 +4,8 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-11-15",
   "compatibility_flags": ["nodejs_compat"],
+  // No public workers.dev route: the Worker is reachable only through the custom domain (Access, plus the webhook bypass).
+  "workers_dev": false,
   // Prompts (src/judge/prompts/*.md) are imported as strings, in the bundle and in vitest.
   "rules": [{ "type": "Text", "globs": ["**/*.md"], "fallthrough": true }],
   // The built web app (npm run build -w web writes ../web/dist), served from the same origin as the API.

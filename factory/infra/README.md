@@ -99,6 +99,9 @@ Things to know:
 - **Secrets that already exist** in the store from the spikes (same names) make apply fail with a conflict. Either delete them (`npx wrangler secrets-store secret delete <store_id> --secret-id <id> --remote`) or import them (`terraform import 'cloudflare_secrets_store_secret.factory["<name>"]' <account_id>/<store_id>/<secret_id>`).
 - **The custom domain needs the Worker to exist.** If apply fails on `cloudflare_workers_custom_domain`, finish steps 5 to 7, then run `terraform apply` again.
 - **Resource support:** every resource here exists in provider 5.29.0 (`cloudflare_d1_database`, `cloudflare_ai_gateway`, `cloudflare_secrets_store`, `cloudflare_secrets_store_secret`, `cloudflare_zero_trust_access_policy`, `cloudflare_zero_trust_access_application`, `cloudflare_workers_custom_domain`). Nothing falls back to a manual step except the two apps above, `ACCESS_TEAM_DOMAIN` (step 5) and the Worker code itself.
+- **Webhooks bypass Access.** GitHub and Linear cannot log in, so a second Access application covers `<domain>/webhooks` with a bypass policy for everyone. Webhooks are authenticated by their HMAC signature (checked in the Worker), not by Access. Everything else on the hostname needs the Access login.
+- **No `workers.dev` URL.** `wrangler.jsonc` sets `"workers_dev": false`, so the Worker is reachable only through the custom domain (Access, plus the webhook bypass).
+- **`prevent_destroy`** is set on the AI Gateway and the secrets store, since both were adopted from the existing account. To remove them on purpose, edit the lifecycle block first.
 - **AI Gateway log payload:** `ai_gateway_log_payload` (default false) controls `collect_logs`. Payloads contain ticket text, so turn it on only while debugging.
 
 ## 5. Copy the outputs into `wrangler.jsonc`
@@ -148,6 +151,7 @@ If step 4's apply stopped at the custom domain, run `terraform apply` once more 
 ## Troubleshooting
 
 - **401 from `/webhooks/*`:** a signature check failed. The webhook secret in GitHub or Linear does not match the one in the Secrets Store (`github-webhook-secret`, `linear-webhook-secret`), or the Linear delivery is older than the allowed age (check your clock). Fix the secret in Terraform (`terraform apply`), then redeliver from the GitHub App's Advanced tab or by re-triggering in Linear. The Worker deliberately says nothing about why.
+- **302 or 403 on `/webhooks/*`:** the Access bypass is missing. Check that the `Phil factory webhooks` application and its bypass policy exist (`terraform apply`), and that the path is `<domain>/webhooks`. The Worker never sees the request, so the signature check does not run.
 - **403 from `/api/*` or the WebSocket:** either the Origin guard (state-changing requests must come from the same origin as the app, so use the app at `https://<domain>` and not another host or a script), or Access (wrong `ACCESS_AUD` or `ACCESS_TEAM_DOMAIN`, not logged in, or an email not in the policy).
 - **Secrets are empty or "not found" at runtime:** the `store_id` or a `secret_name` in `wrangler.jsonc` differs from what Terraform created, or the secret's scope does not include `workers`.
 - **Apply cannot find the Worker:** deploy first (step 7), then apply again.

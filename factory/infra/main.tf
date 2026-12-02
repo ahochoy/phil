@@ -41,6 +41,11 @@ resource "cloudflare_ai_gateway" "default" {
   cache_invalidate_on_update = false
   rate_limiting_interval     = 0
   rate_limiting_limit        = 0
+
+  # Adopted from the existing account: never destroy it from Terraform.
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 # ---------------------------------------------------------------------------
@@ -50,6 +55,11 @@ resource "cloudflare_ai_gateway" "default" {
 resource "cloudflare_secrets_store" "default" {
   account_id = var.account_id
   name       = "default_secrets_store"
+
+  # Adopted from the existing account: never destroy it from Terraform.
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 locals {
@@ -106,6 +116,30 @@ resource "cloudflare_zero_trust_access_application" "factory" {
 
   policies = [{
     id         = cloudflare_zero_trust_access_policy.operator.id
+    precedence = 1
+  }]
+}
+
+# GitHub and Linear cannot log in to Access. Webhooks are authenticated by their
+# HMAC signature in the Worker instead, so this more specific path bypasses Access.
+resource "cloudflare_zero_trust_access_policy" "webhooks_bypass" {
+  account_id = var.account_id
+  name       = "phil-factory webhooks bypass"
+  decision   = "bypass"
+
+  include = [{
+    everyone = {}
+  }]
+}
+
+resource "cloudflare_zero_trust_access_application" "webhooks" {
+  account_id = var.account_id
+  name       = "Phil factory webhooks"
+  type       = "self_hosted"
+  domain     = "${var.hostname}/webhooks"
+
+  policies = [{
+    id         = cloudflare_zero_trust_access_policy.webhooks_bypass.id
     precedence = 1
   }]
 }
