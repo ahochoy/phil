@@ -1,9 +1,10 @@
-import { applyD1Migrations, runInDurableObject, type D1Migration } from "cloudflare:test";
+import { applyD1Migrations, runDurableObjectAlarm, runInDurableObject, type D1Migration } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, test } from "vitest";
-import { createChat, createProject, getItemByExternal, listEvents } from "../src/db/repo";
+import { createChat, createProject, getItemByExternal, listEvents, setItem, upsertItem } from "../src/db/repo";
 import { d1Sql } from "../src/db/sql";
-import type { ProjectAgent } from "../src/project-agent";
+import { readiness } from "../src/judge/judge";
+import { COALESCE_MS, type ProjectAgent } from "../src/project-agent";
 import type { Ticket, TicketAdapter } from "../src/tickets/types";
 import { type Scripted, ScriptedChatModel } from "./support/fake-chat-model";
 
@@ -23,6 +24,7 @@ function ticket(n: number): Ticket {
     body: `Body of ticket ${n}.`,
     labels: [],
     state: "open",
+    author: "alice",
     comments: [],
   };
 }
@@ -52,8 +54,9 @@ class FakeAdapter implements TicketAdapter {
   async addLabel(externalId: string, label: string): Promise<void> {
     this.labelled.push({ externalId, label });
   }
-  async getTicket(): Promise<Ticket> {
-    throw new Error("not used");
+  // For intake: the matched ticket, `id-<n>`.
+  async getTicket(externalId: string): Promise<Ticket> {
+    return ticket(Number(externalId.replace("id-", "")));
   }
   async removeLabel(): Promise<void> {
     throw new Error("not used");
@@ -185,7 +188,13 @@ describe("chat over WebSocket", { timeout: 30_000 }, () => {
 
     c.send({ type: "user", chatId: t.chat.id, text: "Free gift wrap at checkout, no messages." });
     const [card] = await c.waitFor("confirm");
-    expect(card.match).toEqual({ externalKey: "#1", url: "https://github.com/acme/shop/issues/1", title: "Ticket 1" });
+    expect(card.match).toEqual({
+      externalKey: "#1",
+      url: "https://github.com/acme/shop/issues/1",
+      title: "Ticket 1",
+      author: "alice",
+      preview: "Body of ticket 1.",
+    });
     expect((card.draft as { title: string }).title).toBe(GOAL.title);
 
     c.send({ type: "confirm", chatId: t.chat.id, choice: "use" });
@@ -197,10 +206,74 @@ describe("chat over WebSocket", { timeout: 30_000 }, () => {
     expect(item?.pendingSince).not.toBeNull();
     expect(await t.alarmAt()).not.toBeNull();
     const events = await listEvents(db, item?.id ?? "");
-    expect(events.map((e) => e.kind)).toEqual(["comment_posted", "entered"]);
-    expect(events[1].detail).toEqual({ via: "chat" });
+    expect(events.map((e) => e.kind)).toEqual(["comment_posted", "chat_goal", "entered"]);
+    expect(events[2].detail).toEqual({ via: "chat" });
     expect(t.adapter.posted).toHaveLength(1);
     expect(t.adapter.labelled).toEqual([{ externalId: "id-1", label: "phil" }]);
+  });
+
+  test("after a use hand-off, intake's readiness reads the agreed goal", async () => {
+    const t = await setup([{ text: "Got it." }, SETTLED], [{ args: { externalId: "id-1", why: "Same work." } }]);
+    t.adapter.search = [ticket(1)];
+    const readinessModel = new ScriptedChatModel([{ args: { ready: true, questions: [], missing: [], summary: "Gift wrap at checkout." } }]);
+    const clock = { t: Date.now() };
+    await runInDurableObject(t.stub, (agent: ProjectAgent) => {
+      agent.hooks = {
+        ...agent.hooks,
+        now: () => clock.t,
+        judge: {
+          triage: async () => ({ path: "quick", reasons: ["small change"] }),
+          readiness: (...args: Parameters<typeof readiness>) => {
+            const [deps, ...rest] = args;
+            return readiness({ ...deps, model: async () => readinessModel }, ...rest);
+          },
+        },
+      };
+    });
+    const c = await t.connect();
+    c.send({ type: "user", chatId: t.chat.id, text: "Free gift wrap at checkout, no messages." });
+    await c.waitFor("confirm");
+    c.send({ type: "confirm", chatId: t.chat.id, choice: "use" });
+    await c.waitFor("filed");
+
+    clock.t += COALESCE_MS;
+    await runDurableObjectAlarm(t.stub);
+
+    expect(readinessModel.prompts).toHaveLength(1);
+    const human = readinessModel.prompts[0][1].text;
+    expect(human).toContain("Agreed in chat with the project owner:");
+    expect(human).toContain("A 'Gift wrap' tickbox appears on the checkout page");
+    expect(human.indexOf("Agreed in chat")).toBeLessThan(human.indexOf("<ticket>"));
+    expect((await getItemByExternal(db, t.project.id, "github", "id-1"))?.state).toBe("ready");
+  });
+
+  test("a matched item that is already ready stays ready: no intake pass and no Queued comment", async () => {
+    const t = await setup([{ text: "Got it." }, SETTLED], [{ args: { externalId: "id-1", why: "Same work." } }]);
+    t.adapter.search = [ticket(1)];
+    const { item: existing } = await upsertItem(db, t.project.id, {
+      kind: "github",
+      externalId: "id-1",
+      externalKey: "#1",
+      externalUrl: "https://github.com/acme/shop/issues/1",
+      title: "Ticket 1",
+    });
+    await setItem(db, existing.id, { state: "ready", path: "quick" });
+    const c = await t.connect();
+    c.send({ type: "user", chatId: t.chat.id, text: "Free gift wrap at checkout." });
+    await c.waitFor("confirm");
+
+    c.send({ type: "confirm", chatId: t.chat.id, choice: "use" });
+    const [filed] = await c.waitFor("filed");
+
+    expect(filed).toEqual({ type: "filed", item: { id: existing.id, externalKey: "#1", url: "https://github.com/acme/shop/issues/1" } });
+    const item = await getItemByExternal(db, t.project.id, "github", "id-1");
+    expect(item?.state).toBe("ready");
+    expect(item?.pendingSince).toBeNull();
+    expect(await t.alarmAt()).toBeNull();
+    expect(t.adapter.posted).toHaveLength(1);
+    expect(t.adapter.posted[0].body).toMatch(/^Agreed in chat with the project owner:/);
+    expect(t.adapter.posted.some((p) => p.body.startsWith("Queued"))).toBe(false);
+    expect((await listEvents(db, existing.id)).map((e) => e.kind)).toEqual(["comment_posted", "chat_goal"]);
   });
 
   test("a double-tapped confirm posts once and both taps get filed", async () => {
@@ -235,7 +308,7 @@ describe("chat over WebSocket", { timeout: 30_000 }, () => {
     expect(item?.state).toBe("checking");
     expect(item?.pendingSince).toBeNull();
     expect(await t.alarmAt()).toBeNull();
-    expect((await listEvents(db, item?.id ?? "")).map((e) => e.kind)).toEqual(["entered", "received_while_paused"]);
+    expect((await listEvents(db, item?.id ?? "")).map((e) => e.kind)).toEqual(["chat_goal", "entered", "received_while_paused"]);
 
     // Resuming the project schedules it.
     await t.stub.setPaused(t.project.id, false);

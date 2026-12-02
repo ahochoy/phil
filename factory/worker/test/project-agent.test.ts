@@ -45,6 +45,7 @@ class FakeAdapter implements TicketAdapter {
       body: "Customers can tick 'gift wrap' on the checkout page.",
       labels: ["phil"],
       state: "open",
+      author: "alice",
       comments: [],
     };
     Object.assign(ticket, overrides);

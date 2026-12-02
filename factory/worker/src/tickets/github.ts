@@ -30,7 +30,7 @@ type GhIssue = {
   title: string;
   html_url: string;
   pull_request?: unknown;
-  user?: GhUser;
+  user?: GhUser | null;
   author_association?: string;
 };
 
@@ -239,6 +239,7 @@ export function githubAdapter(env: Env, repo: string, fetchImpl: typeof fetch = 
     body: issue.body ?? "",
     labels: (issue.labels ?? []).map((l) => (typeof l === "string" ? l : (l.name ?? ""))).filter(Boolean),
     state: issue.state === "closed" ? "closed" : "open",
+    author: issue.user?.login || "unknown",
     comments,
   });
 

@@ -213,6 +213,7 @@ const issueJson = (n: number, extra: Record<string, unknown> = {}) => ({
   repository_url: "https://api.github.com/repos/acme/widgets",
   state: "open",
   labels: [{ name: "phil" }, "plain"],
+  user: { login: "octo-reporter", id: 1001, type: "User" },
   ...extra,
 });
 
@@ -372,8 +373,18 @@ describe("githubAdapter", () => {
       body: "Body 7",
       labels: ["phil", "plain"],
       state: "open",
+      author: "octo-reporter",
       comments: [],
     });
+  });
+
+  test("a ticket's author is the issue's user login, or unknown without one", async () => {
+    const { pkcs8Pem } = await makeKey();
+    const { impl } = makeFetch((c) =>
+      c.url.pathname === "/repos/acme/widgets/issues" ? [issueJson(1), issueJson(2, { user: null }), issueJson(3, { user: undefined })] : undefined,
+    );
+    const tickets = await githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl).recentOpenTickets(20);
+    expect(tickets.map((t) => t.author)).toEqual(["octo-reporter", "unknown", "unknown"]);
   });
 
   test("recentOpenTickets(20) lists open issues by update time and filters out PRs", async () => {

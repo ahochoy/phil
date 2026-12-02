@@ -21,7 +21,18 @@ import { Annotation, Command, END, START, StateGraph, interrupt } from "@langcha
 import { D1CheckpointSaver } from "../checkpoint/d1-saver";
 import { agreedGoalComment } from "../comments";
 import { type ProjectContext, loadProjectContext } from "../context";
-import { type Item, type Project, type Step, appendEvent, getChat, getItem, recordModelCall, setChat, upsertItem } from "../db/repo";
+import {
+  type Item,
+  type Project,
+  type Step,
+  appendEvent,
+  getChat,
+  getItem,
+  getItemByExternal,
+  recordModelCall,
+  setChat,
+  upsertItem,
+} from "../db/repo";
 import type { SqlDb } from "../db/sql";
 import type { Env } from "../env";
 import * as judgeModule from "../judge/judge";
@@ -45,8 +56,10 @@ export type ChatDeps = {
 };
 
 export type ChatInput = { text: string } | { confirm: "use" | "file_new" };
+// The match shows who opened the ticket and how it starts, so the owner can spot a ticket an outsider
+// wrote to be matched. `preview` is plain text; the page must render it as text.
 export type ConfirmCard = {
-  match: { externalKey: string; url: string; title: string } | null;
+  match: { externalKey: string; url: string; title: string; author: string; preview: string } | null;
   draft: { title: string; body: string };
 };
 export type FiledItem = { id: string; externalKey: string; url: string };
@@ -56,14 +69,18 @@ export type ChatOutput = { reply?: string; confirm?: ConfirmCard; filed?: FiledI
 export type ChatHistory = { messages: ChatTurn[]; confirm?: ConfirmCard; filed?: FiledItem };
 
 type Goal = { title: string; body: string };
-type TicketRef = { externalId: string; externalKey: string; url: string; title: string };
-// How far file_or_comment got, so a retried tap never creates or posts twice.
+type TicketRef = { externalId: string; externalKey: string; url: string; title: string; author: string; preview: string };
+// How far file_or_comment got, so a retried tap never creates or posts twice. Its side effects, the
+// ones people can see, are a ticket created or a comment posted (hasSideEffect); once one happened the
+// chat is bound to that ticket.
 type Progress = {
   ticket: TicketRef | null;
   matched: boolean;
-  itemId: string | null;
-  created: boolean;
+  ticketCreated: boolean;
   commentId: string | null;
+  itemId: string | null;
+  itemCreated: boolean;
+  commentRecorded: boolean;
   labelled: boolean;
 };
 type ConfirmAnswer = { choice: "use" | "file_new" } | { text: string };
@@ -74,7 +91,21 @@ const RECENT_TICKETS = 20;
 const NEW_CHAT_TITLE = "New chat";
 const TITLE_CHARS = 60;
 const ERROR_CHARS = 500;
-const NO_PROGRESS: Progress = { ticket: null, matched: false, itemId: null, created: false, commentId: null, labelled: false };
+const PREVIEW_CHARS = 300;
+const NO_PROGRESS: Progress = {
+  ticket: null,
+  matched: false,
+  ticketCreated: false,
+  commentId: null,
+  itemId: null,
+  itemCreated: false,
+  commentRecorded: false,
+  labelled: false,
+};
+
+function hasSideEffect(p: Progress): boolean {
+  return p.ticketCreated || p.commentId !== null;
+}
 
 function latest<T>(initial: () => T) {
   return Annotation<T>({ reducer: (_old: T, next: T) => next, default: initial });
@@ -98,8 +129,26 @@ function errorMessage(err: unknown): string {
   return (err instanceof Error ? err.message : String(err)).slice(0, ERROR_CHARS);
 }
 
+/** A ticket body as one line of plain text: tags, link targets and Markdown markers dropped, whitespace collapsed. */
+export function plainPreview(body: string, max = PREVIEW_CHARS): string {
+  return body
+    .replace(/<[^>]*>/g, "")
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/[`*#>~]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, max);
+}
+
 function ref(ticket: Ticket): TicketRef {
-  return { externalId: ticket.externalId, externalKey: ticket.externalKey, url: ticket.url, title: ticket.title };
+  return {
+    externalId: ticket.externalId,
+    externalKey: ticket.externalKey,
+    url: ticket.url,
+    title: ticket.title,
+    author: ticket.author,
+    preview: plainPreview(ticket.body),
+  };
 }
 
 // The conversation as chat messages. The project context rides in the first user message, so the
@@ -115,7 +164,9 @@ function promptMessages(turns: ChatTurn[], ctx: ProjectContext): BaseMessage[] {
 function card(values: Partial<S>): ConfirmCard {
   const match = values.match ?? null;
   return {
-    match: match ? { externalKey: match.externalKey, url: match.url, title: match.title } : null,
+    match: match
+      ? { externalKey: match.externalKey, url: match.url, title: match.title, author: match.author, preview: match.preview }
+      : null,
     draft: values.goal as Goal,
   };
 }
@@ -194,42 +245,63 @@ function buildGraph(deps: ChatDeps, chatId: string, onToken: (token: string) => 
     })
     .addNode("confirm", (): Partial<S> => {
       const answer = interrupt<string, ConfirmAnswer>("confirm");
-      // A message instead of a tap: back to the conversation, which settles the goal again.
-      if ("text" in answer) return { messages: [{ role: "user", text: answer.text }], goal: null, match: null, choice: null, failed: false };
+      // A message instead of a tap: back to the conversation, which settles the goal again. runChatTurn
+      // refuses text once filing had a side effect, so here nothing has happened and it all starts over.
+      if ("text" in answer) {
+        return { messages: [{ role: "user", text: answer.text }], goal: null, match: null, choice: null, progress: NO_PROGRESS, failed: false };
+      }
       return { choice: answer.choice, failed: false };
     })
     .addNode("file_or_comment", async (state: S): Promise<Partial<S>> => {
       const goal = state.goal as Goal;
-      const p: Progress = { ...state.progress };
+      const useMatch = state.choice === "use" && state.match !== null;
+      // A retried tap follows the current choice and match. Before any side effect that's free;
+      // after one, the tap must agree with the ticket already filed or commented on.
+      let p: Progress = hasSideEffect(state.progress) ? { ...state.progress } : { ...NO_PROGRESS };
+      if (p.ticket) {
+        const agrees = useMatch ? p.matched && p.ticket.externalId === state.match?.externalId : !p.matched;
+        if (!agrees) {
+          out.error = p.matched
+            ? `I've already commented on ${p.ticket.externalKey}. Tap "use" to finish filing it, or start a new chat.`
+            : `I've already filed ${p.ticket.externalKey}. Tap "file new" to finish filing it, or start a new chat.`;
+          return { failed: true };
+        }
+      }
       try {
         if (!p.ticket) {
-          if (state.choice === "use" && state.match) {
-            p.ticket = state.match;
-            p.matched = true;
+          if (useMatch && state.match) {
+            p = { ...p, ticket: state.match, matched: true };
           } else {
-            p.ticket = ref(await adapter.createTicket({ title: goal.title, body: goal.body, labels: [PHIL_LABEL] }));
-            p.labelled = true;
+            const created = await adapter.createTicket({ title: goal.title, body: goal.body, labels: [PHIL_LABEL] });
+            p = { ...p, ticket: ref(created), ticketCreated: true, labelled: true };
           }
         }
-        // The item comes before the comment, so the comment is recorded against it (the loop guard).
+        const ticket = p.ticket as TicketRef;
+        // The comment goes before the item is made, so a failed post leaves nothing behind.
+        if (p.matched && !p.commentId) {
+          // A ticket already queued isn't checked again (hand_off), so its comment doesn't say it will be.
+          const existing = await getItemByExternal(db, project.id, project.sourceKind, ticket.externalId);
+          const { id } = await adapter.postComment(ticket.externalId, agreedGoalComment(goal, { queued: existing?.state !== "ready" }));
+          p.commentId = id;
+        }
         if (!p.itemId) {
           const { item, created } = await upsertItem(db, project.id, {
             kind: project.sourceKind,
-            externalId: p.ticket.externalId,
-            externalKey: p.ticket.externalKey,
-            externalUrl: p.ticket.url,
-            title: p.ticket.title,
+            externalId: ticket.externalId,
+            externalKey: ticket.externalKey,
+            externalUrl: ticket.url,
+            title: ticket.title,
           });
           p.itemId = item.id;
-          p.created = created;
+          p.itemCreated = created;
         }
-        if (p.matched && !p.commentId) {
-          const { id } = await adapter.postComment(p.ticket.externalId, agreedGoalComment(goal));
-          p.commentId = id;
-          await appendEvent(db, p.itemId, "comment_posted", { commentId: id });
+        // Recorded against the item, for the loop guard.
+        if (p.commentId && !p.commentRecorded) {
+          await appendEvent(db, p.itemId, "comment_posted", { commentId: p.commentId });
+          p.commentRecorded = true;
         }
         if (!p.labelled) {
-          await adapter.addLabel(p.ticket.externalId, PHIL_LABEL);
+          await adapter.addLabel(ticket.externalId, PHIL_LABEL);
           p.labelled = true;
         }
       } catch (err) {
@@ -242,7 +314,10 @@ function buildGraph(deps: ChatDeps, chatId: string, onToken: (token: string) => 
     .addNode("hand_off", async (state: S): Promise<Partial<S>> => {
       const item = await getItem(db, state.progress.itemId as string);
       if (!item) throw new Error(`item ${state.progress.itemId} not found`);
-      await deps.handOff?.(item, state.progress.created);
+      // Readiness reads the agreed goal from here: Phil's comment is left out of the ticket text.
+      await appendEvent(db, item.id, "chat_goal", { chatId, ...(state.goal as Goal) });
+      // An item that's already ready stays queued: no new pass, no second "Queued" comment.
+      if (item.state !== "ready") await deps.handOff?.(item, state.progress.itemCreated);
       await setChat(db, chatId, { state: "filed", itemId: item.id });
       out.filed = { id: item.id, externalKey: item.externalKey, url: item.externalUrl };
       return {};
@@ -295,7 +370,13 @@ export async function runChatTurn(
   const out: ChatOutput = {};
   const graph = buildGraph(deps, chatId, onToken, out);
   const config = threadConfig(chatId);
-  const { waiting, stalledAfterTap } = await threadState(graph, chatId);
+  const { snapshot, waiting, stalledAfterTap } = await threadState(graph, chatId);
+  // Once filing created a ticket or posted a comment, the chat is bound to that ticket: new text would
+  // reopen the goal under it, so it's refused and the graph stays where it is.
+  const progress = (snapshot.values as Partial<S>).progress;
+  if ("text" in input && progress?.ticket && hasSideEffect(progress)) {
+    return { error: `This chat already filed ${progress.ticket.externalKey}; start a new chat` };
+  }
   if ("confirm" in input) {
     if (chat.state !== "confirm") return { error: "There's nothing to confirm yet." };
     // A run that threw after the last tap (the database, in hand_off) carries on from where it stopped.

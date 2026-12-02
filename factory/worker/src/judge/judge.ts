@@ -180,12 +180,16 @@ export function triage(deps: JudgeDeps, ticket: Ticket, ctx: ProjectContext): Pr
 
 // `previousQuestions` are the questions Phil asked on an earlier pass; they go in the human message
 // (the system prompt stays static) so the model can judge whether each one is now answered.
+// `agreedGoal` is the goal the project owner settled with Phil in chat (the item's latest `chat_goal`).
+// Phil's comment carrying it is left out of the ticket text with Phil's other comments, so it goes in
+// the human message too, ahead of the ticket.
 export function readiness(
   deps: JudgeDeps,
   ticket: Ticket,
   ctx: ProjectContext,
   path: Path,
   previousQuestions?: string[],
+  agreedGoal?: { title: string; body: string },
 ): Promise<Readiness> {
   // The Policy section is an input on the high-risk path only (design: readiness inputs).
   const sections = path === "high_risk" ? ctx.sections : ctx.sections.filter((s) => s.label !== "Policy");
@@ -195,6 +199,9 @@ export function readiness(
     previousQuestions && previousQuestions.length > 0
       ? `Phil previously asked:\n${previousQuestions.map((q, i) => `${i + 1}. ${q}`).join("\n")}\n\n`
       : "";
+  const agreed = agreedGoal
+    ? `Agreed in chat with the project owner:\n<agreed_goal>\nTitle: ${agreedGoal.title}\n\n${truncate(agreedGoal.body, GOAL_BUDGET_CHARS)}\n</agreed_goal>\n\n`
+    : "";
   return judge(deps, {
     step: "readiness",
     name: "readiness",
@@ -202,6 +209,7 @@ export function readiness(
     input:
       `Path: ${path}\n\n<project_context>\n${contextText({ sections })}${policyNote}\n</project_context>\n\n` +
       asked +
+      agreed +
       ticketBlock(deps, ticket),
     reply: ReadinessReply,
     result: Readiness,

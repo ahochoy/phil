@@ -1,7 +1,18 @@
 import { applyD1Migrations, type D1Migration } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, test } from "vitest";
-import { type Item, type Project, createChat, createProject, getChat, getItem, listEvents } from "../../src/db/repo";
+import {
+  type Item,
+  type Project,
+  createChat,
+  createProject,
+  getChat,
+  getItem,
+  getItemByExternal,
+  listEvents,
+  setItem,
+  upsertItem,
+} from "../../src/db/repo";
 import { d1Sql } from "../../src/db/sql";
 import type { Env } from "../../src/env";
 import { type ChatDeps, type ChatOutput, chatHistory, runChatTurn } from "../../src/graphs/chat";
@@ -37,6 +48,7 @@ function ticket(n: number, overrides: Partial<Ticket> = {}): Ticket {
     body: `Body of ticket ${n}.`,
     labels: [],
     state: "open",
+    author: "alice",
     comments: [],
     ...overrides,
   };
@@ -51,6 +63,9 @@ class FakeAdapter implements TicketAdapter {
   readonly created: { title: string; body: string; labels: string[] }[] = [];
   readonly posted: { externalId: string; body: string; id: string }[] = [];
   readonly labelled: { externalId: string; label: string }[] = [];
+  // How many of the next postComment / addLabel calls fail.
+  failPosts = 0;
+  failLabels = 0;
   private next = 1;
 
   async searchTickets(text: string, opts: { open: true; limit: number }): Promise<Ticket[]> {
@@ -66,11 +81,13 @@ class FakeAdapter implements TicketAdapter {
     return ticket(900 + this.created.length, { title: input.title, body: input.body, labels: input.labels });
   }
   async postComment(externalId: string, body: string): Promise<{ id: string }> {
+    if (this.failPosts-- > 0) throw new Error("ticket system is down");
     const id = `phil-c${this.next++}`;
     this.posted.push({ externalId, body, id });
     return { id };
   }
   async addLabel(externalId: string, label: string): Promise<void> {
+    if (this.failLabels-- > 0) throw new Error("ticket system is down");
     this.labelled.push({ externalId, label });
   }
   async getTicket(): Promise<Ticket> {
@@ -143,6 +160,8 @@ describe("chat graph", { timeout: 30_000 }, () => {
       externalKey: "#1",
       url: "https://github.com/acme/chat/issues/1",
       title: "Gift wrap at checkout",
+      author: "alice",
+      preview: "Body of ticket 1.",
     });
     const draft = second.out.confirm?.draft;
     expect(draft?.title).toBe(GOAL.title);
@@ -193,6 +212,11 @@ describe("chat graph", { timeout: 30_000 }, () => {
       { commentId: comment.id },
     ]);
     expect(await getChat(db, chat.id)).toMatchObject({ state: "filed", itemId: item.id });
+    // The agreed goal is recorded on the item, for readiness.
+    const goals = (await listEvents(db, item.id)).filter((e) => e.kind === "chat_goal");
+    expect(goals).toHaveLength(1);
+    expect(goals[0].detail).toMatchObject({ chatId: chat.id, title: GOAL.title });
+    expect(goals[0].detail.body).toContain("## Acceptance criteria");
   });
 
   test("confirm file_new creates a ticket with label phil and hands off", async () => {
@@ -396,6 +420,118 @@ describe("chat graph", { timeout: 30_000 }, () => {
       { role: "user", text: "Try again?" },
       { role: "assistant", text: "Which page?" },
     ]);
+  });
+
+  test("a matched item that is already ready gets the agreed-goal comment but no new intake pass", async () => {
+    const t = setup({ converse: [{ text: "Got it." }, SETTLED], match: [{ args: { externalId: "id-77", why: "Same work." } }] });
+    t.adapter.search = [ticket(77)];
+    const { item: existing } = await upsertItem(db, project.id, {
+      kind: "github",
+      externalId: "id-77",
+      externalKey: "#77",
+      externalUrl: "https://github.com/acme/chat/issues/77",
+      title: "Ticket 77",
+    });
+    await setItem(db, existing.id, { state: "ready", path: "quick" });
+    const chat = await createChat(db, project.id);
+    await t.turn(chat.id, { text: "Free gift wrap at checkout." });
+
+    const { out } = await t.turn(chat.id, { confirm: "use" });
+
+    expect(t.adapter.posted).toHaveLength(1);
+    expect(t.adapter.posted[0].body).toMatch(/^Agreed in chat with the project owner:/);
+    expect(t.adapter.posted[0].body).not.toMatch(/queued/i);
+    expect(t.handedOff).toEqual([]);
+    expect((await getItem(db, existing.id))?.state).toBe("ready");
+    expect(out.filed).toEqual({ id: existing.id, externalKey: "#77", url: "https://github.com/acme/chat/issues/77" });
+    expect((await listEvents(db, existing.id)).map((e) => e.kind)).toEqual(["comment_posted", "chat_goal"]);
+    expect((await getChat(db, chat.id))?.state).toBe("filed");
+  });
+
+  test("the confirm card shows the match's author and a plain-text preview", async () => {
+    const body = "# Gift   wrap\n\n**Customers** asked for [wrapping](https://x.test/a) <b>now</b>.\n\n" + "word ".repeat(100);
+    const t = setup({ converse: [{ text: "Got it." }, SETTLED], match: [{ args: { externalId: "id-31", why: "Same work." } }] });
+    t.adapter.search = [ticket(31, { author: "mallory", body })];
+    const chat = await createChat(db, project.id);
+
+    const { out } = await t.turn(chat.id, { text: "Free gift wrap at checkout." });
+
+    const match = out.confirm?.match;
+    expect(match?.author).toBe("mallory");
+    expect(match?.preview.startsWith("Gift wrap Customers asked for wrapping now. word word")).toBe(true);
+    expect(match?.preview).toHaveLength(300);
+    expect(match?.preview).not.toMatch(/[\n#*<>]|\]\(/);
+    expect((await chatHistory(t.deps, chat.id)).confirm?.match).toEqual(match);
+  });
+
+  test("a failed use, then new text and a new match: the tap posts on the new match only", async () => {
+    const t = setup({
+      converse: [{ text: "Got it." }, SETTLED, { text: "Got it, the other one." }, SETTLED],
+      match: [{ args: { externalId: "id-41", why: "Same work." } }, { args: { externalId: "id-42", why: "Same work." } }],
+    });
+    t.adapter.search = [ticket(41), ticket(42)];
+    const chat = await createChat(db, project.id);
+    await t.turn(chat.id, { text: "Free gift wrap at checkout." });
+
+    t.adapter.failPosts = 1;
+    const failed = await t.turn(chat.id, { confirm: "use" });
+    expect(failed.out.error).toBeDefined();
+    expect(failed.out.confirm?.match?.externalKey).toBe("#41");
+
+    const again = await t.turn(chat.id, { text: "Actually I meant the wrapping-paper ticket." });
+    expect(again.out.confirm?.match?.externalKey).toBe("#42");
+    const { out } = await t.turn(chat.id, { confirm: "use" });
+
+    expect(t.adapter.posted.map((p) => p.externalId)).toEqual(["id-42"]);
+    expect(t.adapter.labelled.map((l) => l.externalId)).toEqual(["id-42"]);
+    expect(out.filed?.externalKey).toBe("#42");
+    // Nothing was made for the ticket that was never used.
+    expect(await getItemByExternal(db, project.id, "github", "id-41")).toBeNull();
+  });
+
+  test("a failed use, then a file_new tap: no comment on the matched ticket", async () => {
+    const t = setup({ converse: [{ text: "Got it." }, SETTLED], match: [{ args: { externalId: "id-51", why: "Same work." } }] });
+    t.adapter.search = [ticket(51)];
+    const chat = await createChat(db, project.id);
+    await t.turn(chat.id, { text: "Free gift wrap at checkout." });
+
+    t.adapter.failPosts = 1;
+    expect((await t.turn(chat.id, { confirm: "use" })).out.error).toBeDefined();
+    const { out } = await t.turn(chat.id, { confirm: "file_new" });
+
+    expect(t.adapter.posted).toEqual([]);
+    expect(t.adapter.labelled).toEqual([]);
+    expect(t.adapter.created).toHaveLength(1);
+    expect(out.filed?.externalKey).toBe("#901");
+    expect(await getItemByExternal(db, project.id, "github", "id-51")).toBeNull();
+  });
+
+  test("after a side effect, new text and a different tap are refused, and the same tap finishes", async () => {
+    const t = setup({ converse: [{ text: "Got it." }, SETTLED], match: [{ args: { externalId: "id-61", why: "Same work." } }] });
+    t.adapter.search = [ticket(61)];
+    const chat = await createChat(db, project.id);
+    await t.turn(chat.id, { text: "Free gift wrap at checkout." });
+
+    // The comment goes out, then the label fails.
+    t.adapter.failLabels = 1;
+    expect((await t.turn(chat.id, { confirm: "use" })).out.error).toBeDefined();
+    expect(t.adapter.posted).toHaveLength(1);
+
+    const calls = t.converse.prompts.length;
+    const text = await t.turn(chat.id, { text: "Actually, make it a different ticket." });
+    expect(text.out).toEqual({ error: "This chat already filed #61; start a new chat" });
+    expect(t.converse.prompts.length).toBe(calls);
+    expect((await getChat(db, chat.id))?.state).toBe("confirm");
+
+    const other = await t.turn(chat.id, { confirm: "file_new" });
+    expect(other.out.error).toBeDefined();
+    expect(other.out.filed).toBeUndefined();
+    expect(t.adapter.created).toEqual([]);
+
+    const { out } = await t.turn(chat.id, { confirm: "use" });
+    expect(out.filed?.externalKey).toBe("#61");
+    expect(t.adapter.posted).toHaveLength(1);
+    expect(t.adapter.labelled).toEqual([{ externalId: "id-61", label: "phil" }]);
   });
 
   test("history is rebuilt from the chat thread", async () => {

@@ -3,7 +3,7 @@ import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, test } from "vitest";
 import { otherComment, queuedComment, questionsComment, statusComment } from "../../src/comments";
 import type { ProjectContext } from "../../src/context";
-import { type Item, type Path, type Project, createProject, getItem, listEvents, upsertItem } from "../../src/db/repo";
+import { type Item, type Path, type Project, appendEvent, createProject, getItem, listEvents, upsertItem } from "../../src/db/repo";
 import { d1Sql } from "../../src/db/sql";
 import type { Env } from "../../src/env";
 import { runIntake, type IntakeDeps } from "../../src/graphs/intake";
@@ -79,7 +79,13 @@ type ReadinessStep = Readiness | JudgeError;
 function fakeJudge(triages: TriageStep[], readinesses: ReadinessStep[]) {
   const calls = {
     triage: [] as { deps: JudgeDeps; ticket: Ticket; ctx: ProjectContext }[],
-    readiness: [] as { deps: JudgeDeps; ticket: Ticket; path: Path; previousQuestions?: string[] }[],
+    readiness: [] as {
+      deps: JudgeDeps;
+      ticket: Ticket;
+      path: Path;
+      previousQuestions?: string[];
+      agreedGoal?: { title: string; body: string };
+    }[],
   };
   const judge = {
     async triage(deps: JudgeDeps, ticket: Ticket, ctx: ProjectContext): Promise<Triage> {
@@ -95,8 +101,9 @@ function fakeJudge(triages: TriageStep[], readinesses: ReadinessStep[]) {
       _ctx: ProjectContext,
       path: Path,
       previousQuestions?: string[],
+      agreedGoal?: { title: string; body: string },
     ): Promise<Readiness> {
-      calls.readiness.push({ deps, ticket, path, previousQuestions });
+      calls.readiness.push({ deps, ticket, path, previousQuestions, agreedGoal });
       const next = readinesses.shift();
       if (!next) throw new Error("readiness script exhausted");
       if (next instanceof JudgeError) throw next;
@@ -121,6 +128,7 @@ async function setup(judge: ReturnType<typeof fakeJudge>["judge"], ticketOverrid
     body: "Customers can tick 'gift wrap' on the checkout page.",
     labels: ["phil"],
     state: "open",
+    author: "alice",
     comments: [],
     ...ticketOverrides,
   };
@@ -222,6 +230,19 @@ describe("intake graph", () => {
       "ready",
     ]);
     expect(item.threadId).toBe(`item:${item.id}`);
+  });
+
+  test("the item's latest chat_goal is passed to readiness; without one, none is", async () => {
+    const { judge, calls } = fakeJudge([triaged("full"), triaged("full")], [READY, READY]);
+    const { item, run } = await setup(judge);
+    await appendEvent(db, item.id, "chat_goal", { chatId: "c1", title: "Old goal", body: "Old body." });
+    await appendEvent(db, item.id, "chat_goal", { chatId: "c2", title: "Add gift wrap", body: "Gift wrap at checkout." });
+    await run();
+    expect(calls.readiness[0].agreedGoal).toEqual({ title: "Add gift wrap", body: "Gift wrap at checkout." });
+
+    const other = await setup(judge);
+    await other.run();
+    expect(calls.readiness[1].agreedGoal).toBeUndefined();
   });
 
   test("high_risk passes path to readiness", async () => {

@@ -45,9 +45,15 @@ export function goalBody(goal: ChatGoal): string {
   ].join("\n");
 }
 
-/** Phil's one comment on an existing ticket that chat matched: what was agreed. */
-export function agreedGoalComment(goal: { title: string; body: string }): string {
-  return `Agreed in chat with Phil, and queued for a readiness check:\n\n**${goal.title}**\n\n${goal.body}`;
+/**
+ * Phil's one comment on an existing ticket that chat matched: what was agreed. `queued` is false when
+ * the ticket was already queued, which chat leaves alone, so the comment makes no promise about it.
+ */
+export function agreedGoalComment(goal: { title: string; body: string }, opts: { queued: boolean }): string {
+  const lead = opts.queued
+    ? "Agreed in chat with the project owner, and queued for a readiness check:"
+    : "Agreed in chat with the project owner:";
+  return `${lead}\n\n**${goal.title}**\n\n${goal.body}`;
 }
 
 /** The answer to `@phil status`. */

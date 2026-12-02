@@ -16,7 +16,17 @@ import { Annotation, Command, END, START, StateGraph, interrupt } from "@langcha
 import { D1CheckpointSaver } from "../checkpoint/d1-saver";
 import { questionsComment, queuedComment } from "../comments";
 import { loadProjectContext } from "../context";
-import { type Item, type ItemState, type Path, type Project, appendEvent, getItem, philCommentIds, setItem } from "../db/repo";
+import {
+  type Item,
+  type ItemState,
+  type Path,
+  type Project,
+  appendEvent,
+  getItem,
+  listEvents,
+  philCommentIds,
+  setItem,
+} from "../db/repo";
 import type { SqlDb } from "../db/sql";
 import type { Env } from "../env";
 import * as judgeModule from "../judge/judge";
@@ -38,6 +48,14 @@ export type IntakeDeps = {
 // What the item looked like when the pass began, so a failed judgement can put it back.
 type Before = { state: ItemState; path: Path | null; pathReasons: string[] };
 
+type AgreedGoal = { title: string; body: string };
+
+// The goal from the item's latest `chat_goal` event (appended when chat hands the item off).
+async function latestChatGoal(db: SqlDb, itemId: string): Promise<AgreedGoal | null> {
+  const goal = (await listEvents(db, itemId)).filter((e) => e.kind === "chat_goal").at(-1)?.detail;
+  return typeof goal?.title === "string" && typeof goal.body === "string" ? { title: goal.title, body: goal.body } : null;
+}
+
 const IntakeState = Annotation.Root({
   itemId: Annotation<string>(),
   before: Annotation<Before>(),
@@ -49,6 +67,8 @@ const IntakeState = Annotation.Root({
   questions: Annotation<string[]>(),
   // The readiness verdict's one-line summary, for the queued comment.
   summary: Annotation<string>(),
+  // The goal the project owner agreed with Phil in chat (the item's latest `chat_goal`), if any.
+  agreedGoal: Annotation<AgreedGoal | null>(),
   // Set when a step failed and the pass ends early.
   failed: Annotation<boolean>(),
 });
@@ -106,6 +126,7 @@ function buildGraph(deps: IntakeDeps) {
         before: { state: item.state, path: item.path, pathReasons: item.pathReasons },
         openQuestions: item.openQuestions,
         philCommentIds: [...(await philCommentIds(db, itemId))],
+        agreedGoal: await latestChatGoal(db, itemId),
         ticket,
         path: null,
         ready: false,
@@ -135,6 +156,7 @@ function buildGraph(deps: IntakeDeps) {
           await loadProjectContext(project),
           state.path as Path,
           state.openQuestions,
+          state.agreedGoal ?? undefined,
         );
       } catch (err) {
         if (err instanceof JudgeError) return judgeFailed(state, err);

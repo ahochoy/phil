@@ -237,10 +237,11 @@ type GqlIssue = {
   labels?: { nodes: Array<{ name: string }> };
   team?: { id: string } | null;
   project?: { id: string } | null;
+  creator?: { name?: string | null; displayName?: string | null } | null;
   comments?: { nodes: Array<{ id: string; body: string; createdAt: string; user?: { id: string } | null; botActor?: { id: string } | null }> };
 };
 
-const ISSUE_FIELDS = `id identifier title description url state { type } labels { nodes { name } } team { id } project { id }`;
+const ISSUE_FIELDS = `id identifier title description url state { type } labels { nodes { name } } team { id } project { id } creator { name displayName }`;
 const COMMENT_FIELDS = `comments(first: 100) { nodes { id body createdAt user { id } botActor { id } } }`;
 
 function issueId(externalId: string): string {
@@ -305,6 +306,7 @@ export function linearAdapter(
     body: issue.description ?? "",
     labels: (issue.labels?.nodes ?? []).map((l) => l.name),
     state: CLOSED_TYPES.has(issue.state?.type ?? "") ? "closed" : "open",
+    author: issue.creator?.name || issue.creator?.displayName || "unknown",
     comments: (issue.comments?.nodes ?? []).map(toComment),
   });
 

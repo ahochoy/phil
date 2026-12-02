@@ -15,6 +15,9 @@ export type Ticket = {
   body: string;
   labels: string[];
   state: "open" | "closed";
+  // Who opened it, for people to read (the chat's confirm card): GitHub's login, Linear's creator
+  // name. "unknown" when the system doesn't say.
+  author: string;
   comments: TicketComment[];
 };
 

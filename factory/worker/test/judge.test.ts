@@ -51,6 +51,7 @@ function makeTicket(overrides: Partial<Ticket> = {}): Ticket {
     body: "Customers can tick 'gift wrap' on the checkout page.",
     labels: ["phil"],
     state: "open",
+    author: "alice",
     comments: [],
     ...overrides,
   };
@@ -137,6 +138,25 @@ describe("readiness", () => {
     await readiness(deps, makeTicket(), ctx, "full");
     await readiness(deps, makeTicket(), ctx, "full", []);
     for (const prompt of model.prompts) expect(text(prompt[1])).not.toContain("previously asked");
+  });
+
+  test("a goal agreed in chat goes in the human message, before the ticket", async () => {
+    const { deps, model } = fakeDeps([{ args: { ready: true, questions: [], missing: [], summary: "Gift wrap at checkout." } }]);
+    const agreed = { title: "Add gift wrap", body: "Gift wrap at checkout.\n\n## Acceptance criteria\n\n- A tickbox on checkout" };
+    await readiness(deps, makeTicket(), ctx, "full", ["Which page?"], agreed);
+    const [system, user] = model.prompts[0];
+    const human = text(user);
+    expect(human).toContain("Agreed in chat with the project owner:");
+    expect(human).toContain("Add gift wrap");
+    expect(human).toContain("- A tickbox on checkout");
+    expect(human.indexOf("Agreed in chat with the project owner:")).toBeLessThan(human.indexOf("<ticket>"));
+    expect(text(system)).not.toContain("A tickbox on checkout");
+  });
+
+  test("without an agreed goal, nothing about chat is added", async () => {
+    const { deps, model } = fakeDeps([{ args: { ready: true, questions: [], missing: [], summary: "Gift wrap at checkout." } }]);
+    await readiness(deps, makeTicket(), ctx, "full");
+    expect(text(model.prompts[0][1])).not.toContain("Agreed in chat");
   });
 
   test("the readiness prompt never asks about a design's status", () => {

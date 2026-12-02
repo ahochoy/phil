@@ -114,6 +114,7 @@ async function main(): Promise<void> {
       body: c.ticket.body,
       labels: ["phil"],
       state: "open",
+      author: "unknown",
       comments: c.ticket.comments,
     };
     const deps: JudgeDeps = { env, db, project, tag: { item: `eval:${c.id}` } };

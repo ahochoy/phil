@@ -286,6 +286,7 @@ const issueNode = (n: number, extra: Record<string, unknown> = {}) => ({
   labels: { nodes: [{ name: "phil" }] },
   team: { id: TEAM },
   project: { id: PROJECT },
+  creator: { name: "Ada Lovelace", displayName: "ada" },
   ...extra,
 });
 
@@ -360,8 +361,22 @@ describe("linearAdapter", () => {
       body: "Body 1",
       labels: ["phil"],
       state: "open",
+      author: "Ada Lovelace",
       comments: [],
     });
+    expect(call.json!.query).toContain("creator { name displayName }");
+  });
+
+  test("a ticket's author is the creator's name, then display name, then unknown", async () => {
+    const { impl } = makeFetch(() => ({
+      data: {
+        searchIssues: {
+          nodes: [issueNode(1), issueNode(2, { creator: { name: null, displayName: "ada" } }), issueNode(3, { creator: null })],
+        },
+      },
+    }));
+    const tickets = await adapterFor(impl).searchTickets("x", { open: true, limit: 5 });
+    expect(tickets.map((t) => t.author)).toEqual(["Ada Lovelace", "ada", "unknown"]);
   });
 
   test("searchTickets with only a team omits the project filter", async () => {
