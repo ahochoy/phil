@@ -13,6 +13,7 @@ import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 
 const REPO = "/workspace/repo";
 const INACTIVITY_MS = 30 * 60 * 1_000;
+const WATCH_MS = 15 * 1_000; // how often PhilRunner checks that Phil's container is still up
 const ITEM_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const SANDBOX_HOSTS = ["github.com", "codeload.github.com"];
 const CA_PATH = "/etc/cloudflare/certs/cloudflare-containers-ca.crt";
@@ -37,7 +38,7 @@ interface RunRequest {
   acceptance: string[];
   test_cmd: string;
   model: string;
-  runner?: "run" | "handoff"; // handoff: Pi implements in the sandbox, Phil reviews
+  runner?: "run" | "handoff" | "durable"; // durable: the handoff as a checkpointed graph (spike 2)
   pi_model?: string;
 }
 
@@ -56,6 +57,7 @@ export class PhilOutbound extends WorkerEntrypoint<Env, { item: string }> {
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.hostname === "sandbox.internal") return this.#bridge(url.pathname, request);
+    if (url.hostname === "state.internal") return this.#state(url.pathname, request);
     if (isOpenRouter(url)) return forwardToOpenRouter(this.env, request, "phil");
     console.log({ event: "phil.outbound.denied", host: url.hostname });
     return new Response(`${url.hostname} is not allowed\n`, { status: 403 });
@@ -68,18 +70,49 @@ export class PhilOutbound extends WorkerEntrypoint<Env, { item: string }> {
     if (path === "/upload") return Response.json({ results: await sandbox.upload(body.files) });
     if (path === "/download") return Response.json({ results: await sandbox.download(body.paths) });
     if (path === "/clone") return Response.json(await sandbox.clone(body.url));
+    if (path === "/status") return Response.json(await sandbox.status());
+    if (path === "/snapshot") return Response.json(await sandbox.snapshot(body.label));
+    if (path === "/restore") return Response.json(await sandbox.restore());
+    if (path === "/grant") return Response.json({ token: await sandbox.grant() });
+    if (path === "/revoke") return Response.json(await sandbox.revoke());
     return new Response("unknown bridge call\n", { status: 404 });
+  }
+
+  // Phil's run state lives in its Durable Object, not on the container's disk.
+  async #state(path: string, request: Request): Promise<Response> {
+    const phil = this.env.PHIL.getByName(this.ctx.props.item);
+    const body = (await request.json()) as Record<string, any>;
+    if (path === "/load") return Response.json({ b64: await phil.loadState() });
+    if (path === "/save") return Response.json(await phil.saveState(body.b64));
+    if (path === "/done") return Response.json(await phil.markDone(body.ok));
+    return new Response("unknown state call\n", { status: 404 });
   }
 }
 
 // ---- The sandbox's outbound handler: GitHub for the clone, and the model API for a worker agent
-// (Pi) running in the sandbox. The key is added here, so the sandbox never sees it.
-export class SandboxOutbound extends WorkerEntrypoint<Env> {
+// (Pi) running in the sandbox. The key is added here, so the sandbox never sees it. Model calls are
+// narrowed: POST to the chat endpoints only, and only with the token Phil granted for the current
+// round (Pi holds it as its "API key"), so code in the sandbox can't spend outside a round.
+const SANDBOX_MODEL_PATHS = ["/api/v1/messages", "/api/v1/chat/completions"];
+
+export class SandboxOutbound extends WorkerEntrypoint<Env, { item: string }> {
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const host = url.hostname;
     if (SANDBOX_HOSTS.includes(host)) return fetch(request);
-    if (isOpenRouter(url)) return forwardToOpenRouter(this.env, request, "sandbox");
+    if (isOpenRouter(url)) {
+      if (request.method !== "POST" || !SANDBOX_MODEL_PATHS.includes(url.pathname)) {
+        console.log({ event: "sandbox.model.denied", reason: "endpoint", method: request.method, path: url.pathname });
+        return new Response("model endpoint not allowed\n", { status: 403 });
+      }
+      const presented = bearer(request.headers.get("authorization")) ?? request.headers.get("x-api-key") ?? "";
+      const granted = await this.env.CODE_SANDBOX.getByName(this.ctx.props.item).currentToken();
+      if (!granted || presented !== granted) {
+        console.log({ event: "sandbox.model.denied", reason: "no round token" });
+        return new Response("no model access outside a round\n", { status: 403 });
+      }
+      return forwardToOpenRouter(this.env, request, "sandbox");
+    }
     console.log({ event: "sandbox.outbound.denied", host });
     return new Response(`${host} is not allowed\n`, { status: 403 });
   }
@@ -156,14 +189,68 @@ export class CodeSandbox extends DurableObject<Env> {
     return results;
   }
 
+  // How many times this item's sandbox container has started: a change tells Phil its disk was lost.
+  async status(): Promise<{ starts: number; running: boolean; snapshot?: unknown }> {
+    await this.#ensure(); // a dead sandbox restarts here, so its start count shows the loss at once
+    return {
+      starts: this.ctx.storage.kv.get<number>("starts") ?? 0,
+      running: this.#container.running,
+      snapshot: this.ctx.storage.kv.get("snapshot-meta"),
+    };
+  }
+
+  // The repo and Pi's sessions, tarred into this Durable Object's storage (R2 in the product).
+  async snapshot(label: string): Promise<Record<string, unknown>> {
+    const began = Date.now();
+    const tar = await this.exec("tar czf /tmp/snapshot.tgz -C / workspace/repo $(test -d /root/.pi && echo root/.pi)", "/", 120);
+    if (tar.exitCode !== 0) throw new Error(`snapshot failed: ${tar.stderr}`);
+    const bytes = new Uint8Array(await (await this.#files.readFile("/tmp/snapshot.tgz")).arrayBuffer());
+    this.ctx.storage.kv.put("snapshot", bytes);
+    const meta = { label, bytes: bytes.length, ms: Date.now() - began, at: Date.now() };
+    this.ctx.storage.kv.put("snapshot-meta", meta);
+    return meta;
+  }
+
+  async restore(): Promise<Record<string, unknown>> {
+    const began = Date.now();
+    const bytes = this.ctx.storage.kv.get<Uint8Array>("snapshot");
+    if (bytes === undefined) return { restored: false };
+    await this.#ensure();
+    await this.#files.writeFile("/tmp/snapshot.tgz", new Blob([bytes]).stream());
+    const untar = await this.exec("rm -rf /workspace/repo /root/.pi && tar xzf /tmp/snapshot.tgz -C /", "/", 120);
+    if (untar.exitCode !== 0) throw new Error(`restore failed: ${untar.stderr}`);
+    return { restored: true, ...(this.ctx.storage.kv.get("snapshot-meta") as object), ms: Date.now() - began };
+  }
+
+  async grant(): Promise<string> {
+    const token = `round-${crypto.randomUUID()}`;
+    this.ctx.storage.kv.put("round-token", token);
+    return token;
+  }
+
+  async revoke(): Promise<{ revoked: true }> {
+    this.ctx.storage.kv.delete("round-token");
+    return { revoked: true };
+  }
+
+  async currentToken(): Promise<string | undefined> {
+    return this.ctx.storage.kv.get<string>("round-token");
+  }
+
+  async kill(): Promise<void> {
+    if (this.#container.running) await this.#container.destroy();
+  }
+
   async destroy(): Promise<void> {
     if (this.#container.running) await this.#container.destroy();
+    await this.ctx.storage.deleteAll();
   }
 
   async #ensure(): Promise<void> {
     if (this.#container.running) return;
     this.#container.start({ image: this.#container.images.sandbox, instance: "standard-1", enableInternet: false });
-    const outbound = this.#exports.SandboxOutbound({ props: {} });
+    this.ctx.storage.kv.put("starts", (this.ctx.storage.kv.get<number>("starts") ?? 0) + 1);
+    const outbound = this.#exports.SandboxOutbound({ props: { item: this.ctx.id.name ?? "" } });
     await this.#container.interceptAllOutboundHttp(outbound);
     await this.#container.interceptOutboundHttps("*", outbound);
     await this.#container.setInactivityTimeout(INACTIVITY_MS);
@@ -184,6 +271,54 @@ export class PhilRunner extends DurableObject<Env> {
   }
 
   async start(item: string, run: RunRequest): Promise<{ container_start_ms: number }> {
+    const started = Date.now();
+    // Kept so the alarm can relaunch Phil if its container dies before the run is done.
+    this.ctx.storage.kv.put("item", item);
+    this.ctx.storage.kv.put("run", run);
+    this.ctx.storage.kv.put("done", false);
+    this.ctx.storage.kv.put("restarts", []);
+    await this.ctx.storage.setAlarm(Date.now() + WATCH_MS);
+    const containerStartMs = await this.#launch(item, run);
+    this.ctx.storage.kv.put("started", { at: started, containerStartMs });
+    return { container_start_ms: containerStartMs };
+  }
+
+  // The watchdog: Phil's container died (host restart, crash, kill) and the run isn't done.
+  override async alarm(): Promise<void> {
+    const item = this.ctx.storage.kv.get<string>("item");
+    const run = this.ctx.storage.kv.get<RunRequest>("run");
+    if (!item || !run || this.ctx.storage.kv.get("done")) return;
+    if (!this.#container.running) {
+      const ms = await this.#launch(item, run);
+      const restarts = this.ctx.storage.kv.get<object[]>("restarts") ?? [];
+      restarts.push({ at: Date.now(), container_start_ms: ms });
+      this.ctx.storage.kv.put("restarts", restarts);
+      console.log({ event: "phil.restarted", item, count: restarts.length });
+    }
+    await this.ctx.storage.setAlarm(Date.now() + WATCH_MS);
+  }
+
+  async loadState(): Promise<string | null> {
+    return this.ctx.storage.kv.get<string>("checkpoint") ?? null;
+  }
+
+  async saveState(b64: string): Promise<{ bytes: number }> {
+    this.ctx.storage.kv.put("checkpoint", b64);
+    return { bytes: b64.length };
+  }
+
+  async markDone(ok: boolean): Promise<{ done: true }> {
+    this.ctx.storage.kv.put("done", true);
+    this.ctx.storage.kv.put("ok", ok);
+    await this.ctx.storage.deleteAlarm();
+    return { done: true };
+  }
+
+  async kill(): Promise<void> {
+    if (this.#container.running) await this.#container.destroy();
+  }
+
+  async #launch(item: string, run: RunRequest): Promise<number> {
     const started = Date.now();
     if (!this.#container.running) {
       this.#container.start({ image: this.#container.images.phil, instance: "standard-1", enableInternet: false });
@@ -208,26 +343,32 @@ export class PhilRunner extends DurableObject<Env> {
         HOME: "/root",
       },
     });
-    const containerStartMs = Date.now() - started;
-    this.ctx.storage.kv.put("started", { at: started, containerStartMs });
-    return { container_start_ms: containerStartMs };
+    return Date.now() - started;
   }
 
   async status(): Promise<Record<string, unknown>> {
-    if (!this.#container.running) return { state: "not running", started: this.ctx.storage.kv.get("started") };
+    const watch = {
+      started: this.ctx.storage.kv.get("started"),
+      restarts: this.ctx.storage.kv.get("restarts"),
+      done: this.ctx.storage.kv.get("done"),
+      checkpoint_bytes: this.ctx.storage.kv.get<string>("checkpoint")?.length,
+    };
+    if (!this.#container.running) return { state: "not running", ...watch };
     const exit = await this.#read("/tmp/phil/exit");
     const log = (await this.#read("/tmp/phil/out.log")) ?? "";
     return {
       state: exit === undefined ? "running" : "done",
       exit: exit?.trim(),
-      started: this.ctx.storage.kv.get("started"),
+      ...watch,
       result: exit === undefined ? undefined : JSON.parse((await this.#read("/tmp/phil/result.json")) ?? "null"),
       log_tail: log.slice(-3_000),
     };
   }
 
   async destroy(): Promise<void> {
+    await this.ctx.storage.deleteAlarm();
     if (this.#container.running) await this.#container.destroy();
+    await this.ctx.storage.deleteAll();
   }
 
   async #read(path: string): Promise<string | undefined> {
@@ -245,10 +386,19 @@ export default {
     if (!env.SPIKE_TOKEN || request.headers.get("authorization") !== `Bearer ${env.SPIKE_TOKEN}`) {
       return new Response("unauthorized\n", { status: 401 });
     }
-    const match = /^\/items\/([^/]+)(\/run|\/status)?$/.exec(new URL(request.url).pathname);
+    const match = /^\/items\/([^/]+)(\/run|\/status|\/kill\/phil|\/kill\/sandbox)?$/.exec(new URL(request.url).pathname);
     if (match === null || !ITEM_PATTERN.test(match[1])) return new Response("not found\n", { status: 404 });
     const [, item, action] = match;
     const phil = env.PHIL.getByName(item);
+    // Chaos for spike 2: kill one container without touching any Durable Object's storage.
+    if (action === "/kill/phil" && request.method === "POST") {
+      await phil.kill();
+      return new Response(null, { status: 204 });
+    }
+    if (action === "/kill/sandbox" && request.method === "POST") {
+      await env.CODE_SANDBOX.getByName(item).kill();
+      return new Response(null, { status: 204 });
+    }
     if (action === "/run" && request.method === "POST") {
       return Response.json(await phil.start(item, (await request.json()) as RunRequest));
     }
@@ -270,10 +420,15 @@ function isOpenRouter(url: URL): boolean {
 async function forwardToOpenRouter(env: Env, request: Request, from: "phil" | "sandbox"): Promise<Response> {
   const key = await env.OPENROUTER_KEY.get();
   const headers = new Headers(request.headers);
+  headers.delete("x-api-key");
   headers.set("Authorization", `Bearer ${key}`);
   const response = await fetch(new Request(request, { headers }));
   console.log({ event: "model.call", from, path: new URL(request.url).pathname, keyLength: key.length, status: response.status });
   return response;
+}
+
+function bearer(header: string | null): string | undefined {
+  return header?.startsWith("Bearer ") ? header.slice("Bearer ".length) : undefined;
 }
 
 function requireContainer(ctx: DurableObjectState): Container {

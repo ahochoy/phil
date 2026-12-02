@@ -122,8 +122,10 @@ def run_pi(number: int, message: str, *, resume: bool) -> dict:
         raise RuntimeError(f"prompt upload failed: {uploaded['results'][0]['error']}")
     events, err, exit_file = (f"{PI_DIR}/round-{number}.{ext}" for ext in ("jsonl", "err", "exit"))
     flags = "--continue " if resume else ""
+    # A token valid only for this round: the Worker swaps it for the real key, then Phil revokes it.
+    token = bridge("/grant", {})["token"]
     pi = (
-        f"OPENROUTER_API_KEY=added-by-the-worker pi --mode json {flags}"
+        f"OPENROUTER_API_KEY={token} pi --mode json {flags}"
         f"--provider openrouter --model {shlex.quote(os.environ['PI_MODEL'])} \"$(cat {prompt_path})\""
     )
     inner = f"cd {REPO} && {pi} > {events} 2> {err}; echo $? > {exit_file}"
@@ -140,6 +142,7 @@ def run_pi(number: int, message: str, *, resume: bool) -> dict:
             raise TimeoutError(f"pi round {number} ran past {ROUND_TIMEOUT_S}s")
         time.sleep(3)
     wall_s = round(time.monotonic() - began, 1)
+    bridge("/revoke", {})
     raw = bridge("/download", {"paths": [events, err]})["results"]
     jsonl = base64.b64decode(raw[0].get("b64", "")).decode(errors="replace")
     stderr = base64.b64decode(raw[1].get("b64", "")).decode(errors="replace")
@@ -155,12 +158,15 @@ def summarize(jsonl: str) -> dict:
     first_usage = None
     stops: dict[str, int] = {}
     last_error = None
+    session_id = None
     for line in jsonl.splitlines():
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
             continue
         kinds[event.get("type", "?")] = kinds.get(event.get("type", "?"), 0) + 1
+        if event.get("type") == "session":
+            session_id = event.get("id")
         message = event.get("message") or {}
         if event.get("type") == "message_end" and message.get("role") == "assistant":
             # Pi exits 0 even when every model call failed: the outcome is in stopReason.
@@ -182,6 +188,7 @@ def summarize(jsonl: str) -> dict:
         "events": kinds,
         "tool_calls": kinds.get("tool_execution_start", 0),
         "usage": {key: round(value, 6) for key, value in usage.items()},
+        "session_id": session_id,
         "stop_reasons": stops,
         "last_error": last_error,
         "usage_shape": first_usage,

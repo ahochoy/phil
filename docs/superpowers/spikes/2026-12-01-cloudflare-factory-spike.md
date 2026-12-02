@@ -109,7 +109,57 @@ For comparison, Phil's own quick implementer did round 1 of the same task in spi
 
 ### Still open for the product
 
-- Recovery when the sandbox restarts mid-run: back up Pi's session file, and resume, or restart from the brief (spike 2).
+- Recovery when the sandbox restarts mid-run: back up Pi's session file, and resume, or restart from the brief (spike 2, below).
 - Per-item spend limits in the outbound handler.
 - Capture of the agent transcript (Pi's JSON events) as a run artifact for review and evals.
 - A second external agent, such as Claude Code or Codex, to prove the adapter stays thin.
+
+## Spike 2: surviving container loss
+
+Date: 2026-12-01. Status: **concluded, both kinds of loss recover.** The question: if Phil's container or the sandbox dies mid-run (a host restart, a crash, a kill), does the run carry on from where it was, with no state held only on a container's disk?
+
+### What was built
+
+- **`phil_spike/durable.py`**, selected by `runner: "durable"`: the 1b handoff as a LangGraph graph (setup, pi, review, commit) with **a checkpointer whose state lives in PhilRunner's Durable Object**. It subclasses `InMemorySaver` and writes its whole state to `http://state.internal/save` after every `put` and `put_writes`. The Worker's outbound handler routes that host to the item's PhilRunner, which stores it.
+- **The watchdog:** PhilRunner keeps the run request in its storage and sets an alarm every 15 s. If Phil's container isn't running and the run isn't marked done, the alarm relaunches it. The relaunched process finds a checkpoint for its thread (the item) and resumes the graph.
+- **Sandbox snapshots:** after the clone and after each review, CodeSandbox tars `/workspace/repo` and `/root/.pi` (Pi's sessions) into its own storage. CodeSandbox counts container starts. A changed count tells Phil the sandbox's disk was lost, so Phil restores the last snapshot and relaunches the current Pi round, with `--continue` after round 1.
+- **Every node can be re-entered after a crash.** It checks what already happened first: whether Pi's exit file exists, whether Pi is still running, whether the commit is already there.
+- **Chaos routes** (`POST /items/:item/kill/phil` and `/kill/sandbox`) destroy one container without touching any storage. The driver kills Phil's container just after Pi's round 1 starts, and the sandbox just after round 2 starts.
+- **Model access from the sandbox is narrowed,** following the security review of 1b:
+  - only POST to `/api/v1/messages` or `/api/v1/chat/completions`
+  - only with a per-round token Phil grants just before Pi starts and revokes when the round ends
+  - Pi holds that token as its "API key", and the Worker swaps it for the real key
+
+### Results (deployed run `chaos-1`)
+
+| Event | What happened |
+|---|---|
+| Phil killed 0.4 s into Pi's round 1 | **Pi kept working in the sandbox,** unaffected. The alarm relaunched Phil about 13 s later (the container started in 173 ms, since the image was warm), and it logged "resuming from checkpoint". Pi's round had already finished, so Phil read its result (0 launches in that process), then reviewed and approved it |
+| Sandbox killed 0.5 s into Pi's round 2 | Phil saw the start count go from 1 to 2, restored the "after round 1" snapshot (18 KB, 112 ms), and relaunched round 2. **Pi continued the same session** (`01a23596…` in both rounds), which confirms that `--continue` resumes when the session files are restored |
+| Outcome | Both checks passed, and the commit has both lines. 70 s end to end, including both recoveries |
+| Checkpoint writes | 32 saves, median 39 ms. The whole state grew to 127 KB (base64) by the end |
+| Pi | Round 1 $0.0127, round 2 $0.0137, both through per-round tokens |
+
+Phil's round-2 review asked for changes, rightly: the scripted follow-up ("add Reviewed by Phil") breaks the ticket's own acceptance criterion "No other file changes". The spike ends after round 2 regardless. In the product, this is the case where Phil should say the feedback and the ticket conflict, not loop.
+
+### Findings
+
+1. **A Durable Object is a sufficient home for run state.** Checkpoints, the run request, the restart log and the done flag all survive the container. The alarm makes a good watchdog: no external scheduler is needed, and Workflows isn't needed for this.
+2. **The worker keeps going when Phil dies.** The agent's process belongs to the sandbox, not to Phil, so losing the orchestrator costs only the time to restart it. That is a real advantage of option A with a detached launch.
+3. **Sandbox loss costs the current round, not the run.** Restoring a snapshot taken after each review, then relaunching with `--continue`, put Pi back in the same conversation. The work Pi had done in the killed round is lost and redone. Finer snapshots, or the Sandbox SDK's backups, could shrink that loss.
+4. **Re-entrant nodes are the price.** Each node must work out what already happened before acting. The spike found two bugs of exactly this kind before deploying:
+   - `pgrep` matched its own shell, so Pi always looked like it was running
+   - after a restart, a fresh, empty sandbox would have looked like "Pi absent" and relaunched without a restore
+
+   The fix for the second was to count starts when the status is read. The product needs these cases as tests.
+5. **The spike's saver writes its whole state on every change,** and the state grows with the run (127 KB after one short ticket). The product needs a saver that writes one row per checkpoint and per write to the Durable Object's SQLite (or D1), and a typed serializer instead of pickle. The pickle is safe here only because Phil's container is the only writer of its Durable Object's checkpoint.
+6. **Phil's local telemetry does not survive a restart.** The resumed process only had its own model calls in `phil.db`. In the product, telemetry must go to durable storage too, through the same state channel or a log pipeline.
+7. **The model-access narrowing worked for Pi,** with no extra setup beyond the token. A denial outside a round wasn't tested directly. A separate OpenRouter key with a low credit limit for sandbox traffic would cap the damage further.
+
+### Still open for the product
+
+- A row-level checkpointer on the Durable Object's SQLite, with a typed serializer.
+- Snapshots to R2 (or the Sandbox SDK's backups) for real repos, plus a size limit. Durable Object storage was fine for 18 KB.
+- What happens when the review asks for changes the ticket contradicts: Phil should stop and comment, not loop.
+- A test that model calls are refused outside a round, and per-item spend limits.
+- A graceful SIGTERM path. The spike tested the harder case of an abrupt destroy, but a host restart gives 15 minutes, which could be used to snapshot and checkpoint before exit.
