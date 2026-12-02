@@ -36,6 +36,15 @@ async function webhook(
   return new Request("https://factory.test/webhooks/linear", { method: "POST", headers, body });
 }
 
+const RESOLVED = {
+  teamId: TEAM,
+  projectId: PROJECT as string | undefined,
+  identifier: "ENG-123",
+  url: "https://linear.app/acme/issue/ENG-123/crash-on-empty-input",
+  title: "Crash on empty input",
+};
+const resolver = (override: Partial<typeof RESOLVED> = {}) => async () => ({ ...RESOLVED, ...override });
+
 describe("parseLinearWebhook", () => {
   test("a bad Linear-Signature throws BadSignatureError", async () => {
     const request = await webhook(issueClosed, { signature: await sign("something else") });
@@ -64,8 +73,8 @@ describe("parseLinearWebhook", () => {
     await expect(parseLinearWebhook(request, SECRET, APP_USER)).rejects.toBeInstanceOf(BadSignatureError);
   });
 
-  test("Comment create with @phil is a mention", async () => {
-    const event = await parseLinearWebhook(await webhook(commentMention), SECRET, APP_USER);
+  test("Comment create with @phil is a mention (issue resolved through resolveIssue)", async () => {
+    const event = await parseLinearWebhook(await webhook(commentMention), SECRET, APP_USER, resolver());
     expect(event).toEqual({
       deliveryId: "delivery-1",
       kind: "mention",
@@ -83,20 +92,65 @@ describe("parseLinearWebhook", () => {
   });
 
   test("a mention of the app user by id in bodyData is a mention", async () => {
-    const event = await parseLinearWebhook(await webhook(commentMentionById), SECRET, APP_USER);
+    const event = await parseLinearWebhook(await webhook(commentMentionById), SECRET, APP_USER, resolver());
     expect(event?.kind).toBe("mention");
   });
 
   test("a comment without a mention is commented, and source.ref falls back to the team", async () => {
-    const event = await parseLinearWebhook(await webhook(commentPlain), SECRET, APP_USER);
+    const event = await parseLinearWebhook(await webhook(commentPlain), SECRET, APP_USER, resolver({ projectId: undefined }));
     expect(event?.kind).toBe("commented");
     expect(event?.source).toEqual({ kind: "linear", ref: TEAM, parentRef: TEAM });
   });
 
   test("a comment by the app user has isPhil true, even when it contains @phil", async () => {
-    const event = await parseLinearWebhook(await webhook(commentByApp), SECRET, APP_USER);
+    const event = await parseLinearWebhook(await webhook(commentByApp), SECRET, APP_USER, resolver());
     expect(event?.actor).toEqual({ id: APP_USER, isBot: true, isPhil: true });
     expect(event?.kind).toBe("mention");
+  });
+
+  test("a comment whose data.userId is the app user is isPhil even if actor.id differs", async () => {
+    const payload = { ...commentByApp, actor: { id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", type: "user" } };
+    const event = await parseLinearWebhook(await webhook(payload), SECRET, APP_USER, resolver());
+    expect(event?.actor.isPhil).toBe(true);
+  });
+
+  test("an empty appUserId is a configuration error, never isPhil false", async () => {
+    await expect(parseLinearWebhook(await webhook(commentPlain), SECRET, "", resolver())).rejects.toThrow("LINEAR_APP_USER_ID is not configured");
+  });
+
+  test("a Comment with no issue fields and no resolver returns null", async () => {
+    expect(await parseLinearWebhook(await webhook(commentMention), SECRET, APP_USER)).toBeNull();
+  });
+
+  test("a resolver that returns null makes the Comment return null", async () => {
+    expect(await parseLinearWebhook(await webhook(commentMention), SECRET, APP_USER, async () => null)).toBeNull();
+  });
+
+  test("the resolver receives the Comment's issueId, and is not called for a non-UUID issueId", async () => {
+    const seen: string[] = [];
+    await parseLinearWebhook(await webhook(commentMention), SECRET, APP_USER, async (id) => (seen.push(id), RESOLVED));
+    expect(seen).toEqual([ISSUE]);
+
+    const bad = { ...commentMention, data: { ...commentMention.data, issueId: "ENG-123\"} evil" } };
+    const spy: string[] = [];
+    const event = await parseLinearWebhook(await webhook(bad), SECRET, APP_USER, async (id) => (spy.push(id), RESOLVED));
+    expect(event).toBeNull();
+    expect(spy).toEqual([]);
+  });
+
+  test("when the payload carries the issue fields, they are used and the resolver is not called", async () => {
+    const full = {
+      ...commentMention,
+      data: {
+        ...commentMention.data,
+        issue: { id: ISSUE, title: "From payload", identifier: "ENG-9", url: "https://linear.app/acme/issue/ENG-9", teamId: TEAM, projectId: null },
+      },
+    };
+    const event = await parseLinearWebhook(await webhook(full), SECRET, APP_USER, async () => {
+      throw new Error("resolver must not be called");
+    });
+    expect(event?.ticket).toEqual({ externalId: ISSUE, externalKey: "ENG-9", url: "https://linear.app/acme/issue/ENG-9", title: "From payload" });
+    expect(event?.source).toEqual({ kind: "linear", ref: TEAM, parentRef: TEAM });
   });
 
   test("IssueLabel added phil is labeled", async () => {
@@ -106,9 +160,42 @@ describe("parseLinearWebhook", () => {
     expect(event?.source.ref).toBe(PROJECT);
   });
 
-  test("removing a label is unlabeled (its name is not in the payload)", async () => {
+  test("removing phil is unlabeled with label phil", async () => {
     const event = await parseLinearWebhook(await webhook(issueLabelRemoved), SECRET, APP_USER);
     expect(event?.kind).toBe("unlabeled");
+    expect(event?.label).toBe("phil");
+  });
+
+  test("removing another label while phil remains returns null", async () => {
+    const PHIL_ID = "66666666-6666-4666-8666-666666666666";
+    const BUG_ID = "77777777-7777-4777-8777-777777777777";
+    const payload = {
+      ...issueLabelAdded,
+      data: { ...issueLabelAdded.data, labelIds: [PHIL_ID], labels: [{ id: PHIL_ID, name: "phil" }] },
+      updatedFrom: { labelIds: [PHIL_ID, BUG_ID] },
+    };
+    expect(await parseLinearWebhook(await webhook(payload), SECRET, APP_USER)).toBeNull();
+  });
+
+  test("a closing update that also adds a label is closed", async () => {
+    const PHIL_ID = "66666666-6666-4666-8666-666666666666";
+    const payload = {
+      ...issueClosed,
+      data: { ...issueClosed.data, labelIds: [PHIL_ID], labels: [{ id: PHIL_ID, name: "phil" }] },
+      updatedFrom: { ...issueClosed.updatedFrom, labelIds: [] },
+    };
+    expect((await parseLinearWebhook(await webhook(payload), SECRET, APP_USER))?.kind).toBe("closed");
+  });
+
+  test("a reopening update that removes phil is reopened", async () => {
+    const PHIL_ID = "66666666-6666-4666-8666-666666666666";
+    const payload = { ...issueReopened, updatedFrom: { ...issueReopened.updatedFrom, labelIds: [PHIL_ID] } };
+    expect((await parseLinearWebhook(await webhook(payload), SECRET, APP_USER))?.kind).toBe("reopened");
+  });
+
+  test("labeled outranks edited when both change", async () => {
+    const payload = { ...issueLabelAdded, updatedFrom: { ...issueLabelAdded.updatedFrom, description: "old" } };
+    expect((await parseLinearWebhook(await webhook(payload), SECRET, APP_USER))?.kind).toBe("labeled");
   });
 
   test("adding a label other than phil returns null", async () => {
@@ -179,7 +266,9 @@ function makeFetch(handler: (call: Call) => unknown | undefined = () => undefine
   return { calls, impl };
 }
 
-const gqlCalls = (calls: Call[]) => calls.filter((c) => c.url.pathname === "/graphql");
+const SCOPE_QUERY_MARK = "issue(id: $id) { team { id } project { id } }";
+const IN_SCOPE = { data: { issue: { team: { id: TEAM }, project: { id: PROJECT } } } };
+const gqlCalls =(calls: Call[]) => calls.filter((c) => c.url.pathname === "/graphql");
 const issueNode = (n: number, extra: Record<string, unknown> = {}) => ({
   id: `00000000-0000-4000-8000-00000000000${n}`,
   identifier: `ENG-${n}`,
@@ -232,10 +321,12 @@ describe("linearAdapter", () => {
     linearAdapter(fakeEnv(), "lin_oauth_fake", scope, impl);
 
   test("postComment sends commentCreate with variables and returns the id", async () => {
-    const { calls, impl } = makeFetch(() => ({ data: { commentCreate: { success: true, comment: { id: "comment-1" } } } }));
+    const { calls, impl } = makeFetch((c) =>
+      c.json!.query.includes(SCOPE_QUERY_MARK) ? IN_SCOPE : { data: { commentCreate: { success: true, comment: { id: "comment-1" } } } },
+    );
     const result = await adapterFor(impl).postComment(ISSUE, "hello \"world\" }");
     expect(result).toEqual({ id: "comment-1" });
-    const call = gqlCalls(calls)[0];
+    const call = gqlCalls(calls).find((c) => c.json!.query.startsWith("mutation"))!;
     expect(call.url.origin).toBe("https://api.linear.app");
     expect(call.headers.get("authorization")).toBe("Bearer lin_oauth_fake");
     expect(call.json!.query).toContain("commentCreate");
@@ -340,6 +431,7 @@ describe("linearAdapter", () => {
   test("addLabel and removeLabel use issueAddLabel and issueRemoveLabel", async () => {
     const { calls, impl } = makeFetch((c) => {
       const q = c.json!.query;
+      if (q.includes(SCOPE_QUERY_MARK)) return IN_SCOPE;
       if (q.includes("labels(filter")) return { data: { team: { labels: { nodes: [{ id: "label-old", name: "phil" }] } } } };
       return { data: { ok: { success: true } } };
     });
@@ -353,9 +445,31 @@ describe("linearAdapter", () => {
   });
 
   test("removeLabel on a label that does not exist does nothing", async () => {
-    const { calls, impl } = makeFetch(() => ({ data: { team: { labels: { nodes: [] } } } }));
+    const { calls, impl } = makeFetch((c) => (c.json!.query.includes(SCOPE_QUERY_MARK) ? IN_SCOPE : { data: { team: { labels: { nodes: [] } } } }));
     await expect(adapterFor(impl).removeLabel(ISSUE, "phil")).resolves.toBeUndefined();
-    expect(gqlCalls(calls)).toHaveLength(1);
+    expect(gqlCalls(calls).filter((c) => c.json!.query.startsWith("mutation"))).toHaveLength(0);
+  });
+
+  test("writes to an out-of-scope issue throw and send no mutation", async () => {
+    const wrongTeam = { data: { issue: { team: { id: OTHER_TEAM }, project: { id: PROJECT } } } };
+    const wrongProject = { data: { issue: { team: { id: TEAM }, project: { id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd" } } } };
+    const notFound = { data: { issue: null } };
+    for (const response of [wrongTeam, wrongProject, notFound]) {
+      const { calls, impl } = makeFetch((c) => (c.json!.query.includes(SCOPE_QUERY_MARK) ? response : { data: { team: { labels: { nodes: [{ id: "l", name: "phil" }] } } } }));
+      const adapter = adapterFor(impl);
+      await expect(adapter.postComment(ISSUE, "x")).rejects.toThrow("issue out of scope");
+      await expect(adapter.addLabel(ISSUE, "phil")).rejects.toThrow("issue out of scope");
+      await expect(adapter.removeLabel(ISSUE, "phil")).rejects.toThrow("issue out of scope");
+      expect(gqlCalls(calls).filter((c) => c.json!.query.startsWith("mutation"))).toHaveLength(0);
+    }
+  });
+
+  test("the scope check passes ids as variables", async () => {
+    const { calls, impl } = makeFetch((c) => (c.json!.query.includes(SCOPE_QUERY_MARK) ? IN_SCOPE : { data: { commentCreate: { comment: { id: "c" } } } }));
+    await adapterFor(impl).postComment(ISSUE, "x");
+    const check = gqlCalls(calls)[0];
+    expect(check.json!.query).not.toContain(ISSUE);
+    expect(check.json!.variables).toEqual({ id: ISSUE });
   });
 
   test("a non-UUID externalId throws before any fetch", async () => {

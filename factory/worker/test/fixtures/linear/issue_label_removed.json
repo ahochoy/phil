@@ -1,4 +1,5 @@
 {
+  "_fixture": "synthetic: shape assumed, verify against a real delivery",
   "action": "update",
   "type": "Issue",
   "actor": { "id": "55555555-5555-4555-8555-555555555555", "type": "user", "name": "Dana Dev", "email": "dana@example.com", "url": "https://linear.app/acme/profiles/dana" },

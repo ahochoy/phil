@@ -78,11 +78,20 @@ function bodyDataMentions(bodyData: unknown, userId: string): boolean {
   return mentionsUser(bodyData, userId);
 }
 
+/** Looks up an issue's team, project and display fields; used when a Comment webhook lacks them. */
+export type ResolveIssue = (issueId: string) => Promise<{ teamId: string; projectId?: string; identifier: string; url: string; title: string } | null>;
+
 /**
  * Verifies and maps a Linear webhook to a TicketEvent. Returns null for events Phil does not act on.
  * Throws BadSignatureError on a bad or missing signature, a stale timestamp, or a missing delivery id.
  */
-export async function parseLinearWebhook(request: Request, secret: string, appUserId: string): Promise<TicketEvent | null> {
+export async function parseLinearWebhook(
+  request: Request,
+  secret: string,
+  appUserId: string,
+  resolveIssue?: ResolveIssue,
+): Promise<TicketEvent | null> {
+  if (!appUserId) throw new Error("LINEAR_APP_USER_ID is not configured");
   const raw = await request.arrayBuffer();
   if (!(await verifySignature(raw, request.headers.get("Linear-Signature"), secret))) throw new BadSignatureError();
 
@@ -98,25 +107,38 @@ export async function parseLinearWebhook(request: Request, secret: string, appUs
   const actor = {
     id: payload.actor?.id ?? "",
     isBot: actorType !== undefined && actorType !== "user",
-    isPhil: Boolean(appUserId) && payload.actor?.id === appUserId,
+    // For comments, data.userId also identifies the author, so Phil's own comments are caught even if actor is odd.
+    isPhil: payload.actor?.id === appUserId || (payload.type === "Comment" && payload.data?.userId === appUserId),
   };
   const data = payload.data;
   if (!data) return null;
 
   if (payload.type === "Comment" && payload.action === "create") {
+    // Linear's documented Comment payload has only id, body, issueId and userId, so the issue usually needs resolving.
     const issue = (data.issue ?? {}) as { id?: string; title?: string; identifier?: string; url?: string; teamId?: string; team?: { id?: string }; projectId?: string | null; project?: { id?: string } | null };
-    const issueId = String(data.issueId ?? issue.id ?? "");
-    const teamId = issue.teamId ?? issue.team?.id;
-    if (!issueId || !teamId) return null;
-    const projectId = issue.projectId ?? issue.project?.id ?? null;
-    const identifier = issue.identifier ?? /\/issue\/([A-Za-z0-9]+-\d+)/.exec(payload.url ?? "")?.[1] ?? "";
+    const issueId = typeof data.issueId === "string" ? data.issueId : (issue.id ?? "");
+    if (!UUID.test(issueId)) return null;
+    let teamId = issue.teamId ?? issue.team?.id;
+    let projectId: string | null | undefined = issue.projectId ?? issue.project?.id ?? null;
+    let identifier = issue.identifier;
+    let url = issue.url;
+    let title = issue.title;
+    if (!teamId || identifier === undefined || url === undefined || title === undefined) {
+      const resolved = resolveIssue ? await resolveIssue(issueId) : null;
+      if (!resolved) return null;
+      teamId = resolved.teamId;
+      projectId = resolved.projectId ?? null;
+      identifier = resolved.identifier;
+      url = resolved.url;
+      title = resolved.title;
+    }
     const body = typeof data.body === "string" ? data.body : "";
     const mentioned = isMention(body, ["phil"]) || bodyDataMentions(data.bodyData, appUserId);
     return {
       deliveryId,
       kind: mentioned ? "mention" : "commented",
       source: { kind: "linear", ref: projectId ?? teamId, parentRef: teamId },
-      ticket: { externalId: issueId, externalKey: identifier, url: issue.url ?? payload.url ?? "", title: issue.title ?? "" },
+      ticket: { externalId: issueId, externalKey: identifier, url, title },
       actor,
       commentId: String(data.id ?? ""),
       commentBody: body,
@@ -136,28 +158,26 @@ export async function parseLinearWebhook(request: Request, secret: string, appUs
       actor,
     };
 
-    if (Array.isArray(from.labelIds)) {
-      const before = new Set(from.labelIds as string[]);
-      const now = new Set(issue.labelIds ?? []);
-      const names = new Map((issue.labels ?? []).map((l) => [l.id, l.name]));
-      const added = [...now].filter((id) => !before.has(id));
-      const removed = [...before].filter((id) => !now.has(id));
-      const priorNames = new Map(((from.labels as WebhookLabel[] | undefined) ?? []).map((l) => [l.id, l.name]));
-      const addedPhil = added.some((id) => names.get(id)?.toLowerCase() === "phil");
-      const removedPhil = removed.some((id) => priorNames.get(id)?.toLowerCase() === "phil");
-      if (addedPhil) return { ...base, kind: "labeled", label: "phil" };
-      if (removedPhil) return { ...base, kind: "unlabeled", label: "phil" };
-      // Linear's updatedFrom carries only label ids, so a removed label's name is unknown: report it without a name.
-      if (removed.length > 0) return { ...base, kind: "unlabeled" };
-      if (added.length > 0) return null;
-    }
-
+    // Priority when one update changes several things: closed/reopened > labeled/unlabeled (phil only) > edited.
     if ("stateId" in from) {
       const nowClosed = CLOSED_TYPES.has(issue.state?.type ?? "");
       const fromState = from.state as WebhookState;
       const wasClosed = fromState?.type ? CLOSED_TYPES.has(fromState.type) : Boolean(from.completedAt) || Boolean(from.canceledAt);
       if (nowClosed && !wasClosed) return { ...base, kind: "closed" };
       if (!nowClosed && wasClosed) return { ...base, kind: "reopened" };
+    }
+
+    if (Array.isArray(from.labelIds)) {
+      const before = new Set(from.labelIds as string[]);
+      const now = new Set(issue.labelIds ?? []);
+      const nameOf = new Map((issue.labels ?? []).map((l) => [l.id, l.name?.toLowerCase()]));
+      const philNow = [...now].some((id) => nameOf.get(id) === "phil");
+      const addedPhil = [...now].some((id) => !before.has(id) && nameOf.get(id) === "phil");
+      // updatedFrom has label ids only, so a removed label's name is unknown. Removing phil is inferred: some label
+      // left and phil is no longer present. Removing any other label while phil remains is not an unlabel.
+      const removedSome = [...before].some((id) => !now.has(id));
+      if (addedPhil) return { ...base, kind: "labeled", label: "phil" };
+      if (removedSome && !philNow) return { ...base, kind: "unlabeled", label: "phil" };
     }
 
     if ("description" in from) return { ...base, kind: "edited" };
@@ -253,6 +273,16 @@ export function linearAdapter(
     ...extra,
   });
 
+  /** The token is workspace-wide, so every write first confirms the issue belongs to this team/project. */
+  async function assertInScope(externalId: string): Promise<void> {
+    const data = await gql<{ issue: GqlIssue | null }>(
+      `query($id: String!) { issue(id: $id) { team { id } project { id } } }`,
+      { id: externalId },
+      "scope check",
+    );
+    if (!data.issue || !inScope(data.issue)) throw new Error("issue out of scope");
+  }
+
   const toComment = (c: NonNullable<GqlIssue["comments"]>["nodes"][number]): TicketComment => ({
     id: c.id,
     author: { id: c.user?.id ?? c.botActor?.id ?? "", isBot: !c.user },
@@ -331,6 +361,7 @@ export function linearAdapter(
 
     async postComment(id, body) {
       const externalId = issueId(id);
+      await assertInScope(externalId);
       const data = await gql<{ commentCreate: { comment: { id: string } } }>(
         `mutation($input: CommentCreateInput!) { commentCreate(input: $input) { success comment { id } } }`,
         { input: { issueId: externalId, body } },
@@ -341,12 +372,14 @@ export function linearAdapter(
 
     async addLabel(id, label) {
       const externalId = issueId(id);
+      await assertInScope(externalId);
       const lid = (await labelId(label, true))!;
       await gql(`mutation($id: String!, $labelId: String!) { issueAddLabel(id: $id, labelId: $labelId) { success } }`, { id: externalId, labelId: lid }, "add label");
     },
 
     async removeLabel(id, label) {
       const externalId = issueId(id);
+      await assertInScope(externalId);
       const lid = await labelId(label, false);
       if (!lid) return; // label does not exist, so it is already gone
       await gql(`mutation($id: String!, $labelId: String!) { issueRemoveLabel(id: $id, labelId: $labelId) { success } }`, { id: externalId, labelId: lid }, "remove label");
