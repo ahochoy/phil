@@ -261,6 +261,45 @@ describe("handleOutbound: git push", () => {
     );
     expect(upload.status).toBe(200);
   });
+
+  test("a command list past 64 KiB is refused even when it arrives in one chunk", async () => {
+    const body = pkt("shallow " + B40).repeat(1400) + pushBody([`${Z40} ${A40} refs/heads/phil/run-1`]);
+    const bytes = new TextEncoder().encode(body);
+    const oneChunk = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes);
+        controller.close();
+      },
+    });
+    const { response, forwarded } = await push(oneChunk);
+    expect(response.status).toBe(403);
+    expect(forwarded).toHaveLength(0);
+  });
+
+  test("an invalid gzip push body is a clean 400", async () => {
+    const { response, forwarded } = await push("definitely not gzip", {}, { "content-encoding": "gzip" });
+    expect(response.status).toBe(400);
+    expect(forwarded).toHaveLength(0);
+    await expectNoSecrets(response);
+  });
+
+  test("a gzip push that inflates past the cap is aborted, not forwarded whole", async () => {
+    const head = new TextEncoder().encode(pushBody([`${Z40} ${A40} refs/heads/phil/run-1`]));
+    const mib = new Uint8Array(1024 * 1024);
+    let sent = 0;
+    const plain = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent === 0) controller.enqueue(head);
+        else if (sent <= 65) controller.enqueue(mib);
+        else controller.close();
+        sent++;
+      },
+    });
+    const { response, forwarded } = await push(plain.pipeThrough(new CompressionStream("gzip")), {}, { "content-encoding": "gzip" });
+    expect(response.status).toBe(502);
+    expect(forwarded).toHaveLength(0);
+    await expectNoSecrets(response);
+  });
 });
 
 describe("handleOutbound: registries", () => {
@@ -533,6 +572,49 @@ describe("handleOutbound: model calls", () => {
       await response.text().catch(() => {});
       await settle();
       expect(recorded).toEqual([{ model: "openai/gpt-x", inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0.1 }]);
+    }
+  });
+
+  test("prototype keys as model names are priced with the fallback, not NaN", async () => {
+    for (const model of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
+      const { impl } = makeFetch(() => Response.json({ usage: { prompt_tokens: 1_000_000, completion_tokens: 0 } }));
+      const { ctx, recorded, settle } = makeCtx();
+      await (await handleOutbound(modelRequest(chatUrl, { model }), ctx, fakeEnv(), impl)).text();
+      await settle();
+      expect(recorded, model).toHaveLength(1);
+      expect(Number.isFinite(recorded[0].costUsd), model).toBe(true);
+      expect(recorded[0].costUsd, model).toBeCloseTo(15, 9);
+    }
+  });
+
+  test("a reported cost that is not a finite number >= 0 falls back to the estimate", async () => {
+    // Raw JSON so 1e400 parses to Infinity.
+    for (const cost of ["-1", '"0.5"', "null", '{"x":1}', '"NaN"', "1e400"]) {
+      const { impl } = makeFetch(() => new Response(`{"usage":{"prompt_tokens":1000000,"completion_tokens":0,"cost":${cost}}}`));
+      const { ctx, recorded, settle } = makeCtx();
+      await (await handleOutbound(modelRequest(chatUrl, { model: "someone/new-model" }), ctx, fakeEnv(), impl)).text();
+      await settle();
+      expect(recorded, cost).toHaveLength(1);
+      expect(recorded[0].costUsd, cost).toBeCloseTo(15, 9);
+    }
+  });
+
+  test("OpenRouter routing fields are removed so the billed model is the recorded one", async () => {
+    const { forwarded, impl } = makeFetch(() => Response.json({ usage: { prompt_tokens: 1, completion_tokens: 1, cost: 0.001 } }));
+    const request = modelRequest(chatUrl, { model: "openai/gpt-x", models: ["anthropic/claude-opus-x"], route: "fallback", provider: { allow_fallbacks: true } });
+    await (await handleOutbound(request, makeCtx().ctx, fakeEnv(), impl)).text();
+    const sent = JSON.parse(forwarded[0].body);
+    expect(sent.models).toBeUndefined();
+    expect(sent.route).toBeUndefined();
+    expect(sent.model).toBe("openai/gpt-x");
+  });
+
+  test("a model request without a model name is refused", async () => {
+    for (const body of [{}, { model: "" }, { model: 5 }, { model: ["a"] }]) {
+      const { forwarded, impl } = makeFetch();
+      const response = await handleOutbound(modelRequest(chatUrl, body), makeCtx().ctx, fakeEnv(), impl);
+      expect(response.status, JSON.stringify(body)).toBe(400);
+      expect(forwarded).toHaveLength(0);
     }
   });
 

@@ -83,11 +83,17 @@ async function gitCall(request: Request, url: URL, ctx: OutboundCtx, env: Env, f
     if (endpoint === "git-receive-pack") {
       if (request.method !== "POST" || !body) return text("push refused\n", 403);
       const encoding = (headers.get("content-encoding") ?? "identity").toLowerCase();
-      if (encoding === "gzip") body = body.pipeThrough(new DecompressionStream("gzip"));
+      if (encoding === "gzip") body = body.pipeThrough(new DecompressionStream("gzip")).pipeThrough(byteCap(MAX_INFLATED_PUSH_BYTES));
       else if (encoding !== "identity") return text("push refused\n", 403);
       headers.delete("content-encoding");
       headers.delete("content-length");
-      const checked = await checkPush(body, ctx.pushBranch);
+      let checked: ReadableStream<Uint8Array> | null;
+      try {
+        checked = await checkPush(body, ctx.pushBranch);
+      } catch (cause) {
+        console.log({ event: "sandbox.git.push_unreadable", run: ctx.runId, error: errorName(cause) });
+        return text("push body could not be read\n", 400);
+      }
       if (!checked) {
         console.log({ event: "sandbox.git.push_denied", run: ctx.runId });
         return text(`push refused: only creating refs/heads/${ctx.pushBranch} is allowed\n`, 403);
@@ -104,8 +110,29 @@ async function gitCall(request: Request, url: URL, ctx: OutboundCtx, env: Env, f
     return text("could not get a GitHub token for this repo\n", 502);
   }
   headers.set("Authorization", `Basic ${btoa(`x-access-token:${token}`)}`);
-  // Manual redirects, so the token is never replayed to wherever a redirect points.
-  return fetchImpl(new Request(url, { method: request.method, headers, body, redirect: "manual" }));
+  try {
+    // Manual redirects, so the token is never replayed to wherever a redirect points.
+    return await fetchImpl(new Request(url, { method: request.method, headers, body, redirect: "manual" }));
+  } catch (cause) {
+    // E.g. a push body that failed part way (bad gzip, over the inflate cap).
+    console.error({ event: "sandbox.git.failed", run: ctx.runId, error: errorName(cause) });
+    return text("git request failed\n", 502);
+  }
+}
+
+// Decompressed size cap for a gzip push body; a body that inflates past it is aborted.
+const MAX_INFLATED_PUSH_BYTES = 64 * 1024 * 1024;
+
+/** Passes bytes through until `max` have gone by, then errors the stream. */
+function byteCap(max: number): TransformStream<Uint8Array, Uint8Array> {
+  let seen = 0;
+  return new TransformStream({
+    transform(chunk, controller) {
+      seen += chunk.byteLength;
+      if (seen > max) controller.error(new RangeError("push body too large"));
+      else controller.enqueue(chunk);
+    },
+  });
 }
 
 function sameRepo(owner: string, name: string, repo: string): boolean {
@@ -171,10 +198,12 @@ function parsePktLines(buffer: Uint8Array): string[] | "more" | "bad" {
     const head = decoder.decode(buffer.subarray(pos, pos + 4));
     if (!/^[0-9a-f]{4}$/i.test(head)) return "bad";
     const length = parseInt(head, 16);
-    if (length === 0) return lines;
+    // The whole command list, flush included, must fit in MAX_PUSH_PREFIX however it was chunked.
+    if (length === 0) return pos + 4 > MAX_PUSH_PREFIX ? "bad" : lines;
     // 0001-0003 are protocol-v2 delimiters / invalid here.
     if (length < 4) return "bad";
-    if (pos + length > buffer.byteLength) return pos + length > MAX_PUSH_PREFIX ? "bad" : "more";
+    if (pos + length > MAX_PUSH_PREFIX) return "bad";
+    if (pos + length > buffer.byteLength) return "more";
     lines.push(decoder.decode(buffer.subarray(pos + 4, pos + length)));
     pos += length;
   }
@@ -248,7 +277,11 @@ async function modelCall(request: Request, url: URL, ctx: OutboundCtx, env: Env,
   } catch {
     return text("model request body must be a JSON object\n", 400);
   }
-  const model = typeof body.model === "string" ? body.model : "unknown";
+  if (typeof body.model !== "string" || body.model === "") return text("model request needs a model\n", 400);
+  const model = body.model;
+  // OpenRouter routing fields could bill a model other than the one recorded; only `model` is used.
+  delete body.models;
+  delete body.route;
   body.usage = { include: true };
 
   const headers = withoutCredentials(request.headers);
@@ -286,26 +319,30 @@ const FLAT_UNKNOWN_CALL_USD = 0.1;
 // USD per token, for a model with no PRICES entry; deliberately on the high side.
 const FALLBACK_PRICE = { in: 15e-6, out: 75e-6, cacheRead: 1.5e-6, cacheWrite: 18.75e-6 };
 
+const validCost = (cost: number): boolean => Number.isFinite(cost) && cost >= 0;
+
 async function record(ctx: OutboundCtx, model: string, tally: Tally | null): Promise<void> {
   try {
+    const noTokens = { model, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+    const flat = (): AgentCallUsage => {
+      console.warn({ event: "sandbox.model.usage_missing", run: ctx.runId, model });
+      return { ...noTokens, costUsd: FLAT_UNKNOWN_CALL_USD };
+    };
     let usage: AgentCallUsage;
+    const reported = tally?.costUsd;
     if (!tally || !tally.tokensSeen) {
-      if (tally?.costUsd !== undefined) {
-        usage = { model, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: tally.costUsd };
-      } else {
-        console.warn({ event: "sandbox.model.usage_missing", run: ctx.runId, model });
-        usage = { model, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: FLAT_UNKNOWN_CALL_USD };
-      }
+      usage = reported !== undefined && validCost(reported) ? { ...noTokens, costUsd: reported } : flat();
     } else {
       const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } = tally;
-      let costUsd = tally.costUsd;
-      if (costUsd === undefined) {
+      let costUsd = reported;
+      if (costUsd === undefined || !validCost(costUsd)) {
         console.warn({ event: "sandbox.model.cost_missing", run: ctx.runId, model });
-        const price = PRICES[model] ?? FALLBACK_PRICE;
+        // Own keys only: a model named "constructor" or "__proto__" must not find Object.prototype members.
+        const price = Object.hasOwn(PRICES, model) ? PRICES[model] : FALLBACK_PRICE;
         const uncachedInput = Math.max(0, inputTokens - cacheReadTokens - cacheWriteTokens);
         costUsd = uncachedInput * price.in + cacheReadTokens * price.cacheRead + cacheWriteTokens * price.cacheWrite + outputTokens * price.out;
       }
-      usage = { model, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, costUsd };
+      usage = validCost(costUsd) ? { model, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, costUsd } : flat();
     }
     await ctx.recordAgentCall(usage);
   } catch (cause) {
