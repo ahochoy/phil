@@ -15,6 +15,7 @@ import issuesLabeled from "./fixtures/github/issues_labeled.json";
 import issueCommentPlain from "./fixtures/github/issue_comment_plain.json";
 import commentMention from "./fixtures/linear/comment_mention.json";
 import { type SeenRequest, mockFetch } from "./support/access";
+import { idleRunAgents } from "./support/idle-run-agent";
 
 // Test-only secrets and key, generated here; the Worker reads them through its Secrets Store bindings.
 const GITHUB_SECRET = `gh-${crypto.randomUUID()}`;
@@ -205,8 +206,9 @@ describe("end to end", () => {
     // The agent's clock, so the coalescing wait can pass.
     const stub = env.PROJECT_AGENT.getByName(project.id);
     const clock = { t: Date.now() };
+    const runs = idleRunAgents();
     await runInDurableObject(stub, (agent: ProjectAgent) => {
-      agent.hooks = { now: () => clock.t };
+      agent.hooks = { now: () => clock.t, runAgent: runs.stub };
     });
     const item = async () => (await listItems(db, project.id))[0] as Item | undefined;
     const runAlarmAfterWait = async () => {
@@ -243,8 +245,10 @@ describe("end to end", () => {
     expect(posted[0]).toBe("I can't start this yet. I need:\n\n1. Which input crashes?\n2. What should happen instead?");
     expect(posted[1]).toBe("Queued (full path): Show 'Enter a value' instead of crashing on empty input.");
 
+    // Ready, and with the project's build slot free, its build starts.
     const final = await item();
-    expect(final).toMatchObject({ state: "ready", path: "full", openQuestions: [], pendingSince: null });
+    expect(final).toMatchObject({ state: "building", path: "full", openQuestions: [], pendingSince: null });
+    expect(runs.started).toHaveLength(1);
     const calls = await listModelCalls(db, final!.id);
     expect(calls.map((c) => c.step)).toEqual(["triage", "readiness", "triage", "readiness"]);
     expect(calls.every((c) => c.costUsd === 0.0021 && c.inputTokens === 1200 && c.outputTokens === 80)).toBe(true);

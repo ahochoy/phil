@@ -2,23 +2,30 @@ import { applyD1Migrations, runDurableObjectAlarm, runInDurableObject, type D1Mi
 import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, test } from "vitest";
 import { otherComment, statusComment, untrackedComment } from "../src/comments";
+import type { RunAgentStub } from "../src/builds";
 import {
   type Item,
   type Project,
+  type Run,
   appendEvent,
   createProject,
+  createRun,
   getItem,
   getItemByExternal,
   getProject,
+  getRun,
   itemAttention,
   listEvents,
+  listRuns,
   setItem,
+  updateRun,
   upsertItem,
 } from "../src/db/repo";
 import { type SqlDb, d1Sql } from "../src/db/sql";
 import type { Env } from "../src/env";
 import { JudgeError, type MentionIntent, type Readiness, type Triage } from "../src/judge/judge";
 import { COALESCE_MS, type ProjectAgent, adapterFor } from "../src/project-agent";
+import type { PrClient } from "../src/run/github-pr";
 import type { PlanningOptions, Ticket, TicketAdapter, TicketEvent } from "../src/tickets/types";
 
 const db = d1Sql(env.DB);
@@ -133,6 +140,77 @@ function fakeJudge() {
   return { judge, calls, script };
 }
 
+// Run agents that record what the project asks of them and update the run (and item) rows as the real
+// ones would, at once: start runs the run, answer, raiseBudget and release queue it, stop ends it.
+function fakeRunAgents() {
+  const calls: { runId: string; call: string; args: unknown[] }[] = [];
+  // Starts that fail (the run agent can't be reached), counted down.
+  const faults = { start: 0 };
+  const stub = (runId: string): RunAgentStub => {
+    const record = (call: string, ...args: unknown[]) => calls.push({ runId, call, args });
+    const run = async () => (await getRun(db, runId)) as Run;
+    return {
+      async start(id: string) {
+        record("start", id);
+        if (faults.start > 0) {
+          faults.start--;
+          throw new Error("Network connection lost.");
+        }
+        await updateRun(db, id, { status: "running", startedAt: (await run()).startedAt ?? Date.now() });
+        await setItem(db, (await run()).itemId, { state: "building" });
+      },
+      async answer(text: string) {
+        record("answer", text);
+        const r = await run();
+        if (r.status !== "needs_you" || r.questionKind !== "ask") throw new Error("This run isn't waiting for an answer");
+        await updateRun(db, runId, { status: "queued", question: null, questionKind: null });
+      },
+      async nudge(text: string, from: "user" | "ticket") {
+        record("nudge", text, from);
+      },
+      async stop(reason: string) {
+        record("stop", reason);
+        await updateRun(db, runId, { status: "stopped" });
+      },
+      async raiseBudget(usd: number) {
+        record("raiseBudget", usd);
+        const r = await run();
+        if (r.status !== "needs_you" || r.questionKind !== "budget") throw new Error("This run isn't waiting on its budget");
+        await updateRun(db, runId, { status: "queued", budgetUsd: usd, question: null, questionKind: null });
+      },
+      async hold() {
+        record("hold");
+      },
+      async release() {
+        record("release");
+        if ((await run()).status === "held") await updateRun(db, runId, { status: "queued" });
+      },
+    };
+  };
+  const of = (call: string) => calls.filter((c) => c.call === call);
+  return { calls, faults, stub, of };
+}
+
+// GitHub as far as a retry asks it: the state of a pull request.
+function fakeGithub() {
+  const pr = { state: "open" as "open" | "closed", merged: false };
+  const github: PrClient = {
+    async branchExists() {
+      throw new Error("not used");
+    },
+    async openPullRequest() {
+      throw new Error("not used");
+    },
+    async getPullRequest() {
+      return { ...pr };
+    },
+    async defaultBranch() {
+      throw new Error("not used");
+    },
+  };
+  return { github, pr };
+}
+
 async function setup(kind: "github" | "linear" = "github") {
   const project = await createProject(db, {
     name: "Agent",
@@ -161,8 +239,10 @@ async function setup(kind: "github" | "linear" = "github") {
       return db.run(sql, params);
     },
   };
+  const runs = fakeRunAgents();
+  const gh = fakeGithub();
   await runInDurableObject(stub, (agent: ProjectAgent) => {
-    agent.hooks = { adapter: () => adapter, judge, now: () => clock.t, db: agentDb };
+    agent.hooks = { adapter: () => adapter, judge, now: () => clock.t, db: agentDb, runAgent: runs.stub, github: gh.github };
   });
   const alarmAt = () => runInDurableObject(stub, (_agent: ProjectAgent, state) => state.storage.getAlarm());
 
@@ -202,7 +282,39 @@ async function setup(kind: "github" | "linear" = "github") {
     clock.t += ms;
   };
   const alarm = () => runDurableObjectAlarm(stub);
-  return { project, stub, adapter, judge, calls, script, clock, faults, alarmAt, event, send, comment, mention, item, existing, kinds, advance, alarm };
+  // The item's runs, oldest attempt first.
+  const runsOf = (itemId: string) => listRuns(db, itemId);
+  // A ticket labelled phil and taken through intake (judged ready).
+  const intake = async (externalId: string) => {
+    await send(event("labeled", externalId, { label: "phil" }));
+    advance(COALESCE_MS);
+    await alarm();
+    return (await item(externalId)) as Item;
+  };
+  return {
+    project,
+    stub,
+    adapter,
+    judge,
+    calls,
+    script,
+    clock,
+    faults,
+    runs,
+    gh,
+    alarmAt,
+    event,
+    send,
+    comment,
+    mention,
+    item,
+    existing,
+    kinds,
+    advance,
+    alarm,
+    runsOf,
+    intake,
+  };
 }
 
 describe("ProjectAgent", { timeout: 30_000 }, () => {
@@ -280,7 +392,8 @@ describe("ProjectAgent", { timeout: 30_000 }, () => {
     expect(await t.alarm()).toBe(true);
     expect(t.calls.triage).toBe(1);
     const after = (await t.item(item.externalId)) as Item;
-    expect(after).toMatchObject({ state: "ready", pendingSince: null });
+    // Ready, and with the build slot free, building.
+    expect(after).toMatchObject({ state: "building", pendingSince: null });
     expect(t.adapter.posted.map((p) => p.externalId)).toEqual([item.externalId]);
     // Nothing left to run, so no alarm is left either.
     expect(await t.alarm()).toBe(false);
@@ -299,7 +412,7 @@ describe("ProjectAgent", { timeout: 30_000 }, () => {
     t.advance(COALESCE_MS);
     await t.alarm();
     expect(t.calls.triage).toBe(1);
-    expect((await t.item("201"))?.state).toBe("ready");
+    expect((await t.item("201"))?.state).toBe("building");
     expect(t.adapter.posted).toHaveLength(1);
     expect(t.adapter.posted[0]).toMatchObject({ externalId: "201", body: "Queued (quick path): Gift wrap at checkout." });
   });
@@ -373,10 +486,10 @@ describe("ProjectAgent", { timeout: 30_000 }, () => {
     expect(await t.item(item.externalId)).toMatchObject({ id: item.id, state: "checking", pendingSince: t.clock.t });
     expect(await t.kinds(item.id)).toEqual(["revived"]);
 
-    // Intake resumes for the same item.
+    // Intake resumes for the same item, which is found ready and built.
     t.advance(COALESCE_MS);
     await t.alarm();
-    expect((await t.item(item.externalId))?.state).toBe("ready");
+    expect((await t.item(item.externalId))?.state).toBe("building");
   });
 
   test("paused project logs events but runs nothing; unpausing rechecks items with replies received while paused", async () => {
@@ -404,7 +517,7 @@ describe("ProjectAgent", { timeout: 30_000 }, () => {
     t.advance(COALESCE_MS);
     await t.alarm();
     expect(t.calls.triage).toBe(1);
-    expect((await t.item(replied.externalId))?.state).toBe("ready");
+    expect((await t.item(replied.externalId))?.state).toBe("building");
     expect((await t.item(quiet.externalId))?.state).toBe("waiting");
   });
 
@@ -462,7 +575,8 @@ describe("ProjectAgent", { timeout: 30_000 }, () => {
     await t.alarm();
     expect(t.calls.triage).toBe(1);
     expect(t.calls.readiness).toBe(1);
-    expect((await t.item(item.externalId))?.state).toBe("ready");
+    // Found ready again after the recheck, it is queued and built.
+    expect((await t.item(item.externalId))?.state).toBe("building");
     expect(t.adapter.posted.map((p) => p.body)).toEqual(["Queued (quick path): Gift wrap at checkout."]);
   });
 
@@ -498,7 +612,7 @@ describe("ProjectAgent", { timeout: 30_000 }, () => {
 
     t.advance(COALESCE_MS);
     await t.alarm();
-    expect((await t.item("301"))?.state).toBe("ready");
+    expect((await t.item("301"))?.state).toBe("building");
   });
 
   test("mention with status on an unknown ticket replies without creating an item", async () => {
@@ -536,7 +650,7 @@ describe("ProjectAgent", { timeout: 30_000 }, () => {
     t.advance(COALESCE_MS);
     await t.alarm();
 
-    expect((await t.item(fine.externalId))?.state).toBe("ready");
+    expect((await t.item(fine.externalId))?.state).toBe("building");
     const errored = (await t.item(failing.externalId)) as Item;
     expect(errored).toMatchObject({ state: "checking", pendingSince: t.clock.t });
     const error = (await listEvents(db, failing.id)).find((e) => e.kind === "intake_error");
@@ -546,7 +660,8 @@ describe("ProjectAgent", { timeout: 30_000 }, () => {
     t.adapter.getTicket = getTicket;
     t.advance(COALESCE_MS);
     await t.alarm();
-    expect((await t.item(failing.externalId))?.state).toBe("ready");
+    // Ready, queued behind the other item's build.
+    expect(await t.item(failing.externalId)).toMatchObject({ state: "ready", buildQueuedAt: t.clock.t });
   });
 });
 
@@ -723,7 +838,7 @@ describe("ProjectAgent: intake retries", { timeout: 30_000 }, () => {
     t.adapter.failGet = null;
     t.advance(2 * MINUTE);
     await t.alarm();
-    expect((await t.item(item.externalId))?.state).toBe("ready");
+    expect((await t.item(item.externalId))?.state).toBe("building");
   });
 
   test("a failed post is retried with backoff at the next alarm, then the item is ready", async () => {
@@ -750,7 +865,7 @@ describe("ProjectAgent: intake retries", { timeout: 30_000 }, () => {
     t.advance(1);
     await t.alarm();
     expect(t.calls.triage).toBe(2);
-    expect(await t.item("801")).toMatchObject({ state: "ready", pendingSince: null });
+    expect(await t.item("801")).toMatchObject({ state: "building", pendingSince: null });
     expect(t.adapter.posted.map((p) => p.body)).toEqual(["Queued (quick path): Gift wrap at checkout."]);
     expect(await t.alarmAt()).toBeNull();
   });
@@ -808,7 +923,7 @@ describe("ProjectAgent: intake retries", { timeout: 30_000 }, () => {
     t.advance(COALESCE_MS);
     await t.alarm();
     const done = (await t.item("811")) as Item;
-    expect(done.state).toBe("ready");
+    expect(done.state).toBe("building");
     expect(await itemAttention(db, done)).toBeNull();
   });
 
@@ -836,7 +951,7 @@ describe("ProjectAgent: intake retries", { timeout: 30_000 }, () => {
     await t.alarm();
 
     // The other item still ran, and the failing one is still pending with the alarm armed for it.
-    expect((await t.item(fine.externalId))?.state).toBe("ready");
+    expect((await t.item(fine.externalId))?.state).toBe("building");
     expect((await t.item(failing.externalId))?.pendingSince).toBe(pendingBefore);
     expect(await t.alarmAt()).toBe(t.clock.t + COALESCE_MS);
 
@@ -844,7 +959,301 @@ describe("ProjectAgent: intake retries", { timeout: 30_000 }, () => {
     t.adapter.getTicket = getTicket;
     t.advance(COALESCE_MS);
     await t.alarm();
+    // Ready, queued behind the other item's build.
     expect((await t.item(failing.externalId))?.state).toBe("ready");
+  });
+});
+
+describe("ProjectAgent: the build slot", { timeout: 30_000 }, () => {
+  test("item reaching ready after intake starts a build when slot free", async () => {
+    const t = await setup();
+    const item = await t.intake("501");
+
+    const [run] = await t.runsOf(item.id);
+    expect(run).toMatchObject({ attempt: 1, status: "running", branch: "phil/501", budgetUsd: 5 });
+    expect(item).toMatchObject({ state: "building", buildQueuedAt: null });
+    expect(t.runs.calls).toEqual([{ runId: run.id, call: "start", args: [run.id] }]);
+  });
+
+  test("second ready item waits until runFinished", async () => {
+    const t = await setup();
+    const first = await t.intake("511");
+    const second = await t.intake("512");
+
+    expect(second).toMatchObject({ state: "ready", buildQueuedAt: t.clock.t });
+    expect(await t.runsOf(second.id)).toEqual([]);
+    // A pump while the first builds changes nothing.
+    await t.stub.pumpBuilds(t.project.id);
+    expect(t.runs.of("start")).toHaveLength(1);
+
+    const [run] = await t.runsOf(first.id);
+    await updateRun(db, run.id, { status: "pr_open" });
+    await t.stub.runFinished(t.project.id);
+
+    const [next] = await t.runsOf(second.id);
+    expect(next).toMatchObject({ attempt: 1, status: "running" });
+    expect(t.runs.of("start").map((c) => c.runId)).toEqual([run.id, next.id]);
+    expect((await t.item(second.externalId))?.state).toBe("building");
+  });
+
+  test("already-ready item does not auto-start; requestBuild starts it", async () => {
+    const t = await setup();
+    const item = await t.existing("ready", { path: "quick" });
+    const waiting = await t.existing("waiting");
+
+    await t.stub.pumpBuilds(t.project.id);
+    expect(t.runs.calls).toEqual([]);
+
+    expect(await t.stub.requestBuild(t.project.id, waiting.id)).toMatchObject({ ok: false, status: 409 });
+    expect(await t.stub.requestBuild(t.project.id, crypto.randomUUID())).toMatchObject({ ok: false, status: 404 });
+    expect(await t.stub.requestBuild(t.project.id, item.id)).toEqual({ ok: true });
+
+    const [run] = await t.runsOf(item.id);
+    expect(run.status).toBe("running");
+    expect(await t.item(item.externalId)).toMatchObject({ state: "building", buildQueuedAt: null });
+    expect(await t.runsOf(waiting.id)).toEqual([]);
+  });
+
+  test("needs_you run frees slot; answered run resumes before new items", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const a = await t.existing("ready");
+    const b = await t.existing("ready");
+    const c = await t.existing("ready");
+    await t.stub.requestBuild(pid, a.id);
+    await t.stub.requestBuild(pid, b.id);
+    const [runA] = await t.runsOf(a.id);
+    expect(await t.runsOf(b.id)).toEqual([]);
+
+    // A asks a question: its run pauses and gives up the slot, and B starts.
+    await updateRun(db, runA.id, { status: "needs_you", question: "Which page?", questionKind: "ask" });
+    await t.stub.runFinished(pid);
+    const [runB] = await t.runsOf(b.id);
+    expect(runB.status).toBe("running");
+
+    // C is queued, then A is answered while B still builds.
+    t.advance(1);
+    await t.stub.requestBuild(pid, c.id);
+    expect(await t.stub.answerRun(pid, a.id, "The cart page")).toEqual({ ok: true });
+    expect(t.runs.of("answer").map((call) => call.args)).toEqual([["The cart page"]]);
+    expect((await getRun(db, runA.id))?.status).toBe("queued");
+    expect(t.runs.of("start")).toHaveLength(2);
+
+    // B ends: A resumes ahead of C.
+    await updateRun(db, runB.id, { status: "pr_open" });
+    await t.stub.runFinished(pid);
+    expect(t.runs.of("start").map((call) => call.runId)).toEqual([runA.id, runB.id, runA.id]);
+    expect((await getRun(db, runA.id))?.status).toBe("running");
+    expect(await t.runsOf(c.id)).toEqual([]);
+
+    expect(await t.stub.answerRun(pid, a.id, "again")).toEqual({ ok: false, status: 409, error: "This run isn't waiting for an answer" });
+  });
+
+  test("ticket closed mid-build stops run without push and drops item; next item starts", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const a = await t.existing("ready");
+    const b = await t.existing("ready");
+    await t.stub.requestBuild(pid, a.id);
+    await t.stub.requestBuild(pid, b.id);
+    const [runA] = await t.runsOf(a.id);
+
+    await t.send(t.event("closed", a.externalId));
+
+    expect(t.runs.of("stop")).toEqual([{ runId: runA.id, call: "stop", args: ["closed"] }]);
+    expect(await t.item(a.externalId)).toMatchObject({ state: "dropped", buildQueuedAt: null });
+    expect((await listEvents(db, a.id)).at(-1)).toMatchObject({ kind: "dropped", detail: { reason: "closed" } });
+    expect(await t.runsOf(b.id)).toEqual([]);
+
+    // The stopped run finishes up and frees the slot.
+    await t.stub.runFinished(pid);
+    const [runB] = await t.runsOf(b.id);
+    expect(runB.status).toBe("running");
+  });
+
+  test("unlabelled mid-build stops the run with that reason; after pr_open, closing only drops the item", async () => {
+    const t = await setup();
+    const a = await t.existing("ready");
+    await t.stub.requestBuild(t.project.id, a.id);
+    const [runA] = await t.runsOf(a.id);
+
+    await t.send(t.event("unlabeled", a.externalId, { label: "phil" }));
+    expect(t.runs.of("stop")).toEqual([{ runId: runA.id, call: "stop", args: ["unlabeled"] }]);
+    expect((await t.item(a.externalId))?.state).toBe("dropped");
+
+    const done = await t.existing("pr_open");
+    const run = await createRun(db, done, { attempt: 1, budgetUsd: 5, branch: "phil/x" });
+    await updateRun(db, run.id, { status: "pr_open", prNumber: 9 });
+    await t.send(t.event("closed", done.externalId));
+    expect((await t.item(done.externalId))?.state).toBe("dropped");
+    expect(t.runs.of("stop")).toHaveLength(1);
+    expect((await getRun(db, run.id))?.status).toBe("pr_open");
+  });
+
+  test("ticket edit mid-build becomes a ticket nudge", async () => {
+    const t = await setup();
+    const a = await t.existing("ready");
+    await t.stub.requestBuild(t.project.id, a.id);
+    t.adapter.ticket(a.externalId, { title: "Gift wrap", body: "Also on the cart page." });
+
+    await t.send(t.event("edited", a.externalId));
+    await t.send(t.comment(a.externalId, "Use the existing button style."));
+    // Phil's own comment and a bot's are no nudges.
+    await appendEvent(db, a.id, "comment_posted", { commentId: "phil-own" });
+    await t.send(t.comment(a.externalId, "Started building.", { commentId: "phil-own" }));
+    await t.send(t.comment(a.externalId, "CI passed.", { actor: { id: "ci-bot", isBot: true, isPhil: false, trusted: true } }));
+    // @phil recheck during a build is a nudge too; readiness isn't run again.
+    t.script.intents.push("recheck");
+    await t.send(t.mention(a.externalId, "@phil recheck, the scope grew"));
+
+    expect(t.runs.of("nudge").map((c) => c.args)).toEqual([
+      ["The ticket was edited. Title: Gift wrap\n\nAlso on the cart page.", "ticket"],
+      ["Use the existing button style.", "ticket"],
+      ["@phil recheck, the scope grew", "ticket"],
+    ]);
+    expect(t.calls.readiness).toBe(0);
+    expect(await t.item(a.externalId)).toMatchObject({ state: "building", pendingSince: null });
+    expect(await t.alarmAt()).toBeNull();
+
+    // Ticket text is untrusted: a long comment is cut short.
+    await t.send(t.comment(a.externalId, "x".repeat(2000)));
+    expect((t.runs.of("nudge").at(-1)?.args[0] as string).length).toBe(500);
+  });
+
+  test("retry after pushed branch uses phil/hha-1-2 and carries the note", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const make = async (key: string, state: Item["state"], pushed: boolean) => {
+      const { item } = await upsertItem(db, pid, { kind: "github", externalId: key, externalKey: key, externalUrl: `https://tickets.test/${key}`, title: "Gift wrap" });
+      await setItem(db, item.id, { state });
+      const run = await createRun(db, item, { attempt: 1, budgetUsd: 5, branch: `phil/${key.toLowerCase()}` });
+      await updateRun(db, run.id, { status: state === "failed" ? "failed" : "stopped", branchPushed: pushed });
+      return item;
+    };
+    const pushed = await make("HHA-1", "failed", true);
+    const unpushed = await make("HHA-2", "stopped", false);
+
+    expect(await t.stub.retryBuild(pid, pushed.id, "Use the cart page")).toEqual({ ok: true });
+
+    const [, second] = await t.runsOf(pushed.id);
+    expect(second).toMatchObject({ attempt: 2, branch: "phil/hha-1-2", status: "running" });
+    expect(t.runs.calls.map((c) => [c.runId, c.call, c.args])).toEqual([
+      [second.id, "start", [second.id]],
+      [second.id, "nudge", ["Use the cart page", "user"]],
+    ]);
+    expect(await t.kinds(pushed.id)).toContain("retry_requested");
+    // A building item isn't retried.
+    expect(await t.stub.retryBuild(pid, pushed.id, null)).toMatchObject({ ok: false, status: 409 });
+
+    // No earlier attempt pushed: the plain branch, and no nudge without a note.
+    await updateRun(db, second.id, { status: "failed" });
+    expect(await t.stub.retryBuild(pid, unpushed.id, null)).toEqual({ ok: true });
+    const [, again] = await t.runsOf(unpushed.id);
+    expect(again).toMatchObject({ attempt: 2, branch: "phil/hha-2", status: "running" });
+    expect(t.runs.of("nudge")).toHaveLength(1);
+  });
+
+  test("retry on pr_open requires closed unmerged PR", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const item = await t.existing("pr_open");
+    const run = await createRun(db, item, { attempt: 1, budgetUsd: 5, branch: `phil/${item.externalId}` });
+    await updateRun(db, run.id, { status: "pr_open", prNumber: 7, branchPushed: true });
+
+    expect(await t.stub.retryBuild(pid, item.id, null)).toMatchObject({ ok: false, status: 409 });
+    t.gh.pr.state = "closed";
+    t.gh.pr.merged = true;
+    expect(await t.stub.retryBuild(pid, item.id, null)).toMatchObject({ ok: false, status: 409 });
+    expect(await t.runsOf(item.id)).toHaveLength(1);
+
+    t.gh.pr.merged = false;
+    expect(await t.stub.retryBuild(pid, item.id, "Smaller, please")).toEqual({ ok: true });
+    const [, second] = await t.runsOf(item.id);
+    expect(second).toMatchObject({ attempt: 2, branch: `phil/${item.externalId}-2`, status: "running" });
+  });
+
+  test("a budget pause can be raised, or retried as a new attempt that replaces the paused run", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const a = await t.existing("ready");
+    await t.stub.requestBuild(pid, a.id);
+    const [run] = await t.runsOf(a.id);
+    const budgetPause = async () => {
+      await updateRun(db, run.id, { status: "needs_you", question: "Budget reached ($5.00)", questionKind: "budget" });
+      await t.stub.runFinished(pid);
+    };
+
+    await budgetPause();
+    // An answer isn't what it waits for.
+    expect(await t.stub.answerRun(pid, a.id, "go on")).toMatchObject({ ok: false, status: 409 });
+    expect(await t.stub.raiseRunBudget(pid, a.id, 10)).toEqual({ ok: true });
+    expect(await getRun(db, run.id)).toMatchObject({ status: "running", budgetUsd: 10 });
+    expect(t.runs.of("start").map((c) => c.runId)).toEqual([run.id, run.id]);
+
+    await budgetPause();
+    expect(await t.stub.retryBuild(pid, a.id, null)).toEqual({ ok: true });
+    expect(t.runs.of("stop")).toEqual([{ runId: run.id, call: "stop", args: ["retry"] }]);
+    const [, second] = await t.runsOf(a.id);
+    expect(second).toMatchObject({ attempt: 2, status: "running" });
+  });
+
+  test("nudgeRun and stopRun reach the item's live run; a finished run refuses them", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const a = await t.existing("ready");
+    await t.stub.requestBuild(pid, a.id);
+
+    expect(await t.stub.nudgeRun(pid, a.id, "Use the Redis client")).toEqual({ ok: true });
+    expect(t.runs.of("nudge").map((c) => c.args)).toEqual([["Use the Redis client", "user"]]);
+    expect(await t.stub.stopRun(pid, a.id)).toEqual({ ok: true });
+    expect(t.runs.of("stop").map((c) => c.args)).toEqual([["user"]]);
+
+    expect(await t.stub.nudgeRun(pid, a.id, "late")).toMatchObject({ ok: false, status: 409 });
+    expect(await t.stub.stopRun(pid, a.id)).toMatchObject({ ok: false, status: 409 });
+    const never = await t.existing("ready");
+    expect(await t.stub.stopRun(pid, never.id)).toMatchObject({ ok: false, status: 409 });
+  });
+
+  test("pause holds the active run; resume releases and pumps", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const a = await t.existing("ready");
+    const b = await t.existing("ready");
+    await t.stub.requestBuild(pid, a.id);
+    await t.stub.requestBuild(pid, b.id);
+    const [runA] = await t.runsOf(a.id);
+
+    await t.stub.setPaused(pid, true);
+    expect(t.runs.of("hold").map((c) => c.runId)).toEqual([runA.id]);
+
+    // The hold takes effect at the round's end: the run is held and gives up the slot. Nothing starts.
+    await updateRun(db, runA.id, { status: "held" });
+    await t.stub.runFinished(pid);
+    expect(await t.runsOf(b.id)).toEqual([]);
+
+    await t.stub.setPaused(pid, false);
+    expect(t.runs.of("release").map((c) => c.runId)).toEqual([runA.id]);
+    expect(t.runs.of("start").map((c) => c.runId)).toEqual([runA.id, runA.id]);
+    expect((await getRun(db, runA.id))?.status).toBe("running");
+    expect(await t.runsOf(b.id)).toEqual([]);
+  });
+
+  test("a run agent that can't be reached leaves its run queued; the next pump starts it", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const a = await t.existing("ready");
+    t.runs.faults.start = 1;
+
+    expect(await t.stub.requestBuild(pid, a.id)).toEqual({ ok: true });
+    const [run] = await t.runsOf(a.id);
+    expect(run.status).toBe("queued");
+    expect((await t.item(a.externalId))?.state).toBe("building");
+
+    // The chain carries on, and the next pump starts the queued run rather than a new one.
+    await t.stub.runFinished(pid);
+    expect(t.runs.of("start").map((c) => c.runId)).toEqual([run.id, run.id]);
+    expect(await t.runsOf(a.id)).toHaveLength(1);
+    expect((await getRun(db, run.id))?.status).toBe("running");
   });
 });
 

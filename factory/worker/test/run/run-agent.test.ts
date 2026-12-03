@@ -658,6 +658,35 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect(t.finished).toEqual([t.project.id, t.project.id]);
     });
 
+    test("a pause replayed after the run was answered and restarted leaves it running", async () => {
+      const t = await setup({ plans: [{ question: "Which page?" }] });
+      // The project hears the slot is free and the run is answered and started again...
+      t.during.onFinished = async () => {
+        await t.agent().answer("The cart page");
+        await t.agent().start(t.run.id);
+      };
+      // ...and then the alarm dies (an eviction) before the pause is done, so it replays applying it.
+      const agent = t.agent() as unknown as { notifyFinished: (run: Run) => Promise<void> };
+      const notify = agent.notifyFinished.bind(agent);
+      agent.notifyFinished = async (run: Run) => {
+        await notify(run);
+        if (t.finished.length === 1) throw new Error("isolate evicted");
+      };
+
+      await t.until(async () => (await t.storage("step")) === "pause");
+      expect(await t.current()).toMatchObject({ status: "running", question: null });
+      // The replay must not put the question back over the restarted run.
+      await t.alarm();
+      expect(await t.current()).toMatchObject({ status: "running", question: null, questionKind: null });
+
+      await t.drive();
+      expect(t.calls.plan).toHaveLength(2);
+      expect(t.calls.plan[1].notes).toEqual([{ from: "user", text: "The cart page" }]);
+      expect(await t.current()).toMatchObject({ status: "pr_open" });
+      // The pause freed the slot once and the ending once; the replay didn't free it again.
+      expect(t.finished).toEqual([t.project.id, t.project.id]);
+    });
+
     test("a run that was never started refuses answers, nudges, budgets and holds", async () => {
       const stub = env.RUN_AGENT.getByName(`never-${crypto.randomUUID()}`);
       expect(await thrownBy(stub, (a) => a.answer("x"))).toBe("This run hasn't started");

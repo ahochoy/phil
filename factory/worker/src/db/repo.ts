@@ -773,6 +773,18 @@ export async function activeRun(db: SqlDb, projectId: string): Promise<Run | nul
   return row ? runFromRow(row) : null;
 }
 
+// The project's runs with one of these statuses, oldest first: by start time (a run never started,
+// last), then by when the row was made.
+export async function listProjectRuns(db: SqlDb, projectId: string, statuses: RunStatus[]): Promise<Run[]> {
+  if (statuses.length === 0) return [];
+  const rows = await db.all<RunRow>(
+    `SELECT * FROM runs WHERE project_id = ? AND status IN (${statuses.map(() => "?").join(", ")})
+     ORDER BY started_at IS NULL, started_at, rowid`,
+    [projectId, ...statuses],
+  );
+  return rows.map(runFromRow);
+}
+
 export async function listRuns(db: SqlDb, itemId: string): Promise<Run[]> {
   const rows = await db.all<RunRow>("SELECT * FROM runs WHERE item_id = ? ORDER BY attempt", [itemId]);
   return rows.map(runFromRow);

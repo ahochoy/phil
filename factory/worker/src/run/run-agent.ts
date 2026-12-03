@@ -70,7 +70,8 @@ export type RunOutboundState = {
   budgetLeftUsd: number;
 };
 
-export type StopReason = "user" | "closed" | "unlabeled";
+/** Why a run is stopped. "retry": a new attempt replaces it (the item is the new attempt's). */
+export type StopReason = "user" | "closed" | "unlabeled" | "retry";
 
 /** How a run ended, recorded before finish applies it. `item` is the item's state for a stop by the user. */
 type Ending = { status: Run["status"]; outcome: string; endedAt: number; stageTimes?: Run["stageTimes"]; item?: "stopped" };
@@ -83,7 +84,12 @@ const SLOW_RETRY_MS = 3600_000;
 const OUTCOME_CHARS = 500;
 const LOST = "Phil lost track of this run";
 const TERMINAL: ReadonlySet<Run["status"]> = new Set(["failed", "stopped", "pr_open"]);
-const STOP_OUTCOMES: Record<StopReason, string> = { user: "Stopped by you", closed: "Ticket closed", unlabeled: "Label removed" };
+export const STOP_OUTCOMES: Record<StopReason, string> = {
+  user: "Stopped by you",
+  closed: "Ticket closed",
+  unlabeled: "Label removed",
+  retry: "Replaced by a new attempt",
+};
 const SWEEP_TIMEOUT_S = 60;
 
 /** The run's stage times with its current stage closed at `at` (if it is open). */
@@ -357,8 +363,12 @@ export class RunAgent extends DurableObject<Env> {
       if (p.kind === "budget") await feed(this.host(), run, "phil", p.question ?? "Budget reached");
       this.kv.put("pauseFed", true);
     }
-    await updateRun(this.db, run.id, { status: p.status, question: p.question, questionKind: p.kind });
-    await this.releaseSlot(run);
+    // Answered (or released) and started again during an earlier try at this pause: the run is running
+    // again and holds the slot, so a replay neither puts the pause back over it nor frees the slot.
+    if (!this.kv.get<boolean>("resumeRequested")) {
+      await updateRun(this.db, run.id, { status: p.status, question: p.question, questionKind: p.kind });
+      await this.releaseSlot(run);
+    }
     if (this.kv.get<Step>("step") !== "pause") return; // stopped meanwhile: finishing up is armed
     this.kv.put("step", p.resume);
     // Any pause gives up the slot, so a hold pending for a paused project has nothing left to do.
@@ -457,7 +467,8 @@ export class RunAgent extends DurableObject<Env> {
         stageTimes: ending.stageTimes ?? closeStage(run, ending.endedAt),
         ...(ending.status === "pr_open" && pr ? { prNumber: pr.number, prUrl: pr.url, draft: item.path === "high_risk" } : {}),
       });
-      // A run stopped because the ticket closed or lost its label: the project drops the item.
+      // A run stopped because the ticket closed or lost its label (the project drops the item), or
+      // replaced by a retry (the item is the new attempt's): the item is left alone.
       const itemState = ending.status === "failed" || ending.status === "pr_open" ? ending.status : ending.item;
       if (itemState) await setItem(this.db, item.id, { state: itemState });
     }

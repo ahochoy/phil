@@ -1,16 +1,21 @@
 // The ProjectAgent: one Durable Object per project (named by the project ID). It serializes everything
-// about the project's tickets: webhook events (handleEvent), pausing (setPaused) and the coalescing
-// alarm that runs the intake graph.
+// about the project's tickets: webhook events (handleEvent), pausing (setPaused), the coalescing
+// alarm that runs the intake graph, and the project's build slot (builds.ts): an item intake finds
+// ready is queued and built, one at a time.
 //
 // Event handling, after routing, dedup, the loop guard, ignoring comments, edits and mentions from bots,
 // and ignoring untrusted actors (logged as `untrusted_mention`, or `untrusted_event` for edited,
 // labeled and reopened; an untrusted closed or unlabeled still drops):
 //   labeled phil    new ticket → item at `checking`, `entered`, wake; dropped item → revive
-//   unlabeled phil  drop (Linear re-reads the labels first, since the removed label's name is inferred)
-//   closed          drop, whatever the state, `ready` included
+//   unlabeled phil  drop (Linear re-reads the labels first, since the removed label's name is inferred);
+//                   a building item's run is stopped first
+//   closed          drop, whatever the state, `ready` and `pr_open` included (the PR is left alone);
+//                   a building item's run is stopped first
 //   reopened        dropped item still labelled phil → revive
-//   commented/edited  on a triaging/checking/waiting item → wake
-//   mention         dropped item → revive if open and labelled; otherwise classify and reply or wake (see onMention)
+//   commented/edited  on a triaging/checking/waiting item → wake; on a building item → a nudge for its
+//                   run, marked as from the ticket (readiness isn't run again)
+//   mention         dropped item → revive if open and labelled; otherwise classify and reply, wake, or
+//                   on a building item nudge its run (see onMention)
 //
 // "Wake" sets items.pending_since to now (the LAST waking event) and arms the alarm. The alarm runs an
 // item once now >= pending_since + COALESCE_MS, so a burst of comments produces one pass. A pass that
@@ -26,6 +31,7 @@ import "./langgraph-runtime";
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import { DurableObject } from "cloudflare:workers";
 import { z } from "zod";
+import * as builds from "./builds";
 import { type ChangesCard, closedRefusal } from "./chat/changes";
 import { otherComment, statusComment, untrackedComment } from "./comments";
 import {
@@ -59,6 +65,7 @@ import {
 import { runIntake } from "./graphs/intake";
 import * as judgeModule from "./judge/judge";
 import { describeError } from "./model/client";
+import { type PrClient, githubPrClient } from "./run/github-pr";
 import { githubAdapter } from "./tickets/github";
 import { linearAccessToken, linearAdapter } from "./tickets/linear";
 import type { Ticket, TicketAdapter, TicketEvent } from "./tickets/types";
@@ -92,6 +99,10 @@ export type AgentHooks = {
   now?: () => number;
   // Replaces the D1 wrapper, so tests can inject write failures.
   db?: SqlDb;
+  // Replaces the RunAgent stub for a run.
+  runAgent?: (runId: string) => builds.RunAgentStub;
+  // Replaces the GitHub client a retry asks whether a closed pull request was merged.
+  github?: PrClient;
 };
 
 // After the nth consecutive intake error, the next attempt waits RETRY_DELAYS_MS[n - 1]. One more
@@ -170,11 +181,42 @@ export class ProjectAgent extends DurableObject<Env> {
   }
 
   /**
-   * A build run of the project ended (PR opened, failed or stopped), so its build slot is free.
-   * Placeholder: Task 8 starts the next queued item here. It goes through the serial chain already.
+   * A run of the project gave up the build slot (it paused or ended). Not a count: the slot is
+   * rescanned and filled if free.
    */
-  runFinished(_projectId: string): Promise<void> {
-    return this.serial(async () => {});
+  runFinished(projectId: string): Promise<void> {
+    return this.serial(() => builds.pumpBuilds(this.builds(), projectId));
+  }
+
+  /** Fills the build slot if it is free. */
+  pumpBuilds(projectId: string): Promise<void> {
+    return this.serial(() => builds.pumpBuilds(this.builds(), projectId));
+  }
+
+  /** Start build: queues a ready item and fills the slot. */
+  requestBuild(projectId: string, itemId: string): Promise<builds.BuildResult> {
+    return this.serial(() => builds.requestBuild(this.builds(), projectId, itemId));
+  }
+
+  /** Retry: a new attempt of a failed, stopped or budget-paused build, or of a closed PR. */
+  retryBuild(projectId: string, itemId: string, note: string | null): Promise<builds.BuildResult> {
+    return this.serial(() => builds.retryBuild(this.builds(), projectId, itemId, note));
+  }
+
+  answerRun(projectId: string, itemId: string, text: string): Promise<builds.BuildResult> {
+    return this.serial(() => builds.answerRun(this.builds(), projectId, itemId, text));
+  }
+
+  nudgeRun(projectId: string, itemId: string, text: string): Promise<builds.BuildResult> {
+    return this.serial(() => builds.nudgeRun(this.builds(), projectId, itemId, text));
+  }
+
+  stopRun(projectId: string, itemId: string): Promise<builds.BuildResult> {
+    return this.serial(() => builds.stopRun(this.builds(), projectId, itemId));
+  }
+
+  raiseRunBudget(projectId: string, itemId: string, usd: number): Promise<builds.BuildResult> {
+    return this.serial(() => builds.raiseRunBudget(this.builds(), projectId, itemId, usd));
   }
 
   /** Runs every item whose wait has passed, then arms the alarm for the next one. */
@@ -233,6 +275,16 @@ export class ProjectAgent extends DurableObject<Env> {
     return this.hooks.adapter ? Promise.resolve(this.hooks.adapter(project)) : adapterFor(this.env, project);
   }
 
+  private builds(): builds.BuildDeps {
+    return {
+      db: this.db,
+      now: () => this.now(),
+      runAgent: this.hooks.runAgent ?? ((runId) => this.env.RUN_AGENT.getByName(runId)),
+      github: () => this.hooks.github ?? githubPrClient(this.env),
+      storage: this.ctx.storage,
+    };
+  }
+
   // Linear knows the app user; GitHub comment authors are numeric user IDs and only the bot slug is
   // configured, so there Phil's own comments are left out by their recorded comment IDs instead.
   private philAuthorIds(project: Project): Set<string> {
@@ -282,7 +334,10 @@ export class ProjectAgent extends DurableObject<Env> {
         await this.onUnlabeled(project, item, event);
         break;
       case "closed":
-        if (item && item.state !== "dropped") await this.drop(item, "closed");
+        if (item && item.state !== "dropped") {
+          if (item.state === "building") await builds.stopForTicket(this.builds(), item, "closed");
+          await this.drop(item, "closed");
+        }
         break;
       case "reopened":
         await this.onReopened(project, item, paused);
@@ -290,6 +345,7 @@ export class ProjectAgent extends DurableObject<Env> {
       case "commented":
       case "edited":
         if (item && ACTIVE_STATES.has(item.state)) await this.wake(item, paused);
+        else if (item?.state === "building") await builds.nudgeFromTicket(this.builds(), item, await this.ticketNews(project, item, event));
         break;
       case "mention":
         // While paused a mention is only logged: no model call, no reply.
@@ -330,7 +386,21 @@ export class ProjectAgent extends DurableObject<Env> {
       }
       if (hasPhilLabel(labels)) return;
     }
+    if (item.state === "building") await builds.stopForTicket(this.builds(), item, "unlabeled");
     await this.drop(item, "unlabeled");
+  }
+
+  // What a building item's run hears of a ticket comment (its text) or edit (the ticket's new title and
+  // description, read again since the event carries neither). builds.ts cuts it short.
+  private async ticketNews(project: Project, item: Item, event: TicketEvent): Promise<string> {
+    if (event.kind === "commented") return event.commentBody ?? "";
+    try {
+      const ticket = await (await this.adapter(project)).getTicket(item.externalId);
+      return `The ticket was edited. Title: ${ticket.title}\n\n${ticket.body}`;
+    } catch (err) {
+      console.error("build.ticket_read_failed", { itemId: item.id, error: errorMessage(err) });
+      return "The ticket was edited (Phil couldn't read its new text).";
+    }
   }
 
   private async onReopened(project: Project, item: Item | null, paused: boolean): Promise<void> {
@@ -351,8 +421,9 @@ export class ProjectAgent extends DurableObject<Env> {
    * closed. Otherwise the comment is classified:
    * - status: reply with the item's status (or "not tracking" on an untracked ticket)
    * - other: reply with what Phil can do
-   * - pick_up: a ready item gets its status (no second "Queued")
-   * - recheck: a ready item goes back to `checking` and gets a new pass (the ticket may have changed)
+   * - pick_up: a ready or building item gets its status (no second "Queued")
+   * - recheck: a ready item goes back to `checking` and gets a new pass (the ticket may have changed);
+   *   on a building item the comment is a nudge for its run, from the ticket
    * - pick_up / recheck: a live item is un-parked and woken; an untracked ticket gets a new item
    * A status reply on an item that needs attention (parked, or its last pass check_failed) says to
    * try `@phil recheck`.
@@ -397,9 +468,12 @@ export class ProjectAgent extends DurableObject<Env> {
       await this.enter(project, event, "mention", false);
       return;
     }
-    if (intent === "status" || (item.state === "ready" && intent === "pick_up")) {
+    const queuedOrBuilding = item.state === "ready" || item.state === "building";
+    if (intent === "status" || (queuedOrBuilding && intent === "pick_up")) {
       return this.reply(project, item, item.externalId, statusComment(item, await itemAttention(db, item)));
     }
+    // A recheck during a build: the comment reaches the run like an edit would. Readiness isn't rerun.
+    if (item.state === "building") return builds.nudgeFromTicket(this.builds(), item, event.commentBody ?? "");
     if (item.state === "ready") {
       await setItem(db, item.id, { state: "checking" });
       await appendEvent(db, item.id, "recheck_requested", { from: "ready" });
@@ -550,8 +624,9 @@ export class ProjectAgent extends DurableObject<Env> {
     await this.wake(item, paused);
   }
 
+  // A dropped item leaves the build queue too; revived, it queues again when it is next found ready.
   private async drop(item: Item, reason: "closed" | "unlabeled"): Promise<void> {
-    await setItem(this.db, item.id, { state: "dropped", pendingSince: null });
+    await setItem(this.db, item.id, { state: "dropped", pendingSince: null, buildQueuedAt: null });
     await appendEvent(this.db, item.id, "dropped", { reason });
   }
 
@@ -612,6 +687,8 @@ export class ProjectAgent extends DurableObject<Env> {
     if (paused) {
       // item_events.at is wall-clock time, so the pause start is too.
       await this.ctx.storage.put("pausedAt", Date.now());
+      // A running build finishes its round, then holds until the project is resumed.
+      await builds.holdBuilds(this.builds(), projectId);
       return;
     }
     const pausedAt = (await this.ctx.storage.get<number>("pausedAt")) ?? 0;
@@ -627,6 +704,8 @@ export class ProjectAgent extends DurableObject<Env> {
       if (!(await this.isParked(id))) await setItem(db, id, { pendingSince: now });
     }
     await this.scheduleNext(projectId);
+    // Held builds queue again, and the slot is filled.
+    await builds.releaseBuilds(this.builds(), projectId);
   }
 
   // ---------- the alarm ----------
@@ -656,7 +735,8 @@ export class ProjectAgent extends DurableObject<Env> {
   }
 
   // One due item. pending_since is cleared only once the pass is settled (it ran, or its error is
-  // recorded and the retry set); the serial chain means no event can arrive in between.
+  // recorded and the retry set); the serial chain means no event can arrive in between. An item the
+  // pass found ready is queued to build, and the slot filled.
   private async runDue(project: Project, id: string): Promise<void> {
     const db = this.db;
     const item = await getItem(db, id);
@@ -665,8 +745,9 @@ export class ProjectAgent extends DurableObject<Env> {
       await setItem(db, id, { pendingSince: null });
       return;
     }
+    let state: ItemState;
     try {
-      await runIntake({
+      state = await runIntake({
         env: this.env,
         db,
         project,
@@ -689,5 +770,15 @@ export class ProjectAgent extends DurableObject<Env> {
       return;
     }
     await setItem(db, id, { pendingSince: null });
+    if (state === "ready") {
+      try {
+        const d = this.builds();
+        await builds.queueBuild(d, item);
+        await builds.pumpBuilds(d, project.id);
+      } catch (err) {
+        // For Phil's developers. The pass is settled; the item waits for the next pump, or Start build.
+        console.error("build.queue_failed", { itemId: id, error: errorMessage(err) });
+      }
+    }
   }
 }

@@ -8,6 +8,7 @@ import { COALESCE_MS, type ProjectAgent } from "../src/project-agent";
 import type { ProjectSettings } from "../src/db/repo";
 import type { PlanningOptions, Ticket, TicketAdapter, TicketChanges } from "../src/tickets/types";
 import { type Scripted, ScriptedChatModel } from "./support/fake-chat-model";
+import { idleRunAgents } from "./support/idle-run-agent";
 
 const db = d1Sql(env.DB);
 
@@ -115,7 +116,11 @@ async function setup(converse: Scripted[], match: Scripted[] = [], settings: Pro
   const converseModel = new ScriptedChatModel(converse);
   const matchModel = new ScriptedChatModel(match);
   await runInDurableObject(stub, (agent: ProjectAgent) => {
-    agent.hooks = { adapter: () => adapter, model: async (step) => (step === "match_ticket" ? matchModel : converseModel) };
+    agent.hooks = {
+      adapter: () => adapter,
+      model: async (step) => (step === "match_ticket" ? matchModel : converseModel),
+      runAgent: idleRunAgents().stub,
+    };
   });
 
   const connect = async () => {
@@ -266,7 +271,8 @@ describe("chat over WebSocket", { timeout: 30_000 }, () => {
     expect(human).toContain("Agreed in chat with the project owner:");
     expect(human).toContain("A 'Gift wrap' tickbox appears on the checkout page");
     expect(human.indexOf("Agreed in chat")).toBeLessThan(human.indexOf("<ticket>"));
-    expect((await getItemByExternal(db, t.project.id, "github", "id-1"))?.state).toBe("ready");
+    // Found ready, it is queued and its build starts.
+    expect((await getItemByExternal(db, t.project.id, "github", "id-1"))?.state).toBe("building");
   });
 
   test("a matched item that is already ready stays ready: no intake pass and no Queued comment", async () => {
