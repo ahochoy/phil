@@ -754,7 +754,11 @@ const RUN_COLUMNS: Record<string, { column: string; json?: boolean; bool?: boole
   branchPushed: { column: "branch_pushed", bool: true },
 };
 
-export async function updateRun(db: SqlDb, id: string, patch: Partial<Run>): Promise<void> {
+/**
+ * Sets the run's fields. With `onlyFrom`, only while its status is one of those (in the same
+ * statement, so a status written meanwhile by someone else is never overwritten).
+ */
+export async function updateRun(db: SqlDb, id: string, patch: Partial<Run>, onlyFrom?: readonly RunStatus[]): Promise<void> {
   const sets: string[] = [];
   const params: unknown[] = [];
   for (const [key, value] of Object.entries(patch)) {
@@ -766,7 +770,13 @@ export async function updateRun(db: SqlDb, id: string, patch: Partial<Run>): Pro
   }
   if (sets.length === 0) return;
   params.push(id);
-  await db.run(`UPDATE runs SET ${sets.join(", ")} WHERE id = ?`, params);
+  if (onlyFrom === undefined) {
+    await db.run(`UPDATE runs SET ${sets.join(", ")} WHERE id = ?`, params);
+    return;
+  }
+  if (onlyFrom.length === 0) return;
+  params.push(...onlyFrom);
+  await db.run(`UPDATE runs SET ${sets.join(", ")} WHERE id = ? AND status IN (${onlyFrom.map(() => "?").join(", ")})`, params);
 }
 
 // The item's newest attempt.

@@ -1,7 +1,7 @@
 import { applyD1Migrations, runInDurableObject, type D1Migration } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, test } from "vitest";
-import { createProject, createRun, listModelCalls, upsertItem } from "../../src/db/repo";
+import { createProject, createRun, listModelCalls, updateRun, upsertItem } from "../../src/db/repo";
 import { d1Sql } from "../../src/db/sql";
 import type { Env } from "../../src/env";
 import type { AgentCallUsage, OutboundCtx } from "../../src/run/outbound";
@@ -142,6 +142,11 @@ describe("RunAgent outbound state", () => {
       await agent.recordAgentCall({ ...USAGE, costUsd: 1.25 });
       expect(await agent.outboundContext()).toMatchObject({ roundToken: "round-xyz", pushBranch: "phil/one", pushSha: "c".repeat(40), budgetLeftUsd: 3.75 });
       expect(await agent.budgetLeftUsd()).toBe(3.75);
+
+      // Stopped in the database (the project couldn't reach the agent): no grant is honoured from
+      // here, even with the agent's own storage still holding them.
+      await updateRun(db, run.id, { status: "stopped", outcome: "Ticket closed" });
+      expect(await agent.outboundContext()).toMatchObject({ roundToken: null, pushBranch: null, pushSha: null });
     });
 
     const calls = await listModelCalls(db, item.id);

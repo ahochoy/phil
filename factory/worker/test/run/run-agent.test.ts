@@ -105,6 +105,12 @@ async function setup(opts: Opts = {}) {
   const dbFaults: Fault[] = [];
   // Reads that find nothing (a row deleted under the run), while a predicate matches.
   const dbHides: Fault[] = [];
+  // Something done once just before the first write that matches: someone else's write, interleaved.
+  const beforeWrite: { when: Fault; run: () => Promise<void> }[] = [];
+  const interleave = async (sql: string, params: unknown[]) => {
+    const i = beforeWrite.findIndex((h) => h.when(sql, params));
+    if (i >= 0) await beforeWrite.splice(i, 1)[0].run();
+  };
   const agentDb: SqlDb = {
     ...db,
     async first(sql, params) {
@@ -114,10 +120,12 @@ async function setup(opts: Opts = {}) {
     },
     async run(sql, params) {
       trip(dbFaults, sql, params);
+      await interleave(sql, params);
       return db.run(sql, params);
     },
     async batch(statements) {
       for (const s of statements) trip(dbFaults, s.sql, s.params);
+      for (const s of statements) await interleave(s.sql, s.params);
       return db.batch(statements);
     },
   };
@@ -307,6 +315,7 @@ async function setup(opts: Opts = {}) {
     seen,
     dbFaults,
     dbHides,
+    beforeWrite,
     crashOnce,
     crash,
     githubFaults,
@@ -906,6 +915,22 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       await t.drive();
 
       expect(await t.current()).toMatchObject({ status: "stopped", outcome: "Stopped by you" });
+      expect(t.finished).toEqual([t.project.id]);
+    });
+
+    test("a pause doesn't overwrite a stop written to the database meanwhile; the run finishes stopped", async () => {
+      const t = await setup({ plan: { question: "Which page?" } });
+      // The project couldn't reach the agent, so it stopped the run in the database, just as the
+      // pause was being applied.
+      t.beforeWrite.push({
+        when: (sql, params) => sql.startsWith("INSERT INTO run_events") && params.includes("Asked you: Which page?"),
+        run: () => updateRun(db, t.run.id, { status: "stopped", outcome: "Ticket closed", endedAt: Date.now() }),
+      });
+      await t.drive();
+
+      expect(await t.current()).toMatchObject({ status: "stopped", outcome: "Ticket closed", question: null });
+      expect(t.sandbox.destroyed).toBe(true);
+      expect(t.prs).toEqual([]);
       expect(t.finished).toEqual([t.project.id]);
     });
 

@@ -27,11 +27,11 @@ import {
   type RunStatus,
   activeRun,
   appendEvent,
+  appendRunEvent,
   buildBudget,
   createRun,
   getItem,
   getProject,
-  getRun,
   latestRun,
   listProjectRuns,
   listRuns,
@@ -113,17 +113,19 @@ export async function pumpBuilds(d: BuildDeps, projectId: string): Promise<void>
     if (await fillSlot(d, project)) failed = true;
   }
   if (await deliverRetryNotes(d)) failed = true;
+  // A stop still pending (from this pump or an earlier call) keeps its retry armed.
+  if ((await d.storage.list({ prefix: PENDING_STOP, limit: 1 })).size > 0) failed = true;
   if (failed) await d.retryLater();
   else await d.settled();
 }
 
-// True if a start failed.
+// True if a start or a stop failed (the pump ends there).
 async function fillSlot(d: BuildDeps, project: Project): Promise<boolean> {
   for (const run of await listProjectRuns(d.db, project.id, ["queued"])) {
     const item = await getItem(d.db, run.itemId);
     if (item?.state !== "building") {
       // Its ticket was closed or unlabelled (or the item moved on): it must not build.
-      await endRun(d, run, "dropped");
+      if (!(await endRun(d, run, "dropped"))) return true;
       continue;
     }
     const started = await startRun(d, run);
@@ -169,19 +171,30 @@ export async function queueBuild(d: BuildDeps, item: Item): Promise<void> {
   await setItem(d.db, item.id, { buildQueuedAt: item.buildQueuedAt ?? d.now() });
 }
 
-// A retry's note goes to the new run as the user's first nudge, once that run has started; until it is
-// delivered it waits in storage. True if a delivery failed.
+// A retry's note, for the item's next attempt: the first run with an attempt above `after`.
+type RetryNote = { note: string; after: number };
+
+// A retry's note goes to the new attempt as the user's first nudge, once that run has started; until
+// it is delivered it waits in storage (however long the new attempt waits for the slot). True if a
+// delivery failed.
 async function deliverRetryNotes(d: BuildDeps): Promise<boolean> {
   let failed = false;
-  for (const [key, note] of await d.storage.list<string>({ prefix: RETRY_NOTE })) {
-    const run = await latestRun(d.db, key.slice(RETRY_NOTE.length));
-    if (!run || !LIVE.has(run.status)) {
-      await d.storage.delete(key); // its run ended before it started: nothing to tell
+  for (const [key, pending] of await d.storage.list<RetryNote>({ prefix: RETRY_NOTE })) {
+    const itemId = key.slice(RETRY_NOTE.length);
+    const run = await latestRun(d.db, itemId);
+    if (!run || run.attempt <= pending.after) {
+      // The new attempt isn't made yet. Its item waits for it, unless the item has moved on.
+      const item = await getItem(d.db, itemId);
+      if (!item || item.state !== "ready") await d.storage.delete(key);
+      continue;
+    }
+    if (!LIVE.has(run.status)) {
+      await d.storage.delete(key); // the new attempt ended before it started: nothing to tell
       continue;
     }
     if (run.startedAt === null) continue;
     try {
-      const reply = await d.runAgent(run.id).nudge(note, "user");
+      const reply = await d.runAgent(run.id).nudge(pending.note, "user");
       if (!reply.ok) continue; // not started on its side yet: next pump
       await d.storage.delete(key);
     } catch (err) {
@@ -197,39 +210,58 @@ async function deliverRetryNotes(d: BuildDeps): Promise<boolean> {
 // Ends a live run for this reason. One whose agent never started is ended in the database; any other
 // is stopped by its agent, and if that can't be reached, ended in the database (the agent checks it
 // before pushing and before opening a PR) with the stop retried on later pumps.
-async function endRun(d: BuildDeps, run: Run, reason: StopReason): Promise<void> {
+// A stop that couldn't reach its run, retried on each pump. `failures`: retries that failed so far.
+type PendingStop = { reason: StopReason; itemId: string; failures: number };
+// After this many failed retries the run's feed says the stop hasn't got through (once).
+const STOP_NOTICE_AFTER = 3;
+const STOP_NOTICE = "Couldn't reach this build to stop it; retrying";
+
+// True if the stop reached the run (or none was needed); false if it is left pending.
+async function endRun(d: BuildDeps, run: Run, reason: StopReason): Promise<boolean> {
   if (run.startedAt === null) {
     await endInDatabase(d, run, reason);
-    return;
+    return true;
   }
   try {
     await d.runAgent(run.id).stop(reason);
     await d.storage.delete(PENDING_STOP + run.id);
+    return true;
   } catch (err) {
     logFailure("build.stop_failed", { runId: run.id, reason }, err);
     await endInDatabase(d, run, reason);
-    await d.storage.put(PENDING_STOP + run.id, reason);
+    await d.storage.put(PENDING_STOP + run.id, { reason, itemId: run.itemId, failures: 0 } satisfies PendingStop);
     await d.retryLater();
+    return false;
   }
 }
 
+// Only a live run is ended here, in one statement: an ending the run reached meanwhile (a PR opened,
+// a failure, its own stop) is never overwritten.
 async function endInDatabase(d: BuildDeps, run: Run, reason: StopReason): Promise<void> {
-  const fresh = await getRun(d.db, run.id);
-  if (fresh && LIVE.has(fresh.status)) await updateRun(d.db, run.id, { status: "stopped", outcome: STOP_OUTCOMES[reason], endedAt: d.now() });
+  await updateRun(d.db, run.id, { status: "stopped", outcome: STOP_OUTCOMES[reason], endedAt: d.now() }, [...LIVE]);
   if (reason === "user") await setItemStateUnlessDropped(d.db, run.itemId, "stopped");
 }
 
 // True if a stop still can't reach its run.
 async function retryPendingStops(d: BuildDeps): Promise<boolean> {
   let failed = false;
-  for (const [key, reason] of await d.storage.list<StopReason>({ prefix: PENDING_STOP })) {
+  for (const [key, pending] of await d.storage.list<PendingStop>({ prefix: PENDING_STOP })) {
     const runId = key.slice(PENDING_STOP.length);
     try {
-      await d.runAgent(runId).stop(reason);
+      await d.runAgent(runId).stop(pending.reason);
       await d.storage.delete(key);
     } catch (err) {
-      logFailure("build.stop_retry_failed", { runId, reason }, err);
+      logFailure("build.stop_retry_failed", { runId, reason: pending.reason }, err);
       failed = true;
+      const failures = pending.failures + 1;
+      try {
+        // So the wait isn't silent: the project's builds are held until this stop gets through. Written
+        // before the count, so a failed write is tried again on the next retry.
+        if (failures === STOP_NOTICE_AFTER) await appendRunEvent(d.db, { id: runId, itemId: pending.itemId }, "error", STOP_NOTICE);
+        await d.storage.put(key, { ...pending, failures } satisfies PendingStop);
+      } catch (noticeErr) {
+        logFailure("build.stop_notice_failed", { runId }, noticeErr);
+      }
     }
   }
   return failed;
@@ -265,7 +297,7 @@ export async function retryBuild(d: BuildDeps, projectId: string, itemId: string
   }
   if (budgetPaused && latest) await endRun(d, latest, "retry");
   await setItem(d.db, item.id, { state: "ready", buildQueuedAt: d.now() });
-  if (note) await d.storage.put(RETRY_NOTE + item.id, note);
+  if (note) await d.storage.put(RETRY_NOTE + item.id, { note, after: latest?.attempt ?? 0 } satisfies RetryNote);
   else await d.storage.delete(RETRY_NOTE + item.id);
   await appendEvent(d.db, item.id, "retry_requested", { note });
   await pumpQuietly(d, projectId);

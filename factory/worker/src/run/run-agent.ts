@@ -271,12 +271,15 @@ export class RunAgent extends DurableObject<Env> {
     const run = await this.run();
     const project = await getProject(this.db, run.projectId);
     if (!project) throw new Error(`project ${run.projectId} of run ${run.id} not found`);
+    // Ended in the database (stopped by the project when it couldn't reach this agent): no grant is
+    // honoured, whatever storage still holds, until finishing up revokes them.
+    const live = !TERMINAL.has(run.status);
     return {
       repo: project.repo,
       registries: registryHosts(project),
-      roundToken: this.kv.get<string>("roundToken") ?? null,
-      pushBranch: this.kv.get<string>("pushBranch") ?? null,
-      pushSha: this.kv.get<string>("pushSha") ?? null,
+      roundToken: live ? (this.kv.get<string>("roundToken") ?? null) : null,
+      pushBranch: live ? (this.kv.get<string>("pushBranch") ?? null) : null,
+      pushSha: live ? (this.kv.get<string>("pushSha") ?? null) : null,
       budgetLeftUsd: run.budgetUsd - run.spentUsd,
     };
   }
@@ -400,7 +403,17 @@ export class RunAgent extends DurableObject<Env> {
     // Answered (or released) and started again during an earlier try at this pause: the run is running
     // again and holds the slot, so a replay neither puts the pause back over it nor frees the slot.
     if (!this.kv.get<boolean>("resumeRequested")) {
-      await updateRun(this.db, run.id, { status: p.status, question: p.question, questionKind: p.kind });
+      // Only over `running`: a stop the project wrote to the database meanwhile (it couldn't reach this
+      // agent), or an answer already given on a replay, isn't overwritten.
+      await updateRun(this.db, run.id, { status: p.status, question: p.question, questionKind: p.kind }, ["running"]);
+      const fresh = await getRun(this.db, run.id);
+      if (fresh && TERMINAL.has(fresh.status) && !this.ended()) {
+        // Ended from outside: finishing up (next, in this alarm) applies that ending and frees the slot.
+        this.revokeGrants();
+        this.kv.put("ending", { status: fresh.status, outcome: fresh.outcome ?? "", endedAt: fresh.endedAt ?? this.now() } satisfies Ending);
+        this.kv.put("step", "finish" satisfies Step);
+        return;
+      }
       await this.releaseSlot(run);
     }
     if (this.kv.get<Step>("step") !== "pause") return; // stopped meanwhile: finishing up is armed

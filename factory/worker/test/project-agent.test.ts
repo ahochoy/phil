@@ -16,6 +16,7 @@ import {
   getRun,
   itemAttention,
   listEvents,
+  listRunEvents,
   listRuns,
   setItem,
   updateRun,
@@ -241,7 +242,12 @@ async function setup(kind: "github" | "linear" = "github") {
   const { judge, calls, script } = fakeJudge();
   const clock = { t: Date.now() };
   // Faults injected into the agent's database writes.
-  const faults = { intakeErrorWrite: false, projectRead: 0 };
+  const faults = {
+    intakeErrorWrite: false,
+    projectRead: 0,
+    // Run once, just before the agent's next write that stops a run: someone else's write, interleaved.
+    beforeRunStop: undefined as (() => Promise<void>) | undefined,
+  };
   const agentDb: SqlDb = {
     ...db,
     async first<T>(sql: string, params: unknown[]) {
@@ -255,6 +261,11 @@ async function setup(kind: "github" | "linear" = "github") {
       // appendEvent's params are [id, itemId, at, kind, detail].
       if (faults.intakeErrorWrite && sql.startsWith("INSERT INTO item_events") && params[3] === "intake_error") {
         throw new Error("D1 unavailable");
+      }
+      if (faults.beforeRunStop && sql.startsWith("UPDATE runs SET") && params.includes("stopped")) {
+        const hook = faults.beforeRunStop;
+        faults.beforeRunStop = undefined;
+        await hook();
       }
       return db.run(sql, params);
     },
@@ -1331,6 +1342,97 @@ describe("ProjectAgent: the build slot", { timeout: 30_000 }, () => {
       [second.id, ["Use the cart page", "user"]],
       [second.id, ["Use the cart page", "user"]],
     ]);
+  });
+
+  test("a retry while another build holds the slot: its note waits for the new attempt's start", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const busy = await t.existing("ready");
+    await t.stub.requestBuild(pid, busy.id);
+    const [busyRun] = await t.runsOf(busy.id);
+    const item = await t.existing("failed");
+    const first = await createRun(db, item, { attempt: 1, budgetUsd: 5, branch: "phil/x" });
+    await updateRun(db, first.id, { status: "failed" });
+
+    expect(await t.stub.retryBuild(pid, item.id, "Use the cart page")).toEqual({ ok: true });
+    expect(await t.runsOf(item.id)).toHaveLength(1);
+    // Pumps while the slot is still busy: the old attempt having ended doesn't lose the note.
+    await t.stub.pumpBuilds(pid);
+    expect(t.runs.of("nudge")).toEqual([]);
+
+    await updateRun(db, busyRun.id, { status: "pr_open" });
+    await t.stub.runFinished(pid);
+    const [, second] = await t.runsOf(item.id);
+    expect(second).toMatchObject({ attempt: 2, status: "running" });
+    expect(t.runs.of("nudge").map((c) => [c.runId, c.args])).toEqual([[second.id, ["Use the cart page", "user"]]]);
+    await t.stub.pumpBuilds(pid);
+    expect(t.runs.of("nudge")).toHaveLength(1);
+  });
+
+  test("a stop that fails inside the pump ends the pump, and its retry stays armed", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const dropped = await t.existing("dropped");
+    const run = await createRun(db, dropped, { attempt: 1, budgetUsd: 5, branch: "phil/x" });
+    await updateRun(db, run.id, { status: "queued", startedAt: t.clock.t });
+    const next = await t.existing("ready", { buildQueuedAt: t.clock.t });
+    t.runs.faults.stop = 1;
+
+    await t.stub.pumpBuilds(pid);
+
+    expect(t.runs.of("stop")).toHaveLength(1);
+    expect(await getRun(db, run.id)).toMatchObject({ status: "stopped", outcome: "The item was dropped" });
+    // Nothing new starts beside a run whose stop hasn't reached it.
+    expect(await t.runsOf(next.id)).toEqual([]);
+    expect(await t.alarmAt()).toBe(t.clock.t + 60_000);
+
+    t.advance(60_000);
+    await t.alarm();
+    expect(t.runs.of("stop")).toHaveLength(2);
+    expect((await t.runsOf(next.id))[0]?.status).toBe("running");
+  });
+
+  test("a stop written to the database never overwrites an ending the run reached meanwhile", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const a = await t.existing("ready");
+    await t.stub.requestBuild(pid, a.id);
+    const [run] = await t.runsOf(a.id);
+    t.runs.faults.stop = 1;
+    // The run opened its PR just as the project, unable to reach it, wrote the stop.
+    t.faults.beforeRunStop = () => updateRun(db, run.id, { status: "pr_open", outcome: "PR #7 opened" });
+
+    await t.send(t.event("closed", a.externalId));
+
+    expect(await getRun(db, run.id)).toMatchObject({ status: "pr_open", outcome: "PR #7 opened" });
+  });
+
+  test("a stop that still can't reach its run after 3 retries says so in the run's feed, once", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const a = await t.existing("ready");
+    await t.stub.requestBuild(pid, a.id);
+    const [run] = await t.runsOf(a.id);
+    t.runs.faults.stop = 5;
+    const notice = "Couldn't reach this build to stop it; retrying";
+    const notices = async () => (await listRunEvents(db, run.id)).filter((e) => e.text === notice);
+
+    await t.send(t.event("closed", a.externalId));
+    for (const wait of [60_000, 120_000]) {
+      t.advance(wait);
+      await t.alarm();
+    }
+    expect(await notices()).toEqual([]);
+    t.advance(240_000);
+    await t.alarm();
+    expect(await notices()).toHaveLength(1);
+    t.advance(480_000);
+    await t.alarm();
+    expect(await notices()).toHaveLength(1);
+    t.advance(960_000);
+    await t.alarm();
+    expect(t.runs.of("stop")).toHaveLength(6);
+    expect(await notices()).toHaveLength(1);
   });
 
   test("ticket closed when the stop can't reach the run: stopped in the database, item dropped, stop retried", async () => {
