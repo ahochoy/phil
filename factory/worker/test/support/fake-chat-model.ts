@@ -3,7 +3,9 @@ import { AIMessageChunk } from "@langchain/core/messages";
 import { BaseChatModel, type BaseChatModelCallOptions } from "@langchain/core/language_models/chat_models";
 import { ChatGenerationChunk, type ChatResult } from "@langchain/core/outputs";
 
-export type ScriptedCall = { name: string; args: Record<string, unknown> };
+// A tool call. String args are streamed as they are, so a test can send args that aren't JSON, and
+// noId drops the call's id; LangChain reads either as a malformed call.
+export type ScriptedCall = { name: string; args: Record<string, unknown> | string; noId?: boolean };
 
 // One scripted reply: a structured answer (sent back as a call to the first bound tool), plain text,
 // which the structured-output parser can't read, tool calls by name (optionally after some text), as
@@ -75,15 +77,26 @@ export class ScriptedChatModel extends BaseChatModel<ScriptedCallOptions> {
 
   async _generate(messages: BaseMessage[], options: ScriptedCallOptions): Promise<ChatResult> {
     const next = this.nextStep(messages, options);
+    const calls = this.scriptedCalls(next).map((call, i) => ({ ...call, id: call.noId ? undefined : `call_${this.prompts.length}_${i}` }));
+    const wellFormed = (call: (typeof calls)[number]) => typeof call.args !== "string" && call.id !== undefined;
     // A chunk, since the base tool-call parser accepts only AIMessageChunk.
     const message = new AIMessageChunk({
       content: "text" in next ? (next.text ?? "") : "",
-      tool_calls: this.scriptedCalls(next).map((call, i) => ({
-        id: `call_${this.prompts.length}_${i}`,
+      tool_calls: calls.filter(wellFormed).map((call) => ({
+        id: call.id,
         name: call.name,
-        args: call.args,
+        args: call.args as Record<string, unknown>,
         type: "tool_call" as const,
       })),
+      invalid_tool_calls: calls
+        .filter((call) => !wellFormed(call))
+        .map((call) => ({
+          id: call.id,
+          name: call.name,
+          args: typeof call.args === "string" ? call.args : JSON.stringify(call.args),
+          error: "Malformed args.",
+          type: "invalid_tool_call" as const,
+        })),
       usage_metadata: FAKE_USAGE,
       response_metadata: { model_name: "scripted" },
     });
@@ -106,7 +119,13 @@ export class ScriptedChatModel extends BaseChatModel<ScriptedCallOptions> {
       const message = new AIMessageChunk({
         content: "",
         tool_call_chunks: [
-          { id: `call_${this.prompts.length}_${i}`, name: call.name, args: JSON.stringify(call.args), index: i, type: "tool_call_chunk" },
+          {
+            id: call.noId ? undefined : `call_${this.prompts.length}_${i}`,
+            name: call.name,
+            args: typeof call.args === "string" ? call.args : JSON.stringify(call.args),
+            index: i,
+            type: "tool_call_chunk",
+          },
         ],
       });
       yield new ChatGenerationChunk({ text: "", message });

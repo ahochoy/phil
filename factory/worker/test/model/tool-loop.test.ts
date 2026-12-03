@@ -1,4 +1,4 @@
-import { type BaseMessage, HumanMessage, ToolMessage } from "@langchain/core/messages";
+import { type AIMessage, type BaseMessage, HumanMessage, ToolMessage } from "@langchain/core/messages";
 import { describe, expect, test } from "vitest";
 import { z } from "zod";
 import { type ChatTool, MAX_ROUNDS, RESULT_CHARS, runToolLoop } from "../../src/model/tool-loop";
@@ -110,10 +110,48 @@ describe("runToolLoop", () => {
     expect(tool.runs).toHaveLength(MAX_ROUNDS);
     expect(result.rounds).toBe(9);
     expect(result.text).toBe("Here's what I found.");
-    expect(model.boundTools[MAX_ROUNDS - 1]).toEqual(["get_ticket"]);
-    expect(model.boundTools[MAX_ROUNDS]).toEqual([]);
+    // The final call keeps the tools bound (Anthropic rejects tool history without tool definitions).
+    expect(model.boundTools[MAX_ROUNDS]).toEqual(["get_ticket"]);
     const last = model.prompts[MAX_ROUNDS];
     expect(last.at(-1)?.text).toBe("Answer now with what you've found; don't call tools.");
+  });
+
+  test("ignores tool calls in the final round and falls back when it wrote nothing", async () => {
+    const script: Scripted[] = Array.from({ length: MAX_ROUNDS + 1 }, () => ({
+      calls: [{ name: "get_ticket", args: { key: "HHA-1" } }],
+    }));
+    const model = new ScriptedChatModel(script);
+    const tool = ticketTool(async () => "priority: high");
+
+    const result = await runToolLoop(model, ask(), [tool], recorder().hooks);
+
+    expect(tool.runs).toHaveLength(MAX_ROUNDS);
+    expect(result.rounds).toBe(9);
+    expect(result.text).toBe("I ran out of lookups for this turn. Ask me to keep going and I'll pick up from here.");
+  });
+
+  test("answers a malformed call with an error and keeps going", async () => {
+    const model = new ScriptedChatModel([
+      { calls: [{ name: "get_ticket", args: "not json" }], text: "Let me check. " },
+      { calls: [{ name: "get_ticket", args: { key: "HHA-1" }, noId: true }] },
+      { text: "It's high priority." },
+    ]);
+    const tool = ticketTool(async () => "priority: high");
+    const { events, hooks } = recorder();
+
+    const result = await runToolLoop(model, ask(), [tool], hooks);
+
+    expect(tool.runs).toEqual([]);
+    expect(events.filter((e) => e === "status:Running get_ticket…")).toHaveLength(2);
+    for (const prompt of [model.prompts[1], model.prompts[2]]) {
+      const reply = toolMessages(prompt).at(-1);
+      expect(reply?.text).toMatch(/^<tool_result>Error: invalid arguments: /);
+      // The result answers a call the AI message carries, by the same id.
+      const ai = prompt.at(-2) as AIMessage;
+      expect(ai.tool_calls?.map((c) => c.id)).toContain(reply?.tool_call_id);
+    }
+    expect(result.text).toBe("It's high priority.");
+    expect(result.rounds).toBe(3);
   });
 
   test("caps a long result", async () => {
