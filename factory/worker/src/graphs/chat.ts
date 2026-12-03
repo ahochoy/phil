@@ -1,11 +1,16 @@
 // The chat graph: one thread per chat (`chat:<id>`). The user talks a task through with Phil; once the
 // goal is settled Phil looks for a ticket that is the same work, the user confirms with one tap, and
-// Phil comments on that ticket or files a new one, then hands the item to intake.
+// Phil comments on that ticket or files a new one, then hands the item to intake. In `converse` Phil
+// can also read the project's tickets and code and propose or make ticket changes (chat/tools.ts);
+// the changes card's Apply and Cancel run outside the graph.
 //
 //   START → converse ─┬─ not settled ─→ listen (interrupt: next message) ─→ converse
 //                     └─ settled ─→ find_ticket → confirm (interrupt: the tap) ─┬─ a message ─→ converse
 //                                                                               └─ use / file_new
 //                                            hand_off → END ←─ file_or_comment ←┘
+//
+// A message after END starts a new run on the same thread: the conversation carries on, and the goal
+// and filing progress start over.
 //
 // As in the intake graph, the nodes that wait (`listen`, `confirm`) only interrupt, and the nodes with
 // side effects (model calls, comments, tickets) never do: LangGraph reruns an interrupted node from its
@@ -18,13 +23,26 @@ import "../langgraph-runtime";
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import { AIMessage, type BaseMessage, HumanMessage, SystemMessage } from "@langchain/core/messages";
 import { Annotation, Command, END, START, StateGraph, interrupt } from "@langchain/langgraph";
+import {
+  type ChangeRow,
+  type ChangesCard,
+  type PickUp,
+  applyRows,
+  cancelPending,
+  changesThisChat,
+  pendingChanges,
+} from "../chat/changes";
+import { type Surfaced, type ToolContext, chatTools } from "../chat/tools";
 import { D1CheckpointSaver } from "../checkpoint/d1-saver";
+import { type CodeReader, codeReader } from "../code/github-code";
 import { agreedGoalComment } from "../comments";
 import { type ProjectContext, loadProjectContext } from "../context";
 import {
+  type ActionMode,
   type Item,
   type Project,
   type Step,
+  actionMode,
   appendEvent,
   getChat,
   getItem,
@@ -38,7 +56,8 @@ import type { Env } from "../env";
 import * as judgeModule from "../judge/judge";
 import { type ChatTurn, type JudgeDeps, JudgeError, type SettledGoal, contextText } from "../judge/judge";
 import conversePrompt from "../judge/prompts/converse.md";
-import { makeChatModel, modelFor, streamReply } from "../model/client";
+import { makeChatModel, modelFor } from "../model/client";
+import { runToolLoop } from "../model/tool-loop";
 import type { Ticket, TicketAdapter } from "../tickets/types";
 
 export type ChatDeps = {
@@ -53,9 +72,14 @@ export type ChatDeps = {
   // Starts intake for the filed item. The ProjectAgent passes its own scheduling path (with the pause
   // handling); `created` is false when the ticket already had an item.
   handOff?: (item: Item, created: boolean) => Promise<void>;
+  // Queues an existing ticket for Phil (the pick_up tool). The ProjectAgent passes its own lifecycle.
+  pickUp: PickUp;
+  // Reads the project's code. Left undefined, the chat reads the project's repo through the GitHub
+  // App; null means no code reading (the tools say the app isn't installed).
+  code?: CodeReader | null;
 };
 
-export type ChatInput = { text: string } | { confirm: "use" | "file_new" };
+export type ChatInput = { text: string } | { confirm: "use" | "file_new" } | { changes: "apply" | "cancel" };
 // The match shows who opened the ticket and how it starts, so the owner can spot a ticket an outsider
 // wrote to be matched. `preview` is plain text; the page must render it as text.
 export type ConfirmCard = {
@@ -63,10 +87,13 @@ export type ConfirmCard = {
   draft: { title: string; body: string };
 };
 export type FiledItem = { id: string; externalKey: string; url: string };
-/** What one turn produced, in the order the socket sends it: reply, confirm card, filed, error. */
-export type ChatOutput = { reply?: string; confirm?: ConfirmCard; filed?: FiledItem; error?: string };
-/** A chat rebuilt from its thread: the messages, plus the confirm card or the filed item if there is one. */
-export type ChatHistory = { messages: ChatTurn[]; confirm?: ConfirmCard; filed?: FiledItem };
+/** What one turn produced, in the order the socket sends it: reply, changes card, confirm card, filed, error. */
+export type ChatOutput = { reply?: string; changes?: ChangesCard; confirm?: ConfirmCard; filed?: FiledItem; error?: string };
+/**
+ * A chat rebuilt from its thread: the messages, plus the changes waiting for Apply, the confirm card
+ * and the filed item, each if there is one.
+ */
+export type ChatHistory = { messages: ChatTurn[]; changes?: ChangesCard; confirm?: ConfirmCard; filed?: FiledItem };
 
 type Goal = { title: string; body: string };
 type TicketRef = { externalId: string; externalKey: string; url: string; title: string; author: string; preview: string };
@@ -120,6 +147,11 @@ const ChatState = Annotation.Root({
   progress: latest<Progress>(() => NO_PROGRESS),
   // Set when a step failed; the turn ends at a wait.
   failed: latest<boolean>(() => false),
+  // Tickets a search or list returned in this chat, the change tools' targets; it only grows.
+  surfaced: Annotation<Surfaced>({
+    reducer: (old, added) => [...old, ...added.filter((s) => !old.some((o) => o.key === s.key))],
+    default: () => [],
+  }),
 });
 type S = typeof ChatState.State;
 
@@ -151,10 +183,24 @@ function ref(ticket: Ticket): TicketRef {
   };
 }
 
-// The conversation as chat messages. The project context rides in the first user message, so the
-// system prompt stays static (the cache prefix).
-function promptMessages(turns: ChatTurn[], ctx: ProjectContext): BaseMessage[] {
-  const context = `<project_context>\n${contextText(ctx)}\n</project_context>\n\n`;
+const MODE_LINES: Record<ActionMode, string> = {
+  cautious: "Action mode: cautious (every change waits for the user's tap on Apply)",
+  trusted: "Action mode: trusted (changes to tickets the user named apply at once; others wait for the user's tap on Apply)",
+};
+
+/** What the chat has done so far, for the model: the action mode, the tickets it surfaced and its changes. */
+function chatStateText(mode: ActionMode, surfaced: Surfaced, changes: ChangeRow[]): string {
+  const tickets = surfaced.length ? surfaced.map((s) => `- ${s.key} ${s.title}`).join("\n") : "none";
+  const rows = changes.length
+    ? changes.map((r) => `- ${r.externalKey} ${r.field}: ${r.from ?? "none"} → ${r.to} (${r.status}${r.error ? `: ${r.error}` : ""})`).join("\n")
+    : "none";
+  return `${MODE_LINES[mode]}\n\nTickets in this chat:\n${tickets}\n\nChanges in this chat:\n${rows}`;
+}
+
+// The conversation as chat messages. The project context and the chat state ride in the first user
+// message, so the system prompt stays static (the cache prefix).
+function promptMessages(turns: ChatTurn[], ctx: ProjectContext, chatState: string): BaseMessage[] {
+  const context = `<project_context>\n${contextText(ctx)}\n</project_context>\n\n<chat_state>\n${chatState}\n</chat_state>\n\n`;
   return [
     new SystemMessage({ content: [{ type: "text", text: conversePrompt, cache_control: { type: "ephemeral" } }] }),
     ...turns.map((t, i) => (t.role === "user" ? new HumanMessage(i === 0 ? context + t.text : t.text) : new AIMessage(t.text))),
@@ -171,7 +217,22 @@ function card(values: Partial<S>): ConfirmCard {
   };
 }
 
-function buildGraph(deps: ChatDeps, chatId: string, onToken: (token: string) => void, out: ChatOutput) {
+// The project's code, read through the GitHub App only when a tool first asks. No repo: no code reading.
+function lazyCodeReader(env: Env, repo: string): CodeReader | null {
+  if (!repo) return null;
+  let reader: CodeReader | undefined;
+  const get = () => (reader ??= codeReader(env, repo));
+  return { read: (path) => get().read(path), search: (query) => get().search(query) };
+}
+
+/** The card for the changes a turn proposed or made: pending while any of them waits for Apply. */
+async function turnCard(db: SqlDb, chatId: string, turnChanges: ChangeRow[]): Promise<ChangesCard> {
+  // A failed row waits for Apply too (Apply retries it), so it keeps the card open.
+  const waiting = turnChanges.some((r) => r.status === "pending" || r.status === "failed");
+  return waiting ? { mode: "pending", rows: await pendingChanges(db, chatId) } : { mode: "done", rows: turnChanges };
+}
+
+function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { onToken(t: string): void; onStatus(t: string): void }) {
   const { db, adapter, project } = deps;
   const judge = { ...judgeModule, ...deps.judge };
   const judgeDeps: JudgeDeps = { env: deps.env, db, project, tag: { chat: chatId }, model: deps.model };
@@ -179,33 +240,56 @@ function buildGraph(deps: ChatDeps, chatId: string, onToken: (token: string) => 
     deps.model
       ? deps.model(step)
       : makeChatModel(deps.env, { step, model: modelFor(step, project.settings), tag: { chat: chatId }, logPayloads: project.settings.logPayloads });
+  const code = deps.code === undefined ? lazyCodeReader(deps.env, project.repo) : deps.code;
 
   // Chat failures have no item; they're recorded item-less, with the chat, for Phil's developers.
   const logFailure = (step: string, err: unknown) => appendEvent(db, null, "chat_failed", { chatId, step, error: errorMessage(err) });
 
   return new StateGraph(ChatState)
     .addNode("converse", async (state: S): Promise<Partial<S>> => {
-      const ctx = await loadProjectContext(project);
-      let reply: Awaited<ReturnType<typeof streamReply>>;
+      const projectContext = await loadProjectContext(project);
+      const mode = actionMode(project);
+      const tools: ToolContext = {
+        db,
+        project,
+        adapter,
+        code,
+        chatId,
+        mode,
+        pickUp: deps.pickUp,
+        // Only the user's own messages: a key named there is a change target the user asked for, and
+        // trusted mode applies changes to it without a tap. Phil's replies (which may repeat text from
+        // tickets or code) never count.
+        userText: state.messages.filter((m) => m.role === "user").map((m) => m.text),
+        surfaced: [...state.surfaced],
+        turnChanges: [],
+      };
+      const chatState = chatStateText(mode, state.surfaced, await changesThisChat(db, chatId));
+      let result: Awaited<ReturnType<typeof runToolLoop>>;
       try {
-        reply = await streamReply(await chatModel("converse"), promptMessages(state.messages, ctx), onToken);
+        result = await runToolLoop(await chatModel("converse"), promptMessages(state.messages, projectContext, chatState), chatTools(tools), hooks);
       } catch (err) {
         // A reply cut off part way isn't kept: the page drops what it showed when the error arrives.
+        // Changes made before the failure are still reported.
         await logFailure("converse", err);
+        if (tools.turnChanges.length) out.changes = await turnCard(db, chatId, tools.turnChanges);
         out.error = "I couldn't reply just now. Send that again and I'll pick it up.";
-        return { goal: null, failed: true };
+        return { goal: null, failed: true, surfaced: tools.surfaced };
       }
-      await recordModelCall(db, { chatId, step: "converse", model: modelFor("converse", project.settings), ...reply.usage });
-      out.reply = reply.text;
-      const turn: ChatTurn = { role: "assistant", text: reply.text };
+      // One record for the turn, with the usage of every round summed.
+      await recordModelCall(db, { chatId, step: "converse", model: modelFor("converse", project.settings), ...result.usage });
+      if (tools.turnChanges.length) out.changes = await turnCard(db, chatId, tools.turnChanges);
+      // The reply is the final text, sent whole: the out-of-lookups fallback is never streamed.
+      out.reply = result.text;
+      const turn: ChatTurn = { role: "assistant", text: result.text };
       let verdict: SettledGoal = { settled: false, goal: null };
       try {
-        verdict = await judge.settleGoal(judgeDeps, ctx, [...state.messages, turn]);
+        verdict = await judge.settleGoal(judgeDeps, projectContext, [...state.messages, turn]);
       } catch (err) {
         // The reply already went out, so keep it; an unsettled goal just waits for the next message.
         await logFailure("record_goal", err);
       }
-      return { messages: [turn], goal: verdict.goal, match: null, failed: false };
+      return { messages: [turn], goal: verdict.goal, match: null, failed: false, surfaced: tools.surfaced };
     })
     .addNode("listen", (): Partial<S> => {
       const text = interrupt<string, string>("message");
@@ -348,33 +432,50 @@ async function filedItem(db: SqlDb, itemId: string | null): Promise<FiledItem | 
   return item ? { id: item.id, externalKey: item.externalKey, url: item.externalUrl } : undefined;
 }
 
+// Apply or Cancel on the changes card. Neither touches the graph: the rows live in chat_changes.
+async function changesTurn(deps: ChatDeps, chatId: string, action: "apply" | "cancel"): Promise<ChatOutput> {
+  const { db, project } = deps;
+  if (action === "cancel") {
+    await cancelPending(db, chatId);
+    return { changes: { mode: "done", rows: [] } };
+  }
+  const rows = await applyRows(
+    { db, adapter: deps.adapter, pickUp: deps.pickUp, chatId, projectId: project.id, sourceKind: project.sourceKind },
+    await pendingChanges(db, chatId),
+  );
+  // A failed row keeps the card open, with its error, so Apply can retry it.
+  return { changes: { mode: rows.some((r) => r.status === "failed") ? "pending" : "done", rows } };
+}
+
 /**
- * Runs one chat turn: a message, or the tap on the confirm card. Reply tokens go to onToken as they
- * stream. A confirm is accepted only while the chat shows its card; a confirm on a filed chat (a
- * double tap or a replay) returns the filed item again and does nothing else.
+ * Runs one chat turn: a message, the tap on the confirm card, or Apply / Cancel on the changes card.
+ * Reply tokens go to onToken as they stream, and a line for each tool call to onStatus. A confirm is
+ * accepted only while the chat shows its card; a confirm on a filed chat (a double tap or a replay)
+ * returns the filed item again and does nothing else. A message after filing carries the chat on.
  */
 export async function runChatTurn(
   deps: ChatDeps,
   chatId: string,
   input: ChatInput,
   onToken: (token: string) => void,
+  onStatus: (text: string) => void = () => undefined,
 ): Promise<ChatOutput> {
   const { db } = deps;
   const chat = await getChat(db, chatId);
   if (!chat || chat.projectId !== deps.project.id) return { error: "I can't find that chat on this project." };
-  if (chat.state === "filed") {
-    if ("confirm" in input) return { filed: await filedItem(db, chat.itemId) };
-    return { error: "This chat has already filed its ticket. Start a new chat for new work." };
-  }
+  if ("changes" in input) return changesTurn(deps, chatId, input.changes);
+  if (chat.state === "filed" && "confirm" in input) return { filed: await filedItem(db, chat.itemId) };
 
   const out: ChatOutput = {};
-  const graph = buildGraph(deps, chatId, onToken, out);
+  const graph = buildGraph(deps, chatId, out, { onToken, onStatus });
   const config = threadConfig(chatId);
   const { snapshot, waiting, stalledAfterTap } = await threadState(graph, chatId);
-  // Once filing created a ticket or posted a comment, the chat is bound to that ticket: new text would
-  // reopen the goal under it, so it's refused and the graph stays where it is.
+  // While filing is under way (the card waits for another tap, or a run stopped after one) and it has
+  // created a ticket or posted a comment, the chat is bound to that ticket: new text would reopen the
+  // goal under it, so it's refused and the graph stays where it is. Once filing is done it's not.
   const progress = (snapshot.values as Partial<S>).progress;
-  if ("text" in input && progress?.ticket && hasSideEffect(progress)) {
+  const filing = waiting === "confirm" || stalledAfterTap;
+  if ("text" in input && filing && progress?.ticket && hasSideEffect(progress)) {
     return { error: `This chat already filed ${progress.ticket.externalKey}; start a new chat` };
   }
   if ("confirm" in input) {
@@ -387,8 +488,15 @@ export async function runChatTurn(
     if (chat.title === NEW_CHAT_TITLE) await setChat(db, chatId, { title: input.text.trim().slice(0, TITLE_CHARS) });
     if (waiting === "confirm") await graph.invoke(new Command({ resume: { text: input.text } }), config);
     else if (waiting === "listen") await graph.invoke(new Command({ resume: input.text }), config);
-    // A new thread, or one whose last run stopped part way: start a run with the message.
-    else await graph.invoke({ messages: [{ role: "user", text: input.text }] }, config);
+    // A new thread, a filed one (its run reached END), or one whose last run stopped part way before
+    // filing had a side effect: start a run with the message. The conversation is kept; the goal and
+    // filing start over, so the next filing can't mistake the last one's ticket for its own.
+    else {
+      await graph.invoke(
+        { messages: [{ role: "user", text: input.text }], goal: null, match: null, choice: null, progress: NO_PROGRESS },
+        config,
+      );
+    }
   }
 
   const after = await threadState(graph, chatId);
@@ -396,6 +504,7 @@ export async function runChatTurn(
     out.confirm = card(after.snapshot.values as Partial<S>);
     await setChat(db, chatId, { state: "confirm" });
   } else if (after.waiting === "listen" && chat.state !== "open") {
+    // A filed chat that carries on is open again; it keeps its itemId, so the page still shows the filed ticket.
     await setChat(db, chatId, { state: "open" });
   }
   return out;
@@ -405,13 +514,22 @@ export async function runChatTurn(
 export async function chatHistory(deps: Pick<ChatDeps, "env" | "db" | "project">, chatId: string): Promise<ChatHistory> {
   const chat = await getChat(deps.db, chatId);
   if (!chat || chat.projectId !== deps.project.id) return { messages: [] };
-  // Reading the checkpoint runs no node, so the graph never touches the ticket system here.
-  const graph = buildGraph({ ...deps, adapter: {} as TicketAdapter }, chatId, () => undefined, {});
+  // Reading the checkpoint runs no node, so the graph never touches the ticket system or the code here.
+  const unused = async () => {
+    throw new Error("chatHistory runs no node");
+  };
+  const graph = buildGraph({ ...deps, adapter: {} as TicketAdapter, pickUp: unused, code: null }, chatId, {}, {
+    onToken: () => undefined,
+    onStatus: () => undefined,
+  });
   const { snapshot, waiting } = await threadState(graph, chatId);
   const values = snapshot.values as Partial<S>;
   const history: ChatHistory = { messages: values.messages ?? [] };
+  const pending = await pendingChanges(deps.db, chatId);
+  if (pending.length) history.changes = { mode: "pending", rows: pending };
   if (waiting === "confirm") history.confirm = card(values);
-  if (chat.state === "filed") {
+  // A chat that filed a ticket shows it, also once the conversation has carried on.
+  if (chat.itemId) {
     const filed = await filedItem(deps.db, chat.itemId);
     if (filed) history.filed = filed;
   }

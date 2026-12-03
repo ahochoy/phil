@@ -56,8 +56,8 @@ function fromRow(row: Row): ChangeRow {
 
 /**
  * Stores proposed changes as pending rows, in order; `changes[i]` is the TicketChanges for `rows[i]`.
- * A new row for the same ticket and field replaces (cancels) an older pending one, so a corrected
- * proposal doesn't leave both on the card.
+ * A new row for the same ticket and field replaces (cancels) an older one still waiting (pending or
+ * failed), so a corrected proposal doesn't leave both on the card.
  */
 export async function proposeChanges(
   db: SqlDb,
@@ -74,7 +74,7 @@ export async function proposeChanges(
   rows.forEach((row, i) => {
     const id = crypto.randomUUID();
     statements.push({
-      sql: "UPDATE chat_changes SET status = 'cancelled' WHERE chat_id = ? AND external_id = ? AND field = ? AND status = 'pending'",
+      sql: "UPDATE chat_changes SET status = 'cancelled' WHERE chat_id = ? AND external_id = ? AND field = ? AND status IN ('pending', 'failed')",
       params: [chatId, row.externalId, row.field],
     });
     statements.push({
@@ -89,8 +89,12 @@ export async function proposeChanges(
   return created;
 }
 
+/**
+ * The rows waiting for the user's Apply: pending ones, and failed ones, which Apply retries. A failed
+ * row stays on the card with its error until it is applied or cancelled.
+ */
 export async function pendingChanges(db: SqlDb, chatId: string): Promise<ChangeRow[]> {
-  const rows = await db.all<Row>("SELECT * FROM chat_changes WHERE chat_id = ? AND status = 'pending' ORDER BY seq", [chatId]);
+  const rows = await db.all<Row>("SELECT * FROM chat_changes WHERE chat_id = ? AND status IN ('pending', 'failed') ORDER BY seq", [chatId]);
   return rows.map(fromRow);
 }
 
@@ -100,8 +104,9 @@ export async function changesThisChat(db: SqlDb, chatId: string): Promise<Change
   return rows.map(fromRow);
 }
 
+/** Cancels every row waiting for Apply (see pendingChanges); applied rows stay as they are. */
 export async function cancelPending(db: SqlDb, chatId: string): Promise<void> {
-  await db.run("UPDATE chat_changes SET status = 'cancelled' WHERE chat_id = ? AND status = 'pending'", [chatId]);
+  await db.run("UPDATE chat_changes SET status = 'cancelled' WHERE chat_id = ? AND status IN ('pending', 'failed')", [chatId]);
 }
 
 export type ApplyDeps = { db: SqlDb; adapter: TicketAdapter; pickUp: PickUp; chatId: string; projectId: string; sourceKind: SourceKind };

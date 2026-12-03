@@ -18,16 +18,19 @@
 //
 // Chat: the web app opens a WebSocket here (fetch, then the hibernation API's webSocketMessage). Each
 // chat message runs the chat graph through the same serial chain; a filed chat hands its item to intake
-// through the same lifecycle (new item → `entered`, known item → `revived`) and pause handling. Chat
+// through the same lifecycle (new item → `entered`, known item → `revived`) and pause handling, and so
+// does the chat's pick_up of an existing ticket. Chat
 // comes from the web app behind Cloudflare Access, as the project's owner, so there's no trust check.
 // A reply streams to the socket that asked; the turn never depends on that socket staying open.
 import "./langgraph-runtime";
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import { DurableObject } from "cloudflare:workers";
 import { z } from "zod";
+import type { ChangesCard } from "./chat/changes";
 import { otherComment, statusComment, untrackedComment } from "./comments";
 import {
   type Item,
+  type ItemState,
   type Project,
   type Step,
   appendEvent,
@@ -44,13 +47,21 @@ import {
 } from "./db/repo";
 import { type SqlDb, d1Sql } from "./db/sql";
 import type { Env } from "./env";
-import { type ChatDeps, type ChatHistory, type ConfirmCard, type FiledItem, chatHistory, runChatTurn } from "./graphs/chat";
+import {
+  type ChatDeps,
+  type ChatHistory,
+  type ChatInput,
+  type ConfirmCard,
+  type FiledItem,
+  chatHistory,
+  runChatTurn,
+} from "./graphs/chat";
 import { runIntake } from "./graphs/intake";
 import * as judgeModule from "./judge/judge";
 import { describeError } from "./model/client";
 import { githubAdapter } from "./tickets/github";
 import { linearAccessToken, linearAdapter } from "./tickets/linear";
-import type { TicketAdapter, TicketEvent } from "./tickets/types";
+import type { Ticket, TicketAdapter, TicketEvent } from "./tickets/types";
 
 /** How long after the last waking event the alarm waits before running an item. */
 export const COALESCE_MS = 120_000;
@@ -103,13 +114,19 @@ export const ChatClientMessage = z.discriminatedUnion("type", [
   z.object({ type: z.literal("user"), chatId: z.string().min(1), text: z.string().trim().min(1).max(MAX_CHAT_TEXT) }),
   z.object({ type: z.literal("confirm"), chatId: z.string().min(1), choice: z.enum(["use", "file_new"]) }),
   z.object({ type: z.literal("history"), chatId: z.string().min(1) }),
+  z.object({ type: z.literal("changes"), chatId: z.string().min(1), action: z.enum(["apply", "cancel"]) }),
 ]);
 export type ChatClientMessage = z.infer<typeof ChatClientMessage>;
 
-/** What the agent sends back. `error` covers bad messages and failed turns; the page shows its text. */
+/**
+ * What the agent sends back. `status` is a line while a tool runs; it means the tokens streamed so far
+ * were a preamble, not the reply. `error` covers bad messages and failed turns; the page shows its text.
+ */
 export type ChatServerMessage =
   | { type: "token"; text: string }
+  | { type: "status"; text: string }
   | { type: "reply"; text: string }
+  | ({ type: "changes" } & ChangesCard)
   | ({ type: "confirm" } & ConfirmCard)
   | { type: "filed"; item: FiledItem }
   | ({ type: "history" } & ChatHistory)
@@ -403,18 +420,33 @@ export class ProjectAgent extends DurableObject<Env> {
         send(ws, { type: "history", ...(await chatHistory({ env: this.env, db, project }, message.chatId)) });
         return;
       }
+      const adapter = await this.adapter(project);
+      const paused = project.status === "paused";
       const deps: ChatDeps = {
         env: this.env,
         db,
         project,
-        adapter: await this.adapter(project),
+        adapter,
         model: this.hooks.model,
         judge: this.hooks.judge,
-        handOff: (item, created) => this.handOffFromChat(item, created, project.status === "paused"),
+        handOff: (item, created) => this.handOffFromChat(item, created, paused),
+        pickUp: (ticket) => this.pickUpFromChat(project, adapter, ticket, paused),
       };
-      const input = message.type === "user" ? { text: message.text } : { confirm: message.choice };
-      const out = await runChatTurn(deps, message.chatId, input, (text) => send(ws, { type: "token", text }));
+      const input: ChatInput =
+        message.type === "user"
+          ? { text: message.text }
+          : message.type === "confirm"
+            ? { confirm: message.choice }
+            : { changes: message.action };
+      const out = await runChatTurn(
+        deps,
+        message.chatId,
+        input,
+        (text) => send(ws, { type: "token", text }),
+        (text) => send(ws, { type: "status", text }),
+      );
       if (out.reply !== undefined) send(ws, { type: "reply", text: out.reply });
+      if (out.changes) send(ws, { type: "changes", ...out.changes });
       if (out.confirm) send(ws, { type: "confirm", ...out.confirm });
       if (out.filed) send(ws, { type: "filed", item: out.filed });
       if (out.error) send(ws, { type: "error", message: out.error });
@@ -436,6 +468,39 @@ export class ProjectAgent extends DurableObject<Env> {
       await this.revive(item, "chat", paused);
     }
     if (paused) await appendEvent(this.db, item.id, "received_while_paused", { kind: "chat" });
+  }
+
+  // The chat's pick_up: an existing ticket is queued as the phil label would queue it. The label goes
+  // on the ticket too, so the ticket shows Phil has it; the webhook that comes back is Phil's own and
+  // the loop guard drops it. A dropped item comes back; an item already in intake (or ready) is left
+  // alone. This runs inside a chat turn, already on the serial chain.
+  // The label goes on before the item is made: a failed label then leaves no item behind at `triaging`
+  // that a retried Apply would take for one already in intake.
+  private async pickUpFromChat(
+    project: Project,
+    adapter: TicketAdapter,
+    ticket: Ticket,
+    paused: boolean,
+  ): Promise<{ started: boolean; state: ItemState }> {
+    const existing = await getItemByExternal(this.db, project.id, project.sourceKind, ticket.externalId);
+    if (existing && existing.state !== "dropped") return { started: false, state: existing.state };
+    await adapter.addLabel(ticket.externalId, PHIL_LABEL);
+    const { item, created } = await upsertItem(this.db, project.id, {
+      kind: project.sourceKind,
+      externalId: ticket.externalId,
+      externalKey: ticket.externalKey,
+      externalUrl: ticket.url,
+      title: ticket.title,
+    });
+    if (created) {
+      await this.start(item, "chat", paused);
+    } else {
+      // An explicit request, as a mention's pick_up is: a parked item runs again.
+      await this.unpark(item);
+      await this.revive(item, "chat", paused);
+    }
+    if (paused) await appendEvent(this.db, item.id, "received_while_paused", { kind: "chat" });
+    return { started: true, state: "checking" };
   }
 
   // ---------- lifecycle ----------

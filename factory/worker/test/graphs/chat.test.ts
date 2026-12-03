@@ -15,9 +15,9 @@ import {
 } from "../../src/db/repo";
 import { d1Sql } from "../../src/db/sql";
 import type { Env } from "../../src/env";
-import { type ChatDeps, type ChatOutput, chatHistory, runChatTurn } from "../../src/graphs/chat";
+import { type ChatDeps, type ChatInput, type ChatOutput, chatHistory, runChatTurn } from "../../src/graphs/chat";
 import type { JudgeDeps, Match } from "../../src/judge/judge";
-import type { PlanningOptions, Ticket, TicketAdapter } from "../../src/tickets/types";
+import type { PlanningOptions, Ticket, TicketAdapter, TicketChanges } from "../../src/tickets/types";
 import { FAKE_USAGE, type Scripted, ScriptedChatModel } from "../support/fake-chat-model";
 
 const db = d1Sql(env.DB);
@@ -91,14 +91,22 @@ class FakeAdapter implements TicketAdapter {
     if (this.failLabels-- > 0) throw new Error("ticket system is down");
     this.labelled.push({ externalId, label });
   }
-  async getTicket(): Promise<Ticket> {
-    throw new Error("not used");
+  // The tickets the chat's tools can look up and change, by key.
+  tickets: Ticket[] = [];
+  readonly updates: { externalId: string; changes: TicketChanges }[] = [];
+  failUpdates = 0;
+
+  async getTicket(externalId: string): Promise<Ticket> {
+    const found = this.tickets.find((t) => t.externalId === externalId);
+    if (!found) throw new Error("not found");
+    return structuredClone(found);
   }
   async removeLabel(): Promise<void> {
     throw new Error("not used");
   }
-  async findTicket(): Promise<Ticket | null> {
-    throw new Error("not used");
+  async findTicket(key: string): Promise<Ticket | null> {
+    const found = this.tickets.find((t) => t.externalKey === key.trim());
+    return found ? structuredClone(found) : null;
   }
   async listTickets(): Promise<Ticket[]> {
     throw new Error("not used");
@@ -106,11 +114,11 @@ class FakeAdapter implements TicketAdapter {
   async listPlanning(): Promise<PlanningOptions> {
     throw new Error("not used");
   }
-  async validateChanges(): Promise<void> {
-    throw new Error("not used");
-  }
-  async updateTicket(): Promise<Ticket> {
-    throw new Error("not used");
+  async validateChanges(): Promise<void> {}
+  async updateTicket(externalId: string, changes: TicketChanges): Promise<Ticket> {
+    if (this.failUpdates-- > 0) throw new Error("ticket system is down");
+    this.updates.push({ externalId, changes });
+    return this.getTicket(externalId);
   }
 }
 
@@ -124,28 +132,50 @@ const GOAL = {
 const SETTLED: Scripted = { args: { settled: true, goal: GOAL } };
 const OPEN: Scripted = { args: { settled: false, goal: null } };
 
-function setup(opts: { converse?: Scripted[]; match?: Scripted[]; judge?: ChatDeps["judge"] } = {}) {
+function setup(opts: { converse?: Scripted[]; match?: Scripted[]; judge?: ChatDeps["judge"]; project?: Project } = {}) {
   const adapter = new FakeAdapter();
   const converse = new ScriptedChatModel(opts.converse ?? []);
   const match = new ScriptedChatModel(opts.match ?? []);
   const handedOff: { item: Item; created: boolean }[] = [];
+  const pickedUp: string[] = [];
   const deps: ChatDeps = {
     env: env as unknown as Env,
     db,
-    project,
+    project: opts.project ?? project,
     adapter,
     model: async (step) => (step === "match_ticket" ? match : converse),
     judge: opts.judge,
     handOff: async (item, created) => {
       handedOff.push({ item, created });
     },
+    pickUp: async (t) => {
+      pickedUp.push(t.externalKey);
+      return { started: true, state: "checking" };
+    },
+    // No code reading in these tests.
+    code: null,
   };
-  const turn = async (chatId: string, input: { text: string } | { confirm: "use" | "file_new" }) => {
+  const turn = async (chatId: string, input: ChatInput) => {
     const tokens: string[] = [];
-    const out = await runChatTurn(deps, chatId, input, (t) => tokens.push(t));
-    return { out, tokens };
+    const statuses: string[] = [];
+    const out = await runChatTurn(deps, chatId, input, (t) => tokens.push(t), (s) => statuses.push(s));
+    return { out, tokens, statuses };
   };
-  return { adapter, converse, match, handedOff, deps, turn };
+  return { adapter, converse, match, handedOff, pickedUp, deps, turn };
+}
+
+async function trustedProject(): Promise<Project> {
+  return createProject(db, {
+    name: "Trusted",
+    sourceKind: "github",
+    sourceRef: `acme/${crypto.randomUUID()}`,
+    repo: "acme/chat",
+    status: "active",
+    specMd: "A tea shop.",
+    contextMd: "",
+    policyMd: "",
+    settings: { actionMode: "trusted" },
+  });
 }
 
 // Talks the chat to its confirm card: one open turn, then a settled one.
@@ -522,7 +552,7 @@ describe("chat graph", { timeout: 30_000 }, () => {
     expect(await getItemByExternal(db, project.id, "github", "id-51")).toBeNull();
   });
 
-  test("after a side effect, new text and a different tap are refused, and the same tap finishes", async () => {
+  test("text while the filing card waits after a side effect is still refused; a different tap too, and the same tap finishes", async () => {
     const t = setup({ converse: [{ text: "Got it." }, SETTLED], match: [{ args: { externalId: "id-61", why: "Same work." } }] });
     t.adapter.search = [ticket(61)];
     const chat = await createChat(db, project.id);
@@ -574,5 +604,150 @@ describe("chat graph", { timeout: 30_000 }, () => {
     const item = (await getItem(db, (await getChat(db, chat.id))?.itemId ?? "")) as Item;
     expect(filed.confirm).toBeUndefined();
     expect(filed.filed).toEqual({ id: item.id, externalKey: item.externalKey, url: item.externalUrl });
+  });
+
+  test("converse can look up a ticket and answer", async () => {
+    const t = setup({ converse: [{ calls: [{ name: "get_ticket", args: { key: "#5" } }] }, { text: "#5 is urgent." }, OPEN] });
+    t.adapter.tickets = [ticket(5, { title: "Checkout is down" })];
+    const chat = await createChat(db, project.id);
+
+    const { out, statuses } = await t.turn(chat.id, { text: "How bad is #5?" });
+
+    expect(out).toEqual({ reply: "#5 is urgent." });
+    expect(statuses).toEqual(["Looking up #5…"]);
+    // The tools were bound, and the second round saw the ticket in a tool result.
+    expect(t.converse.boundTools[0]).toContain("get_ticket");
+    expect(t.converse.prompts[1].at(-1)?.text).toContain("Checkout is down");
+    // The first user message carries the chat state.
+    const first = t.converse.prompts[0][1].text;
+    expect(first).toContain("<chat_state>");
+    expect(first).toContain("Action mode: cautious");
+    // One model call recorded for the reply (two rounds summed), one for the goal step.
+    const rows = await db.all<{ input_tokens: number }>("SELECT input_tokens FROM model_calls WHERE chat_id = ? ORDER BY at, rowid", [chat.id]);
+    expect(rows.map((r) => r.input_tokens)).toEqual([2 * FAKE_USAGE.input_tokens, FAKE_USAGE.input_tokens]);
+  });
+
+  test("cautious update ends the turn with a pending changes card; apply applies; history shows pending until then", async () => {
+    const t = setup({
+      converse: [{ calls: [{ name: "update_ticket", args: { key: "#5", priority: "urgent" } }] }, { text: "That's waiting for your tap." }, OPEN],
+    });
+    t.adapter.tickets = [ticket(5)];
+    const chat = await createChat(db, project.id);
+
+    const { out } = await t.turn(chat.id, { text: "Make #5 urgent." });
+
+    expect(out.reply).toBe("That's waiting for your tap.");
+    expect(out.changes?.mode).toBe("pending");
+    expect(out.changes?.rows.map((r) => [r.externalKey, r.field, r.from, r.to, r.status])).toEqual([["#5", "priority", "none", "Urgent", "pending"]]);
+    expect(t.adapter.updates).toEqual([]);
+    expect((await chatHistory(t.deps, chat.id)).changes).toEqual(out.changes);
+
+    const applied = await t.turn(chat.id, { changes: "apply" });
+    expect(applied.out.changes?.mode).toBe("done");
+    expect(applied.out.changes?.rows.map((r) => r.status)).toEqual(["applied"]);
+    expect(applied.out.reply).toBeUndefined();
+    expect(t.adapter.updates).toEqual([{ externalId: "id-5", changes: { priority: 1 } }]);
+    expect((await chatHistory(t.deps, chat.id)).changes).toBeUndefined();
+    // The tap ran no model.
+    expect(t.converse.prompts).toHaveLength(3);
+  });
+
+  test("a failed apply keeps the card pending with the error, and apply again retries", async () => {
+    const t = setup({ converse: [{ calls: [{ name: "update_ticket", args: { key: "#5", priority: "high" } }] }, { text: "Waiting for your tap." }, OPEN] });
+    t.adapter.tickets = [ticket(5)];
+    const chat = await createChat(db, project.id);
+    await t.turn(chat.id, { text: "Make #5 high priority." });
+
+    t.adapter.failUpdates = 1;
+    const failed = await t.turn(chat.id, { changes: "apply" });
+    expect(failed.out.changes?.mode).toBe("pending");
+    expect(failed.out.changes?.rows.map((r) => [r.status, r.error])).toEqual([["failed", "ticket system is down"]]);
+    expect((await chatHistory(t.deps, chat.id)).changes?.rows.map((r) => r.status)).toEqual(["failed"]);
+
+    const again = await t.turn(chat.id, { changes: "apply" });
+    expect(again.out.changes).toMatchObject({ mode: "done", rows: [{ status: "applied" }] });
+    expect(t.adapter.updates).toHaveLength(1);
+  });
+
+  test("cancel clears the pending changes without writing", async () => {
+    const t = setup({ converse: [{ calls: [{ name: "update_ticket", args: { key: "#5", priority: "low" } }] }, { text: "Waiting for your tap." }, OPEN] });
+    t.adapter.tickets = [ticket(5)];
+    const chat = await createChat(db, project.id);
+    await t.turn(chat.id, { text: "Make #5 low priority." });
+
+    const { out } = await t.turn(chat.id, { changes: "cancel" });
+
+    expect(out).toEqual({ changes: { mode: "done", rows: [] } });
+    expect((await chatHistory(t.deps, chat.id)).changes).toBeUndefined();
+    expect((await t.turn(chat.id, { changes: "apply" })).out.changes).toEqual({ mode: "done", rows: [] });
+    expect(t.adapter.updates).toEqual([]);
+  });
+
+  test("trusted update ends the turn with a done card", async () => {
+    const t = setup({
+      project: await trustedProject(),
+      converse: [{ calls: [{ name: "update_ticket", args: { key: "#5", priority: "urgent" } }] }, { text: "#5 is now urgent." }, OPEN],
+    });
+    t.adapter.tickets = [ticket(5)];
+    const chat = await createChat(db, t.deps.project.id);
+
+    const { out } = await t.turn(chat.id, { text: "Make #5 urgent." });
+
+    expect(out.reply).toBe("#5 is now urgent.");
+    expect(out.changes?.mode).toBe("done");
+    expect(out.changes?.rows.map((r) => [r.externalKey, r.to, r.status])).toEqual([["#5", "Urgent", "applied"]]);
+    expect(t.adapter.updates).toEqual([{ externalId: "id-5", changes: { priority: 1 } }]);
+    expect((await chatHistory(t.deps, chat.id)).changes).toBeUndefined();
+    expect(t.converse.prompts[0][1].text).toContain("Action mode: trusted");
+  });
+
+  test("a key only in Phil's own reply is not one the user named", async () => {
+    // In trusted mode a ticket the user named changes at once; one Phil mentioned isn't the user's
+    // request, so the change tool may not target it (nor did a search or list surface it).
+    const t = setup({
+      project: await trustedProject(),
+      converse: [
+        { text: "#7 looks like the one to raise." },
+        OPEN,
+        { calls: [{ name: "update_ticket", args: { key: "#7", priority: "high" } }] },
+        { text: "I can't change that one." },
+        OPEN,
+      ],
+    });
+    t.adapter.tickets = [ticket(7)];
+    const chat = await createChat(db, t.deps.project.id);
+
+    await t.turn(chat.id, { text: "What should we raise?" });
+    const { out } = await t.turn(chat.id, { text: "Do it." });
+
+    expect(out.changes).toBeUndefined();
+    expect(t.adapter.updates).toEqual([]);
+    expect(t.converse.prompts[3].at(-1)?.text).toContain("I can only change tickets you've named");
+  });
+
+  test("a chat continues after filing", async () => {
+    const t = setup({
+      converse: [{ text: "Which page?" }, OPEN, { text: "Got it." }, SETTLED, { text: "Which ticket should be urgent?" }, OPEN],
+      match: [{ args: { externalId: null, why: "none" } }],
+    });
+    const chat = await createChat(db, project.id);
+    await toConfirm(t, chat.id);
+    const filed = (await t.turn(chat.id, { confirm: "file_new" })).out.filed;
+    expect((await getChat(db, chat.id))?.state).toBe("filed");
+
+    const { out } = await t.turn(chat.id, { text: "now make it urgent" });
+
+    expect(out).toEqual({ reply: "Which ticket should be urgent?" });
+    expect(await getChat(db, chat.id)).toMatchObject({ state: "open", itemId: filed?.id });
+    // The conversation carries on with everything said before.
+    expect(t.converse.prompts[4].map((m) => m.text).slice(2)).toEqual([
+      "Which page?",
+      "On checkout, free, no messages.",
+      "Got it.",
+      "now make it urgent",
+    ]);
+    const history = await chatHistory(t.deps, chat.id);
+    expect(history.messages.at(-1)).toEqual({ role: "assistant", text: "Which ticket should be urgent?" });
+    expect(history.filed).toEqual(filed);
   });
 });

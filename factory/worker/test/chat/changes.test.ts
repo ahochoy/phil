@@ -85,6 +85,30 @@ test("cancelPending cancels only pending rows", async () => {
   ]);
 });
 
+test("a failed row waits for Apply until it is cancelled or a new proposal replaces it", async () => {
+  const chatId = crypto.randomUUID();
+  const adapter = new FakeTicketAdapter();
+  adapter.tickets = [linearTicket(1), linearTicket(2)];
+  adapter.failUpdates = 2;
+  const deps = { db, adapter, pickUp, chatId, projectId: project.id, sourceKind: "linear" as const };
+  await applyRows(deps, await proposeChanges(db, chatId, [row(1, "priority", "Urgent"), row(2, "priority", "High")], [{ priority: 1 }, { priority: 2 }]));
+  expect((await pendingChanges(db, chatId)).map((r) => [r.externalKey, r.status])).toEqual([
+    ["HHA-1", "failed"],
+    ["HHA-2", "failed"],
+  ]);
+
+  // A corrected proposal for HHA-1's priority replaces the failed row.
+  await proposeChanges(db, chatId, [row(1, "priority", "Low")], [{ priority: 4 }]);
+  expect((await pendingChanges(db, chatId)).map((r) => [r.externalKey, r.to, r.status])).toEqual([
+    ["HHA-2", "High", "failed"],
+    ["HHA-1", "Low", "pending"],
+  ]);
+
+  await cancelPending(db, chatId);
+  expect(await pendingChanges(db, chatId)).toEqual([]);
+  expect((await changesThisChat(db, chatId)).map((r) => r.status)).toEqual(["cancelled", "cancelled", "cancelled"]);
+});
+
 test("a cancelled row is not applied", async () => {
   const chatId = crypto.randomUUID();
   const adapter = new FakeTicketAdapter();

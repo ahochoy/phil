@@ -5,7 +5,8 @@ import { createChat, createProject, getItemByExternal, listEvents, setItem, upse
 import { d1Sql } from "../src/db/sql";
 import { readiness } from "../src/judge/judge";
 import { COALESCE_MS, type ProjectAgent } from "../src/project-agent";
-import type { PlanningOptions, Ticket, TicketAdapter } from "../src/tickets/types";
+import type { ProjectSettings } from "../src/db/repo";
+import type { PlanningOptions, Ticket, TicketAdapter, TicketChanges } from "../src/tickets/types";
 import { type Scripted, ScriptedChatModel } from "./support/fake-chat-model";
 
 const db = d1Sql(env.DB);
@@ -62,8 +63,10 @@ class FakeAdapter implements TicketAdapter {
   async removeLabel(): Promise<void> {
     throw new Error("not used");
   }
-  async findTicket(): Promise<Ticket | null> {
-    throw new Error("not used");
+  // The chat's tools find any `#<n>` key.
+  async findTicket(key: string): Promise<Ticket | null> {
+    const n = /^#(\d+)$/.exec(key.trim());
+    return n ? ticket(Number(n[1])) : null;
   }
   async listTickets(): Promise<Ticket[]> {
     throw new Error("not used");
@@ -71,11 +74,11 @@ class FakeAdapter implements TicketAdapter {
   async listPlanning(): Promise<PlanningOptions> {
     throw new Error("not used");
   }
-  async validateChanges(): Promise<void> {
-    throw new Error("not used");
-  }
-  async updateTicket(): Promise<Ticket> {
-    throw new Error("not used");
+  async validateChanges(): Promise<void> {}
+  readonly updates: { externalId: string; changes: TicketChanges }[] = [];
+  async updateTicket(externalId: string, changes: TicketChanges): Promise<Ticket> {
+    this.updates.push({ externalId, changes });
+    return this.getTicket(externalId);
   }
 }
 
@@ -91,7 +94,7 @@ const OPEN: Scripted = { args: { settled: false, goal: null } };
 
 type ServerMessage = { type: string; [key: string]: unknown };
 
-async function setup(converse: Scripted[], match: Scripted[] = []) {
+async function setup(converse: Scripted[], match: Scripted[] = [], settings: ProjectSettings = {}) {
   const project = await createProject(db, {
     name: "Socket",
     sourceKind: "github",
@@ -101,7 +104,7 @@ async function setup(converse: Scripted[], match: Scripted[] = []) {
     specMd: "A tea shop.",
     contextMd: "",
     policyMd: "",
-    settings: {},
+    settings,
   });
   const chat = await createChat(db, project.id);
   const stub = env.PROJECT_AGENT.getByName(project.id);
@@ -345,5 +348,49 @@ describe("chat over WebSocket", { timeout: 30_000 }, () => {
     c.send({ type: "user", chatId: t.chat.id, text: "Customers want gift wrap." });
     const [reply] = await c.waitFor("reply");
     expect(reply.text).toBe("Which page?");
+  });
+
+  test("apply over the socket returns a changes message", async () => {
+    const t = await setup([{ calls: [{ name: "update_ticket", args: { key: "#5", priority: "urgent" } }] }, { text: "Waiting for your tap." }, OPEN]);
+    const c = await t.connect();
+
+    c.send({ type: "user", chatId: t.chat.id, text: "Make #5 urgent." });
+    const [reply] = await c.waitFor("reply");
+    const [status] = await c.waitFor("status");
+    const [pending] = await c.waitFor("changes");
+    expect(status).toEqual({ type: "status", text: "Preparing changes to #5…" });
+    expect(c.received.indexOf(status)).toBeLessThan(c.received.indexOf(reply));
+    expect(pending).toMatchObject({ type: "changes", mode: "pending", rows: [{ externalKey: "#5", field: "priority", to: "Urgent", status: "pending" }] });
+
+    c.send({ type: "history", chatId: t.chat.id });
+    const [history] = await c.waitFor("history");
+    expect(history.changes).toEqual({ mode: pending.mode, rows: pending.rows });
+
+    c.send({ type: "changes", chatId: t.chat.id, action: "apply" });
+    const [, done] = await c.waitFor("changes", 2);
+    expect(done).toMatchObject({ type: "changes", mode: "done", rows: [{ externalKey: "#5", status: "applied" }] });
+    expect(t.adapter.updates).toEqual([{ externalId: "id-5", changes: { priority: 1 } }]);
+  });
+
+  test("pick_up starts intake once; a second pick_up reports already active", async () => {
+    const pickUp: Scripted = { calls: [{ name: "pick_up", args: { key: "#5" } }] };
+    const t = await setup([pickUp, { text: "Queued #5." }, OPEN, pickUp, { text: "#5 is already with me." }, OPEN], [], { actionMode: "trusted" });
+    const c = await t.connect();
+
+    c.send({ type: "user", chatId: t.chat.id, text: "Pick up #5." });
+    const [first] = await c.waitFor("changes");
+    expect(first).toMatchObject({ mode: "done", rows: [{ kind: "pick_up", externalKey: "#5", to: "queued for Phil", status: "applied" }] });
+    const item = await getItemByExternal(db, t.project.id, "github", "id-5");
+    expect(item?.state).toBe("checking");
+    expect(item?.pendingSince).not.toBeNull();
+    expect(await t.alarmAt()).not.toBeNull();
+    expect(t.adapter.labelled).toEqual([{ externalId: "id-5", label: "phil" }]);
+
+    c.send({ type: "user", chatId: t.chat.id, text: "Pick up #5 again." });
+    const [, second] = await c.waitFor("changes", 2);
+    expect(second).toMatchObject({ mode: "done", rows: [{ kind: "pick_up", to: "already checking", status: "applied" }] });
+    const events = await listEvents(db, item?.id ?? "");
+    expect(events.filter((e) => e.kind === "entered").map((e) => e.detail)).toEqual([{ via: "chat" }]);
+    expect(t.adapter.labelled).toHaveLength(1);
   });
 });
