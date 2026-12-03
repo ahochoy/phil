@@ -246,7 +246,7 @@ async function setup(kind: "github" | "linear" = "github") {
     intakeErrorWrite: false,
     projectRead: 0,
     // Run once, just before the agent's next write that stops a run: someone else's write, interleaved.
-    beforeRunStop: undefined as (() => Promise<void>) | undefined,
+    beforeRunStop: undefined as (() => Promise<unknown>) | undefined,
   };
   const agentDb: SqlDb = {
     ...db,
@@ -1405,6 +1405,21 @@ describe("ProjectAgent: the build slot", { timeout: 30_000 }, () => {
     await t.send(t.event("closed", a.externalId));
 
     expect(await getRun(db, run.id)).toMatchObject({ status: "pr_open", outcome: "PR #7 opened" });
+  });
+
+  test("a user's Stop that loses the race to a PR leaves the item as it was, not stopped", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const a = await t.existing("ready");
+    await t.stub.requestBuild(pid, a.id);
+    const [run] = await t.runsOf(a.id);
+    t.runs.faults.stop = 1;
+    t.faults.beforeRunStop = () => updateRun(db, run.id, { status: "pr_open", outcome: "PR #7 opened" });
+
+    expect(await t.stub.stopRun(pid, a.id)).toEqual({ ok: true });
+
+    expect(await getRun(db, run.id)).toMatchObject({ status: "pr_open", outcome: "PR #7 opened" });
+    expect(await getItem(db, a.id)).toMatchObject({ state: "building" });
   });
 
   test("a stop that still can't reach its run after 3 retries says so in the run's feed, once", async () => {

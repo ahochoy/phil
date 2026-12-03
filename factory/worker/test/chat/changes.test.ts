@@ -265,7 +265,7 @@ test("a row left applying for 5 minutes waits as interrupted, and Apply claims a
 
 // While the first Apply's adapter call runs, `meanwhile` changes the row as a slow call would let
 // another Apply or a Cancel do once the claim went stale.
-async function slowApply(meanwhile: (id: string) => Promise<void>, fail: boolean) {
+async function slowApply(meanwhile: (id: string) => Promise<unknown>, fail: boolean) {
   const chatId = crypto.randomUUID();
   const adapter = new FakeTicketAdapter();
   adapter.tickets = [linearTicket(1)];

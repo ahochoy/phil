@@ -2,7 +2,23 @@ import { SELF, applyD1Migrations, runInDurableObject, type D1Migration } from "c
 import { env } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import { clearAccessKeyCache } from "../src/access";
-import { type Item, appendEvent, createProject, getProject, recordModelCall, setItem, upsertItem, type Project } from "../src/db/repo";
+import {
+  type Item,
+  type Run,
+  type RunEvent,
+  appendEvent,
+  appendRunEvent,
+  createProject,
+  createRun,
+  getProject,
+  getRun,
+  recordModelCall,
+  setItem,
+  updateRun,
+  upsertItem,
+  type Project,
+} from "../src/db/repo";
+import { ACCEPTED, refused, type RunReply } from "../src/run/contract";
 import { d1Sql } from "../src/db/sql";
 import type { ProjectAgent } from "../src/project-agent";
 import { CERTS_URL, type AccessKey, accessJwt, accessKey, jwksRoute, mockFetch } from "./support/access";
@@ -276,7 +292,7 @@ describe("items and chats", () => {
     const res = await api(`/api/projects/${project.id}/items`);
     expect(res.status).toBe(200);
     const body = (await res.json()) as { items: { updatedAt: number }[] };
-    expect(body).toEqual({ items: [{ ...item, needsAttention: null }] });
+    expect(body).toEqual({ items: [{ ...item, needsAttention: null, run: null }] });
     // Last activity for the queue page.
     expect(body.items[0].updatedAt).toEqual(expect.any(Number));
     expect(body.items[0].updatedAt).toBeGreaterThan(0);
@@ -373,5 +389,262 @@ describe("items and chats", () => {
   test("unknown routes and methods under /api", async () => {
     expect((await api("/api/nope")).status).toBe(404);
     expect((await api("/api/projects", { method: "DELETE" })).status).toBe(405);
+  });
+});
+
+describe("following and steering a build", () => {
+  let nextTicket = 1000;
+  const MINUTE = 60_000;
+
+  async function seedItem(project: Project, state: Item["state"]): Promise<Item> {
+    const n = nextTicket++;
+    const { item } = await upsertItem(db, project.id, { kind: "github", externalId: String(n), externalKey: `#${n}`, externalUrl: `https://github.com/acme/shop/issues/${n}`, title: `T${n}` });
+    await setItem(db, item.id, { state });
+    return item;
+  }
+
+  async function seedRun(item: Item, attempt: number, patch: Partial<Run> = {}): Promise<Run> {
+    const run = await createRun(db, item, { attempt, budgetUsd: 5, branch: `phil/t${attempt}` });
+    await updateRun(db, run.id, patch);
+    return (await getRun(db, run.id)) as Run;
+  }
+
+  // The project's RunAgents, faked: they answer as the real one does, from the run's row.
+  async function fakeRunAgents(project: Project, fault?: Error) {
+    const calls: Array<{ method: string; args: unknown[] }> = [];
+    const guard = async (method: string, args: unknown[]) => {
+      calls.push({ method, args });
+      if (fault) throw fault;
+    };
+    const stub = (runId: string) => ({
+      start: async () => guard("start", [runId]),
+      stop: async (reason: string) => guard("stop", [reason]),
+      hold: async () => ACCEPTED,
+      release: async () => {},
+      nudge: async (text: string, from: string): Promise<RunReply> => {
+        await guard("nudge", [text, from]);
+        return ACCEPTED;
+      },
+      answer: async (text: string): Promise<RunReply> => {
+        await guard("answer", [text]);
+        const run = (await getRun(db, runId)) as Run;
+        return run.status === "needs_you" && run.questionKind === "ask" ? ACCEPTED : refused("This run isn't waiting for an answer");
+      },
+      raiseBudget: async (usd: number): Promise<RunReply> => {
+        await guard("raiseBudget", [usd]);
+        const run = (await getRun(db, runId)) as Run;
+        return usd > run.spentUsd ? ACCEPTED : refused(`The budget must be more than the $${run.spentUsd.toFixed(2)} already spent`);
+      },
+    });
+    await runInDurableObject(env.PROJECT_AGENT.getByName(project.id), (agent: ProjectAgent) => {
+      agent.hooks = { runAgent: stub };
+    });
+    return calls;
+  }
+
+  const post = (itemId: string, verb: string, json?: unknown) => api(`/api/items/${itemId}/${verb}`, { method: "POST", json: json ?? {} });
+  const errorOf = async (res: Response) => ((await res.json()) as { error: string }).error;
+
+  test("item detail includes run, feed and attempts; after= filters feed", async () => {
+    const project = await seedProject();
+    const item = await seedItem(project, "building");
+    const first = await seedRun(item, 1, { status: "failed", outcome: "Build failed", startedAt: 1000, endedAt: 2000, spentUsd: 1.25 });
+    const latest = await seedRun(item, 2, { status: "running", startedAt: 3000 });
+    for (const text of ["one", "two", "three"]) await appendRunEvent(db, latest, "phil", text);
+    await appendRunEvent(db, first, "phil", "from the first attempt");
+
+    const res = await api(`/api/items/${item.id}`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { run: Run; feed: RunEvent[]; runs: unknown[] };
+    expect(body.run).toMatchObject({ id: latest.id, attempt: 2, status: "running" });
+    expect(body.feed.map((e) => e.text)).toEqual(["one", "two", "three"]);
+    expect(body.runs).toEqual([{ id: first.id, attempt: 1, status: "failed", outcome: "Build failed", spentUsd: 1.25, startedAt: 1000, endedAt: 2000 }]);
+
+    const after = (await (await api(`/api/items/${item.id}?after=${body.feed[0].id}`)).json()) as { feed: RunEvent[] };
+    expect(after.feed.map((e) => e.text)).toEqual(["two", "three"]);
+    const none = (await (await api(`/api/items/${item.id}?after=${body.feed[2].id}`)).json()) as { feed: RunEvent[] };
+    expect(none.feed).toEqual([]);
+
+    for (const bad of ["abc", "-1", "1.5", "", "1e3", "99999999999999999999"]) {
+      expect((await api(`/api/items/${item.id}?after=${bad}`)).status, bad).toBe(400);
+    }
+
+    const bare = await seedItem(project, "ready");
+    expect(await (await api(`/api/items/${bare.id}`)).json()).toMatchObject({ run: null, feed: [], runs: [] });
+  });
+
+  test("the feed is capped at the latest 500 events when there is no after", async () => {
+    const project = await seedProject();
+    const item = await seedItem(project, "building");
+    const run = await seedRun(item, 1, { status: "running", startedAt: 1 });
+    await db.batch(Array.from({ length: 503 }, (_, i) => ({ sql: "INSERT INTO run_events (run_id, item_id, at, kind, text) VALUES (?, ?, ?, 'phil', ?)", params: [run.id, item.id, i, `e${i}`] })));
+
+    const { feed } = (await (await api(`/api/items/${item.id}`)).json()) as { feed: RunEvent[] };
+    expect(feed).toHaveLength(500);
+    expect(feed[0].text).toBe("e3");
+    expect(feed.at(-1)?.text).toBe("e502");
+    const { feed: next } = (await (await api(`/api/items/${item.id}?after=${feed[496].id}`)).json()) as { feed: RunEvent[] };
+    expect(next.map((e) => e.text)).toEqual(["e500", "e501", "e502"]);
+  });
+
+  test("items list flags stuck after 5 minutes quiet", async () => {
+    const project = await seedProject();
+    const now = Date.now();
+    const quiet = await seedItem(project, "building");
+    await seedRun(quiet, 1, { status: "running", stage: "build", startedAt: now - 20 * MINUTE, lastActivityAt: now - 6 * MINUTE, spentUsd: 0.5 });
+    const busy = await seedItem(project, "building");
+    await seedRun(busy, 1, { status: "running", startedAt: now - 20 * MINUTE, lastActivityAt: now - 4 * MINUTE });
+    const asking = await seedItem(project, "building");
+    await seedRun(asking, 1, { status: "needs_you", question: "Which page?", questionKind: "ask", startedAt: now - 30 * MINUTE, lastActivityAt: now - 25 * MINUTE });
+    const done = await seedItem(project, "pr_open");
+    await seedRun(done, 1, { status: "failed", startedAt: 1, lastActivityAt: 2, endedAt: 3 });
+    const pr = await seedItem(project, "pr_open");
+    await seedRun(pr, 1, { status: "pr_open", startedAt: 1, lastActivityAt: 2, endedAt: 3, prUrl: "https://github.com/acme/shop/pull/9", prNumber: 9, draft: true });
+    const none = await seedItem(project, "ready");
+
+    const { items } = (await (await api(`/api/projects/${project.id}/items`)).json()) as { items: Array<{ id: string; run: Record<string, unknown> | null }> };
+    const runOf = (item: Item) => items.find((i) => i.id === item.id)?.run;
+    expect(runOf(quiet)).toEqual({ status: "running", stage: "build", startedAt: now - 20 * MINUTE, lastActivityAt: now - 6 * MINUTE, endedAt: null, spentUsd: 0.5, prUrl: null, draft: false, stuck: true, needsYou: false });
+    expect(runOf(busy)).toMatchObject({ stuck: false, needsYou: false });
+    expect(runOf(asking)).toMatchObject({ status: "needs_you", stuck: false, needsYou: true });
+    expect(runOf(done)).toMatchObject({ status: "failed", stuck: false, needsYou: false });
+    expect(runOf(pr)).toMatchObject({ status: "pr_open", prUrl: "https://github.com/acme/shop/pull/9", draft: true, endedAt: 3 });
+    expect(runOf(none)).toBeNull();
+  });
+
+  test("items list shows each item's latest attempt", async () => {
+    const project = await seedProject();
+    const item = await seedItem(project, "building");
+    await seedRun(item, 1, { status: "failed", startedAt: 1, endedAt: 2 });
+    await seedRun(item, 2, { status: "queued" });
+    const { items } = (await (await api(`/api/projects/${project.id}/items`)).json()) as { items: Array<{ run: { status: string } | null }> };
+    expect(items.map((i) => i.run?.status)).toEqual(["queued"]);
+  });
+
+  test("answer requires needs_you (409 otherwise)", async () => {
+    const project = await seedProject();
+    const calls = await fakeRunAgents(project);
+    const item = await seedItem(project, "building");
+    const run = await seedRun(item, 1, { status: "running", startedAt: 1 });
+
+    const refusal = await post(item.id, "answer", { text: "The cart page" });
+    expect(refusal.status).toBe(409);
+    expect(await errorOf(refusal)).toBe("This run isn't waiting for an answer");
+
+    await updateRun(db, run.id, { status: "needs_you", question: "Which page?", questionKind: "ask" });
+    const accepted = await post(item.id, "answer", { text: "The cart page" });
+    expect(accepted.status).toBe(200);
+    expect(calls.filter((c) => c.method === "answer").map((c) => c.args)).toEqual([["The cart page"], ["The cart page"]]);
+
+    // An item with no build in progress.
+    const idle = await seedItem(project, "ready");
+    expect((await post(idle.id, "answer", { text: "x" })).status).toBe(409);
+  });
+
+  test("nudge text over 4000 chars is 400", async () => {
+    const project = await seedProject();
+    const calls = await fakeRunAgents(project);
+    const item = await seedItem(project, "building");
+    await seedRun(item, 1, { status: "running", startedAt: 1 });
+
+    for (const text of ["x".repeat(4001), "", 5, undefined]) {
+      expect((await post(item.id, "nudge", { text })).status, String(text).slice(0, 10)).toBe(400);
+    }
+    expect((await post(item.id, "nudge", { text: "y", extra: 1 })).status).toBe(400);
+    expect(calls).toEqual([]);
+
+    expect((await post(item.id, "nudge", { text: "x".repeat(4000) })).status).toBe(200);
+    expect(calls).toEqual([{ method: "nudge", args: ["x".repeat(4000), "user"] }]);
+  });
+
+  test("retry forwards note", async () => {
+    const project = await seedProject();
+    await fakeRunAgents(project);
+    const item = await seedItem(project, "failed");
+    await seedRun(item, 1, { status: "failed", startedAt: 1, endedAt: 2 });
+
+    expect((await post(item.id, "retry", { note: "x".repeat(4001) })).status).toBe(400);
+    expect((await post(item.id, "retry", { note: "Use the cart page" })).status).toBe(200);
+
+    const pending = await runInDurableObject(env.PROJECT_AGENT.getByName(project.id), (_agent: ProjectAgent, state) => state.storage.get(`retryNote:${item.id}`));
+    expect(pending).toEqual({ note: "Use the cart page", after: 1 });
+
+    // No note is fine, and an item that can't be retried is a 409.
+    const other = await seedItem(project, "failed");
+    expect((await post(other.id, "retry", {})).status).toBe(200);
+    const building = await seedItem(project, "ready");
+    expect((await post(building.id, "retry", {})).status).toBe(409);
+  });
+
+  test("budget must exceed spend (409)", async () => {
+    const project = await seedProject();
+    const calls = await fakeRunAgents(project);
+    const item = await seedItem(project, "building");
+    await seedRun(item, 1, { status: "needs_you", question: "Out of budget", questionKind: "budget", startedAt: 1, budgetUsd: 5, spentUsd: 5.02 });
+
+    const refusal = await post(item.id, "budget", { usd: 5 });
+    expect(refusal.status).toBe(409);
+    expect(await errorOf(refusal)).toBe("The budget must be more than the $5.02 already spent");
+
+    for (const usd of [0, -1, 1001, "5", undefined]) expect((await post(item.id, "budget", { usd })).status, String(usd)).toBe(400);
+    expect(calls.map((c) => c.args)).toEqual([[5]]);
+
+    expect((await post(item.id, "budget", { usd: 10 })).status).toBe(200);
+  });
+
+  test("start queues a ready item, and is a 409 for anything else", async () => {
+    const project = await seedProject();
+    await fakeRunAgents(project);
+    const ready = await seedItem(project, "ready");
+    expect((await post(ready.id, "start")).status).toBe(200);
+    expect((await (await api(`/api/items/${ready.id}`)).json()) as { run: Run | null }).toMatchObject({ run: { attempt: 1 } });
+
+    const waiting = await seedItem(project, "waiting");
+    expect((await post(waiting.id, "start")).status).toBe(409);
+    // Ready, but a run of it is still live.
+    const live = await seedItem(project, "ready");
+    await seedRun(live, 1, { status: "needs_you", questionKind: "ask", question: "?" });
+    const res = await post(live.id, "start");
+    expect(res.status).toBe(409);
+    expect(await errorOf(res)).toBe("This item is already building");
+  });
+
+  test("stop ends the item's run", async () => {
+    const project = await seedProject();
+    const calls = await fakeRunAgents(project);
+    const item = await seedItem(project, "building");
+    await seedRun(item, 1, { status: "running", startedAt: 1 });
+
+    expect((await post(item.id, "stop")).status).toBe(200);
+    expect(calls).toEqual([{ method: "stop", args: ["user"] }]);
+    const idle = await seedItem(project, "ready");
+    expect((await post(idle.id, "stop")).status).toBe(409);
+  });
+
+  test("an unreachable build is a plain 502, never the internal error", async () => {
+    const project = await seedProject();
+    await fakeRunAgents(project, new Error("RunAgent exploded at 10.0.0.7 secret-token"));
+    const item = await seedItem(project, "building");
+    await seedRun(item, 1, { status: "running", startedAt: 1 });
+
+    for (const [verb, json] of [["nudge", { text: "x" }], ["answer", { text: "x" }], ["budget", { usd: 9 }]] as const) {
+      const res = await post(item.id, verb, json);
+      expect(res.status, verb).toBe(502);
+      expect(await res.json()).toEqual({ error: "Couldn't reach the build. Try again." });
+    }
+  });
+
+  test("the verbs need an existing item, a known verb and POST", async () => {
+    const project = await seedProject();
+    const item = await seedItem(project, "building");
+    expect((await post(MISSING, "stop")).status).toBe(404);
+    expect((await post("not-a-uuid", "stop")).status).toBe(404);
+    expect((await post(item.id, "explode")).status).toBe(404);
+    expect((await api(`/api/items/${item.id}/stop`)).status).toBe(405);
+    expect((await api(`/api/items/${item.id}`, { method: "POST", json: {} })).status).toBe(405);
+    const noBody = await api(`/api/items/${item.id}/nudge`, { method: "POST", body: new TextEncoder().encode('{"text":"x"}') });
+    expect(noBody.status).toBe(415);
+    const noAccess = await SELF.fetch(`https://factory.test/api/items/${item.id}/stop`, { method: "POST", headers: { Origin: ORIGIN } });
+    expect(noAccess.status).toBe(401);
   });
 });

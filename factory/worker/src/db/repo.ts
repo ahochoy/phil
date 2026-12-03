@@ -504,9 +504,51 @@ export async function itemAttention(db: SqlDb, item: Item): Promise<NeedsAttenti
   return attentionFrom(item, rows.map((r) => r.kind));
 }
 
-/** A project's items, each with whether it needs attention, in one events query. */
-export async function listItemsWithAttention(db: SqlDb, projectId: string): Promise<Array<Item & { needsAttention: NeedsAttention }>> {
+/** A running build with no sign of life for this long is stuck. */
+export const STUCK_AFTER_MS = 300_000;
+
+/** What the queue shows of an item's latest run. */
+export type RunSummary = {
+  status: RunStatus;
+  stage: RunStage;
+  startedAt: number | null;
+  lastActivityAt: number | null;
+  endedAt: number | null;
+  spentUsd: number;
+  prUrl: string | null;
+  draft: boolean;
+  stuck: boolean;
+  needsYou: boolean;
+};
+
+export function summarizeRun(run: Run, now: number): RunSummary {
+  return {
+    status: run.status,
+    stage: run.stage,
+    startedAt: run.startedAt,
+    lastActivityAt: run.lastActivityAt,
+    endedAt: run.endedAt,
+    spentUsd: run.spentUsd,
+    prUrl: run.prUrl,
+    draft: run.draft,
+    // A run that never wrote a line has nothing to be quiet since: it counts from when it started.
+    stuck: run.status === "running" && now - (run.lastActivityAt ?? run.startedAt ?? now) > STUCK_AFTER_MS,
+    needsYou: run.status === "needs_you",
+  };
+}
+
+/** A project's items, each with whether it needs attention and its latest run (null if never built). */
+export async function listItemsWithAttention(
+  db: SqlDb,
+  projectId: string,
+  now: number = Date.now(),
+): Promise<Array<Item & { needsAttention: NeedsAttention; run: RunSummary | null }>> {
   const items = await listItems(db, projectId);
+  const runRows = await db.all<RunRow>(
+    "SELECT * FROM runs r WHERE r.project_id = ? AND r.attempt = (SELECT MAX(attempt) FROM runs WHERE item_id = r.item_id)",
+    [projectId],
+  );
+  const latestRuns = new Map(runRows.map((row) => [row.item_id, runFromRow(row)]));
   const rows = await db.all<{ item_id: string; kind: string }>(
     `SELECT e.item_id, e.kind FROM item_events e JOIN items i ON i.id = e.item_id
      WHERE i.project_id = ? AND e.kind IN (${ATTENTION_KINDS.map(() => "?").join(", ")}) ORDER BY e.at, e.rowid`,
@@ -514,7 +556,10 @@ export async function listItemsWithAttention(db: SqlDb, projectId: string): Prom
   );
   const kinds = new Map<string, string[]>();
   for (const row of rows) kinds.set(row.item_id, [...(kinds.get(row.item_id) ?? []), row.kind]);
-  return items.map((item) => ({ ...item, needsAttention: attentionFrom(item, kinds.get(item.id) ?? []) }));
+  return items.map((item) => {
+    const run = latestRuns.get(item.id);
+    return { ...item, needsAttention: attentionFrom(item, kinds.get(item.id) ?? []), run: run ? summarizeRun(run, now) : null };
+  });
 }
 
 // Phil's own comments, so the webhook handler can ignore the events they cause. Each
@@ -756,9 +801,10 @@ const RUN_COLUMNS: Record<string, { column: string; json?: boolean; bool?: boole
 
 /**
  * Sets the run's fields. With `onlyFrom`, only while its status is one of those (in the same
- * statement, so a status written meanwhile by someone else is never overwritten).
+ * statement, so a status written meanwhile by someone else is never overwritten). True if a row
+ * changed: false when `onlyFrom` didn't match (or there was nothing to set).
  */
-export async function updateRun(db: SqlDb, id: string, patch: Partial<Run>, onlyFrom?: readonly RunStatus[]): Promise<void> {
+export async function updateRun(db: SqlDb, id: string, patch: Partial<Run>, onlyFrom?: readonly RunStatus[]): Promise<boolean> {
   const sets: string[] = [];
   const params: unknown[] = [];
   for (const [key, value] of Object.entries(patch)) {
@@ -768,15 +814,13 @@ export async function updateRun(db: SqlDb, id: string, patch: Partial<Run>, only
     sets.push(`${spec.column} = ?`);
     params.push(spec.json ? JSON.stringify(value) : spec.bool ? (value ? 1 : 0) : value);
   }
-  if (sets.length === 0) return;
+  if (sets.length === 0) return false;
   params.push(id);
-  if (onlyFrom === undefined) {
-    await db.run(`UPDATE runs SET ${sets.join(", ")} WHERE id = ?`, params);
-    return;
-  }
-  if (onlyFrom.length === 0) return;
+  if (onlyFrom === undefined) return (await db.run(`UPDATE runs SET ${sets.join(", ")} WHERE id = ?`, params)) > 0;
+  if (onlyFrom.length === 0) return false;
   params.push(...onlyFrom);
-  await db.run(`UPDATE runs SET ${sets.join(", ")} WHERE id = ? AND status IN (${onlyFrom.map(() => "?").join(", ")})`, params);
+  const sql = `UPDATE runs SET ${sets.join(", ")} WHERE id = ? AND status IN (${onlyFrom.map(() => "?").join(", ")})`;
+  return (await db.run(sql, params)) > 0;
 }
 
 // The item's newest attempt.
@@ -830,12 +874,21 @@ export async function appendRunEvent(db: SqlDb, run: Pick<Run, "id" | "itemId">,
   ]);
 }
 
-// A run's feed, oldest first; afterId returns only the lines added since that one.
-export async function listRunEvents(db: SqlDb, runId: string, afterId?: number): Promise<RunEvent[]> {
-  const rows = await db.all<{ id: number; run_id: string; item_id: string; at: number; kind: string; text: string }>(
-    "SELECT * FROM run_events WHERE run_id = ? AND id > ? ORDER BY id",
-    [runId, afterId ?? 0],
-  );
+type RunEventRow = { id: number; run_id: string; item_id: string; at: number; kind: string; text: string };
+
+/**
+ * A run's feed, oldest first. `afterId` returns only the lines added since that one; `limit` caps it:
+ * the lines right after `afterId`, or without one the latest `limit` lines.
+ */
+export async function listRunEvents(db: SqlDb, runId: string, afterId?: number, limit?: number): Promise<RunEvent[]> {
+  let rows: RunEventRow[];
+  if (limit === undefined) {
+    rows = await db.all<RunEventRow>("SELECT * FROM run_events WHERE run_id = ? AND id > ? ORDER BY id", [runId, afterId ?? 0]);
+  } else if (afterId === undefined) {
+    rows = await db.all<RunEventRow>("SELECT * FROM (SELECT * FROM run_events WHERE run_id = ? ORDER BY id DESC LIMIT ?) ORDER BY id", [runId, limit]);
+  } else {
+    rows = await db.all<RunEventRow>("SELECT * FROM run_events WHERE run_id = ? AND id > ? ORDER BY id LIMIT ?", [runId, afterId, limit]);
+  }
   return rows.map((r) => ({ id: r.id, runId: r.run_id, itemId: r.item_id, at: r.at, kind: r.kind, text: r.text }));
 }
 

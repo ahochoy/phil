@@ -55,7 +55,7 @@ import { describeError } from "../model/client";
 import { adapterFor } from "../project-agent";
 import type { TicketAdapter } from "../tickets/types";
 import { SWEEP_COMMAND, killGroup } from "./commands";
-import { ACCEPTED, type RunReply, STOP_OUTCOMES, type StopReason, refused } from "./contract";
+import { ACCEPTED, type RunReply, STOP_OUTCOMES, type StopReason, TERMINAL_STATUSES, refused } from "./contract";
 import { type PrClient, githubPrClient } from "./github-pr";
 import type { AgentCallUsage } from "./outbound";
 import { recoverLostSandbox } from "./recovery";
@@ -97,7 +97,6 @@ const SLOW_RETRY_MS = 3600_000;
 const OUTCOME_CHARS = 500;
 const LOST = "Phil lost track of this run";
 const NOT_STARTED = "This run hasn't started";
-const TERMINAL: ReadonlySet<Run["status"]> = new Set(["failed", "stopped", "pr_open"]);
 const SWEEP_TIMEOUT_S = 60;
 
 /** The run's stage times with its current stage closed at `at` (if it is open). */
@@ -273,7 +272,7 @@ export class RunAgent extends DurableObject<Env> {
     if (!project) throw new Error(`project ${run.projectId} of run ${run.id} not found`);
     // Ended in the database (stopped by the project when it couldn't reach this agent): no grant is
     // honoured, whatever storage still holds, until finishing up revokes them.
-    const live = !TERMINAL.has(run.status);
+    const live = !TERMINAL_STATUSES.has(run.status);
     return {
       repo: project.repo,
       registries: registryHosts(project),
@@ -356,7 +355,7 @@ export class RunAgent extends DurableObject<Env> {
     }
     const ctx: StepCtx = { run, item, project, sandbox: this.sandbox(run.id) };
     if (step !== "pause" && step !== "finish") {
-      if (TERMINAL.has(run.status)) {
+      if (TERMINAL_STATUSES.has(run.status)) {
         // Ended from outside: only finishing up is left.
         if (!this.kv.get<Ending>("ending")) this.kv.put("ending", { status: run.status, outcome: run.outcome ?? "", endedAt: run.endedAt ?? this.now() });
         this.kv.put("step", "finish" satisfies Step);
@@ -407,7 +406,7 @@ export class RunAgent extends DurableObject<Env> {
       // agent), or an answer already given on a replay, isn't overwritten.
       await updateRun(this.db, run.id, { status: p.status, question: p.question, questionKind: p.kind }, ["running"]);
       const fresh = await getRun(this.db, run.id);
-      if (fresh && TERMINAL.has(fresh.status) && !this.ended()) {
+      if (fresh && TERMINAL_STATUSES.has(fresh.status) && !this.ended()) {
         // Ended from outside: finishing up (next, in this alarm) applies that ending and frees the slot.
         this.revokeGrants();
         this.kv.put("ending", { status: fresh.status, outcome: fresh.outcome ?? "", endedAt: fresh.endedAt ?? this.now() } satisfies Ending);
@@ -475,7 +474,7 @@ export class RunAgent extends DurableObject<Env> {
     console.error("run.missing", { runId, run: !!run, item: !!item });
     this.revokeGrants();
     await this.destroySandbox(runId);
-    if (run && !TERMINAL.has(run.status)) {
+    if (run && !TERMINAL_STATUSES.has(run.status)) {
       const now = this.now();
       const pr = this.kv.get<{ number: number; url: string }>("pr");
       if (pr) {

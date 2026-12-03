@@ -53,7 +53,9 @@ function costCounter(): SqlDb & { costUsd: number; calls: number } {
     async first<T>(): Promise<T | null> {
       return null;
     },
-    async run(): Promise<void> {},
+    async run(): Promise<number> {
+      return 0;
+    },
     async batch(statements) {
       for (const s of statements) {
         if (!s.sql.includes("INSERT INTO model_calls")) continue;

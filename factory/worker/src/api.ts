@@ -7,9 +7,15 @@
 //   GET   /api/projects/:id/items       → 200 {items}, each with needsAttention (repo.ts, NeedsAttention)
 //   POST  /api/projects/:id/chats       → 201 {chat}
 //   GET   /api/projects/:id/chat        → 101, the chat WebSocket, handled by the project's ProjectAgent
-//   GET   /api/items/:id                → 200 {item (with needsAttention), events, modelCalls}
+//                                         and each item's latest `run` summary (null if never built)
+//   GET   /api/items/:id[?after=<id>]   → 200 {item (with needsAttention), events, modelCalls, run, feed, runs};
+//                                         feed is the latest run's lines (the latest 500, or the next 500 after `after`)
+//   POST  /api/items/:id/<verb>         → 200 {ok}; verb is start | stop | answer | nudge | retry | budget;
+//                                         409 {error: reason} when the build can't take it, 502 when it can't be reached
 import { z } from "zod";
+import type { BuildResult } from "./builds";
 import {
+  type Item,
   type Project,
   SourceOverlapError,
   createChat,
@@ -21,10 +27,13 @@ import {
   listItemsWithAttention,
   listModelCalls,
   listProjects,
+  listRunEvents,
+  listRuns,
   updateProject,
 } from "./db/repo";
 import { d1Sql } from "./db/sql";
 import type { Env } from "./env";
+import { describeError } from "./model/client";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // owner/repo, as GitHub allows them; "." and ".." aren't repositories.
@@ -203,11 +212,105 @@ async function route(request: Request, env: Env): Promise<Response> {
     const id = segments[1];
     const item = UUID.test(id) ? await getItem(db, id) : null;
     if (!item) return errorResponse(404, "item not found");
-    const [events, modelCalls, needsAttention] = await Promise.all([listEvents(db, id), listModelCalls(db, id), itemAttention(db, item)]);
-    return json(200, { item: { ...item, needsAttention }, events, modelCalls });
+    const after = parseAfter(new URL(request.url).searchParams.get("after"));
+    const [events, modelCalls, needsAttention, attempts] = await Promise.all([
+      listEvents(db, id),
+      listModelCalls(db, id),
+      itemAttention(db, item),
+      listRuns(db, id),
+    ]);
+    const run = attempts.at(-1) ?? null;
+    const feed = run ? await listRunEvents(db, run.id, after, MAX_FEED_EVENTS) : [];
+    const runs = attempts.slice(0, -1).map(({ id, attempt, status, outcome, spentUsd, startedAt, endedAt }) => ({ id, attempt, status, outcome, spentUsd, startedAt, endedAt }));
+    return json(200, { item: { ...item, needsAttention }, events, modelCalls, run, feed, runs });
+  }
+
+  // /api/items/:id/<verb>
+  if (segments.length === 3 && segments[0] === "items") {
+    const id = segments[1];
+    const verb = segments[2];
+    if (!UUID.test(id) || !isVerb(verb)) return errorResponse(404, "not found");
+    const refused = allow("POST");
+    if (refused) return refused;
+    // The project comes from the item, never from the client.
+    const item = await getItem(db, id);
+    if (!item) return errorResponse(404, "item not found");
+    return steerBuild(request, env, item, verb);
   }
 
   return errorResponse(404, "not found");
+}
+
+// ---------- following and steering a build ----------
+
+// The most feed lines one response carries: the latest ones, or the next ones after `after=`.
+const MAX_FEED_EVENTS = 500;
+const MAX_NOTE_CHARS = 4000;
+
+const VERBS = ["start", "stop", "answer", "nudge", "retry", "budget"] as const;
+type Verb = (typeof VERBS)[number];
+const isVerb = (s: string): s is Verb => (VERBS as readonly string[]).includes(s);
+
+const TextBody = z.strictObject({ text: z.string().min(1).max(MAX_NOTE_CHARS) });
+const RetryBody = z.strictObject({ note: z.string().max(MAX_NOTE_CHARS).optional() });
+const BudgetBody = z.strictObject({ usd: z.number().positive().max(1000) });
+
+const UNREACHABLE = "Couldn't reach the build. Try again.";
+
+// `after=` is a feed line's id: a plain non-negative integer.
+function parseAfter(raw: string | null): number | undefined {
+  if (raw === null) return undefined;
+  const after = /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+  if (!Number.isSafeInteger(after)) throw new BadRequest("after must be a feed event id");
+  return after;
+}
+
+/**
+ * Passes the user's verb to the item's project agent. A refusal is a 409 with its reason, a missing
+ * item 404; anything else (the run's agent unreachable, a network fault) is a plain 502, with the
+ * cause logged for Phil's developers and none of it in the response.
+ */
+async function steerBuild(request: Request, env: Env, item: Item, verb: Verb): Promise<Response> {
+  const agent = env.PROJECT_AGENT.getByName(item.projectId);
+  let call: () => Promise<BuildResult>;
+  switch (verb) {
+    case "start":
+      call = () => agent.requestBuild(item.projectId, item.id);
+      break;
+    case "stop":
+      call = () => agent.stopRun(item.projectId, item.id);
+      break;
+    case "answer": {
+      const { text } = parse(TextBody, await readBody(request));
+      call = () => agent.answerRun(item.projectId, item.id, text);
+      break;
+    }
+    case "nudge": {
+      const { text } = parse(TextBody, await readBody(request));
+      call = () => agent.nudgeRun(item.projectId, item.id, text);
+      break;
+    }
+    case "retry": {
+      const { note } = parse(RetryBody, await readBody(request));
+      call = () => agent.retryBuild(item.projectId, item.id, note ?? null);
+      break;
+    }
+    case "budget": {
+      const { usd } = parse(BudgetBody, await readBody(request));
+      call = () => agent.raiseRunBudget(item.projectId, item.id, usd);
+      break;
+    }
+  }
+  let result: BuildResult;
+  try {
+    result = await call();
+  } catch (err) {
+    console.error("api.build_call_failed", { itemId: item.id, verb, error: describeError(err) });
+    return errorResponse(502, UNREACHABLE);
+  }
+  if (result.ok) return json(200, { ok: true });
+  // The agent's own 502s carry detail meant for logs.
+  return errorResponse(result.status, result.status === 502 ? UNREACHABLE : result.error);
 }
 
 /**

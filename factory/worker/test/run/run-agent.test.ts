@@ -106,7 +106,7 @@ async function setup(opts: Opts = {}) {
   // Reads that find nothing (a row deleted under the run), while a predicate matches.
   const dbHides: Fault[] = [];
   // Something done once just before the first write that matches: someone else's write, interleaved.
-  const beforeWrite: { when: Fault; run: () => Promise<void> }[] = [];
+  const beforeWrite: { when: Fault; run: () => Promise<unknown> }[] = [];
   const interleave = async (sql: string, params: unknown[]) => {
     const i = beforeWrite.findIndex((h) => h.when(sql, params));
     if (i >= 0) await beforeWrite.splice(i, 1)[0].run();

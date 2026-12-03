@@ -24,7 +24,6 @@ import {
   type Item,
   type Project,
   type Run,
-  type RunStatus,
   activeRun,
   appendEvent,
   appendRunEvent,
@@ -43,7 +42,7 @@ import {
 import type { SqlDb } from "./db/sql";
 import type { Note } from "./judge/judge";
 import { describeError } from "./model/client";
-import { type RunReply, STOP_OUTCOMES, type StopReason } from "./run/contract";
+import { LIVE_STATUSES, type RunReply, STOP_OUTCOMES, type StopReason } from "./run/contract";
 import type { PrClient } from "./run/github-pr";
 import { branchFor } from "./run/steps";
 
@@ -74,8 +73,6 @@ export type BuildDeps = {
   settled: () => Promise<void>;
 };
 
-// A run that hasn't ended: it may be building, waiting (on the user, its budget or the slot) or held.
-const LIVE: ReadonlySet<RunStatus> = new Set(["queued", "running", "needs_you", "held"]);
 // Ticket text is untrusted: what reaches the agent from the ticket is kept short.
 export const TICKET_NUDGE_CHARS = 500;
 const EDIT_TITLE_CHARS = 100;
@@ -188,7 +185,7 @@ async function deliverRetryNotes(d: BuildDeps): Promise<boolean> {
       if (!item || item.state !== "ready") await d.storage.delete(key);
       continue;
     }
-    if (!LIVE.has(run.status)) {
+    if (!LIVE_STATUSES.has(run.status)) {
       await d.storage.delete(key); // the new attempt ended before it started: nothing to tell
       continue;
     }
@@ -236,10 +233,10 @@ async function endRun(d: BuildDeps, run: Run, reason: StopReason): Promise<boole
 }
 
 // Only a live run is ended here, in one statement: an ending the run reached meanwhile (a PR opened,
-// a failure, its own stop) is never overwritten.
+// a failure, its own stop) is never overwritten, and then nor is its item's state.
 async function endInDatabase(d: BuildDeps, run: Run, reason: StopReason): Promise<void> {
-  await updateRun(d.db, run.id, { status: "stopped", outcome: STOP_OUTCOMES[reason], endedAt: d.now() }, [...LIVE]);
-  if (reason === "user") await setItemStateUnlessDropped(d.db, run.itemId, "stopped");
+  const ended = await updateRun(d.db, run.id, { status: "stopped", outcome: STOP_OUTCOMES[reason], endedAt: d.now() }, [...LIVE_STATUSES]);
+  if (ended && reason === "user") await setItemStateUnlessDropped(d.db, run.itemId, "stopped");
 }
 
 // True if a stop still can't reach its run.
@@ -274,6 +271,8 @@ export async function requestBuild(d: BuildDeps, projectId: string, itemId: stri
   const item = await getItem(d.db, itemId);
   if (!item || item.projectId !== projectId) return refuse(404, "No such item");
   if (item.state !== "ready") return refuse(409, "Only a ready item can be built");
+  const latest = await latestRun(d.db, item.id);
+  if (latest && LIVE_STATUSES.has(latest.status)) return refuse(409, "This item is already building");
   await queueBuild(d, item);
   await pumpQuietly(d, projectId);
   return ok();
@@ -384,7 +383,7 @@ async function liveRun(d: BuildDeps, projectId: string, itemId: string): Promise
   const item = await getItem(d.db, itemId);
   if (!item || item.projectId !== projectId) return { refused: refuse(404, "No such item") };
   const run = await latestRun(d.db, item.id);
-  if (!run || !LIVE.has(run.status)) return { refused: refuse(409, "This item has no build in progress") };
+  if (!run || !LIVE_STATUSES.has(run.status)) return { refused: refuse(409, "This item has no build in progress") };
   return { run };
 }
 
@@ -393,7 +392,7 @@ async function liveRun(d: BuildDeps, projectId: string, itemId: string): Promise
 /** The ticket was closed or lost the phil label: the item's run stops, pushing nothing. */
 export async function stopForTicket(d: BuildDeps, item: Item, reason: "closed" | "unlabeled"): Promise<void> {
   const run = await latestRun(d.db, item.id);
-  if (run && LIVE.has(run.status)) await endRun(d, run, reason);
+  if (run && LIVE_STATUSES.has(run.status)) await endRun(d, run, reason);
 }
 
 /** What a ticket comment tells a building item's run: its text, cut short. None for an empty comment. */
@@ -411,7 +410,7 @@ export function ticketEditNudge(title: string, body: string): string {
 /** A ticket edit or comment reaches the item's run at its next round, marked as from the ticket. */
 export async function nudgeFromTicket(d: BuildDeps, item: Item, text: string): Promise<void> {
   const run = await latestRun(d.db, item.id);
-  if (!run || !LIVE.has(run.status)) return;
+  if (!run || !LIVE_STATUSES.has(run.status)) return;
   try {
     const reply = await d.runAgent(run.id).nudge(text, "ticket");
     if (!reply.ok) console.error("build.ticket_nudge_refused", { runId: run.id, reason: reply.refused });

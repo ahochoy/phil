@@ -10,8 +10,8 @@ export function betterSqliteSql(db: Database): SqlDb {
     async first<T>(sql: string, params: unknown[]): Promise<T | null> {
       return (db.prepare(sql).get(...(params as never[])) as T | undefined) ?? null;
     },
-    async run(sql: string, params: unknown[]): Promise<void> {
-      db.prepare(sql).run(...(params as never[]));
+    async run(sql: string, params: unknown[]): Promise<number> {
+      return db.prepare(sql).run(...(params as never[])).changes;
     },
     async batch(statements: { sql: string; params: unknown[] }[]): Promise<void> {
       db.transaction(() => {

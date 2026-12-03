@@ -3,7 +3,8 @@
 export interface SqlDb {
   all<T>(sql: string, params: unknown[]): Promise<T[]>;
   first<T>(sql: string, params: unknown[]): Promise<T | null>;
-  run(sql: string, params: unknown[]): Promise<void>;
+  // Resolves to the number of rows the statement changed.
+  run(sql: string, params: unknown[]): Promise<number>;
   // Runs every statement in one transaction: all apply or none do.
   batch(statements: { sql: string; params: unknown[] }[]): Promise<void>;
 }
@@ -27,8 +28,9 @@ export function d1Sql(db: D1Database): SqlDb {
     async first<T>(sql: string, params: unknown[]): Promise<T | null> {
       return prepare(sql, params).first<T>();
     },
-    async run(sql: string, params: unknown[]): Promise<void> {
-      await prepare(sql, params).run();
+    async run(sql: string, params: unknown[]): Promise<number> {
+      const { meta } = await prepare(sql, params).run();
+      return meta.changes;
     },
     async batch(statements: { sql: string; params: unknown[] }[]): Promise<void> {
       if (statements.length === 0) return;

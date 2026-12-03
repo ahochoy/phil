@@ -1,5 +1,11 @@
 // What the project and a run's agent (RunAgent) say to each other, in a module of its own so neither
 // side imports the other's Durable Object to get at it.
+import type { RunStatus } from "../db/repo";
+
+// A run that hasn't ended: it may be building, waiting (on the user, its budget or the slot) or held.
+export const LIVE_STATUSES: ReadonlySet<RunStatus> = new Set(["queued", "running", "needs_you", "held"]);
+// A run that has ended: nothing more happens to it.
+export const TERMINAL_STATUSES: ReadonlySet<RunStatus> = new Set(["failed", "stopped", "pr_open"]);
 
 /**
  * Why a run is stopped.
