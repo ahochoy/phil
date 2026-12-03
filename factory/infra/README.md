@@ -36,7 +36,7 @@ GitHub, Settings, Developer settings, GitHub Apps, New GitHub App.
 - Repository permissions:
   - Issues: read and write
   - Metadata: read
-  - Contents: read (phase 2 needs it; phase 1 does not read code)
+  - Contents: read (chat reads and searches the project's code with it)
 - Subscribe to events: Issues, Issue comment.
 - Where can this app be installed: only on your account, unless you know you need otherwise.
 
@@ -156,9 +156,10 @@ If step 4's apply stopped at the custom domain, run `terraform apply` once more 
 ## 8. Register a first project and verify
 
 1. Open `https://<domain>`. Access asks you to log in with the allowed email.
-2. Register a project in the web app: pick the GitHub repository (or Linear team) Phil should watch.
-3. In that repository, create an issue and label it `phil`. Within a minute or two the item appears in the queue, and Phil comments on the issue or marks it ready.
-4. Try a Linear issue the same way, and a `@phil` comment.
+2. Install the GitHub App on each project's `repo` (the app's Install App page). Without the installation Phil cannot read that repository's code in chat and says the app isn't installed.
+3. Register a project in the web app: pick the GitHub repository (or Linear team) Phil should watch.
+4. In that repository, create an issue and label it `phil`. Within a minute or two the item appears in the queue, and Phil comments on the issue or marks it ready.
+5. Try a Linear issue the same way, and a `@phil` comment.
 
 ## Troubleshooting
 

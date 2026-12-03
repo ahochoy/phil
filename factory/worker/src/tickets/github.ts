@@ -215,22 +215,40 @@ function issueNumber(externalId: string): string {
 }
 
 /** Drops search qualifiers (anything with a colon) and boolean operators, so free text cannot widen the query. */
-function sanitizeSearchText(text: string): string {
+export function sanitizeSearchText(text: string): string {
   return text
     .split(/\s+/)
     .filter((token) => token && !token.includes(":") && !/^(OR|AND|NOT)$/.test(token))
     .join(" ");
 }
 
-export function githubAdapter(env: Env, repo: string, fetchImpl: typeof fetch = fetch): TicketAdapter {
+/** The GitHub App is not installed on the repo (the installation lookup returned 404). */
+export class NotInstalledError extends Error {
+  constructor(repo: string) {
+    super(`The Phil GitHub app isn't installed on ${repo}`);
+    this.name = "NotInstalledError";
+  }
+}
+
+export type GithubApiInit = { method?: string; body?: unknown; headers?: Record<string, string> };
+
+/**
+ * The installation-token client for one repo, shared by the ticket adapter and the code reader so both
+ * authenticate the same way and share one token cache.
+ */
+export function githubRepoApi(
+  env: Env,
+  repo: string,
+  fetchImpl: typeof fetch = fetch,
+): { api: (path: string, init?: GithubApiInit) => Promise<Response>; expectOk: (response: Response, what: string) => Promise<Response> } {
   if (!REPO_PATTERN.test(repo) || repo.split("/").some((part) => part === "." || part === "..")) throw new Error("invalid repo");
   const repoName = repo.split("/")[1];
   const headersBase = { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "phil-factory" };
 
-  async function send(url: string, token: string, init: { method?: string; body?: unknown } = {}): Promise<Response> {
+  async function send(url: string, token: string, init: GithubApiInit = {}): Promise<Response> {
     return fetchImpl(url, {
       method: init.method ?? "GET",
-      headers: { ...headersBase, Authorization: `Bearer ${token}`, ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}) },
+      headers: { ...headersBase, ...init.headers, Authorization: `Bearer ${token}`, ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}) },
       body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
     });
   }
@@ -246,7 +264,9 @@ export function githubAdapter(env: Env, repo: string, fetchImpl: typeof fetch = 
     if (cached && cached.expiresAt - TOKEN_REFRESH_MARGIN_MS > Date.now()) return cached.token;
 
     const jwt = await appJwt(env.GITHUB_APP_ID, await env.GITHUB_APP_PRIVATE_KEY.get());
-    const installation = (await (await expectOk(await send(`${API}/repos/${repo}/installation`, jwt), "installation lookup")).json()) as { id: number };
+    const lookup = await send(`${API}/repos/${repo}/installation`, jwt);
+    if (lookup.status === 404) throw new NotInstalledError(repo);
+    const installation = (await (await expectOk(lookup, "installation lookup")).json()) as { id: number };
     const granted = (await (
       await expectOk(await send(`${API}/app/installations/${installation.id}/access_tokens`, jwt, { method: "POST", body: { repositories: [repoName] } }), "installation token request")
     ).json()) as { token: string; expires_at: string };
@@ -254,9 +274,15 @@ export function githubAdapter(env: Env, repo: string, fetchImpl: typeof fetch = 
     return granted.token;
   }
 
-  async function api(path: string, init: { method?: string; body?: unknown } = {}): Promise<Response> {
+  async function api(path: string, init: GithubApiInit = {}): Promise<Response> {
     return send(`${API}${path}`, await installationToken(), init);
   }
+
+  return { api, expectOk };
+}
+
+export function githubAdapter(env: Env, repo: string, fetchImpl: typeof fetch = fetch): TicketAdapter {
+  const { api, expectOk } = githubRepoApi(env, repo, fetchImpl);
 
   const toTicket = (issue: GhIssueFull, comments: TicketComment[] = []): Ticket => ({
     externalId: String(issue.number),
