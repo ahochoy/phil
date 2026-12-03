@@ -13,6 +13,12 @@ type Status = "connecting" | "open" | "reconnecting";
 
 const BACKOFF_START_MS = 1000;
 const BACKOFF_MAX_MS = 30_000;
+// Mantine's light variant flips with the colour scheme, so the text stays readable on its bubble in
+// both light and dark mode. A fixed shade like blue.0 stays near-white and loses light text in dark mode.
+const bubbleColours = {
+  user: { bg: "var(--mantine-color-blue-light)", c: "var(--mantine-color-blue-light-color)" },
+  assistant: { bg: "var(--mantine-color-gray-light)", c: "var(--mantine-color-gray-light-color)" },
+};
 const storageKey = (projectId: string) => `phil.chat.${projectId}`;
 
 function readStored(projectId: string): string | null {
@@ -196,14 +202,14 @@ export function ChatPanel({ projectId }: { projectId: string }) {
         <ScrollArea.Autosize mah={420}>
           <Stack gap="xs">
             {messages.map((m, i) => (
-              <Paper key={i} p="xs" bg={m.role === "user" ? "blue.0" : "gray.0"} data-testid={`${m.role}-message`}>
+              <Paper key={i} p="xs" {...bubbleColours[m.role === "user" ? "user" : "assistant"]} data-testid={`${m.role}-message`}>
                 <Text size="sm" style={{ whiteSpace: "pre-wrap" }}>
                   {m.text}
                 </Text>
               </Paper>
             ))}
             {streaming && (
-              <Paper p="xs" bg="gray.0" data-testid="assistant-message">
+              <Paper p="xs" {...bubbleColours.assistant} data-testid="assistant-message">
                 <Text size="sm" style={{ whiteSpace: "pre-wrap" }}>
                   {streaming}
                 </Text>

@@ -50,6 +50,22 @@ describe("ChatPanel", () => {
     expect(screen.getByTestId("assistant-message")).toHaveTextContent("Sure, which page?");
   });
 
+  it("message bubbles use theme-aware colours", async () => {
+    const socket = await connect();
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText("Message"), "add dark mode");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    receive(socket, { type: "reply", text: "Sure, which page?" });
+
+    const userBubble = screen.getByTestId("user-message");
+    const assistantBubble = screen.getByTestId("assistant-message");
+    // The fixed -0 shades are near-white, so light text on them vanishes in dark mode.
+    expect(userBubble.getAttribute("style")).not.toMatch(/-0\)/);
+    expect(assistantBubble.getAttribute("style")).not.toMatch(/-0\)/);
+    expect(userBubble.getAttribute("style")).toContain("--mantine-color-blue-light");
+    expect(assistantBubble.getAttribute("style")).toContain("--mantine-color-gray-light");
+  });
+
   it("drops a half-streamed reply when an error arrives, and shows the error", async () => {
     const socket = await connect();
     receive(socket, { type: "token", text: "partial" });
