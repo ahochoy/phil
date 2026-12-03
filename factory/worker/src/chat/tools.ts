@@ -20,7 +20,7 @@ import {
   type TicketFilters,
   UnsupportedError,
 } from "../tickets/types";
-import { applyRows, type ChangeRow, type PickUp, proposeChanges } from "./changes";
+import { applyRows, type ChangeRow, closedRefusal, type PickUp, proposeChanges } from "./changes";
 
 /** Tickets a search or list returned in this chat: the change tools may target them. */
 export type Surfaced = Array<{ key: string; title: string }>;
@@ -56,14 +56,15 @@ const prioritySchema = z.enum(PRIORITY_NAMES);
 // The value shown for a field that is empty or cleared.
 const NONE = "none";
 
-const LINEAR_KEY = /\b[A-Z][A-Z0-9]{0,9}-\d+\b/g;
+// Any case: people type "hha-12" as often as "HHA-12".
+const LINEAR_KEY = /\b[A-Z][A-Z0-9]{0,9}-\d+\b/gi;
 const GITHUB_KEY = /#\d+\b/g;
 // What GitHub's findTicket accepts: `#12`, `12` or `owner/repo#12`.
 const GITHUB_TARGET = /^(?:([\w.-]+\/[\w.-]+))?#?(\d+)$/;
 
-/** The ticket keys in a user's message: Linear `HHA-12`, GitHub `#12`. */
+/** The ticket keys in a user's message: Linear `HHA-12` (in capitals, however it was typed), GitHub `#12`. */
 export function namedKeys(text: string, sourceKind: SourceKind): string[] {
-  const found = text.match(sourceKind === "linear" ? LINEAR_KEY : GITHUB_KEY) ?? [];
+  const found = sourceKind === "linear" ? (text.match(LINEAR_KEY) ?? []).map((k) => k.toUpperCase()) : (text.match(GITHUB_KEY) ?? []);
   return [...new Set(found)];
 }
 
@@ -107,6 +108,7 @@ function ticketLine(ticket: Ticket): string {
   const parts = [ticket.externalKey, ticket.title];
   if (p.priority) parts.push(`priority ${PRIORITY_LABELS[p.priority]}`);
   if (p.status) parts.push(`status ${p.status}`);
+  if (p.estimate !== null) parts.push(`estimate ${p.estimate}`);
   if (ticket.state === "closed") parts.push("closed");
   if (p.project) parts.push(`project ${p.project.name}`);
   if (p.milestone) parts.push(`milestone ${p.milestone.name}`);
@@ -288,7 +290,7 @@ const filtersSchema = z.object({
   priority: prioritySchema.optional(),
   project: z.string().optional().describe("Project name or ID, or none for tickets in no project (Linear)"),
   cycle: z.string().optional().describe("Cycle name, number or ID, or current, next or none (Linear)"),
-  milestone: z.string().optional().describe("Milestone name or ID"),
+  milestone: z.string().optional().describe("Milestone name or ID, or none for tickets in no milestone"),
   label: z.string().optional(),
   dueBefore: z.string().optional().describe("YYYY-MM-DD"),
   sort: z.enum(["priority", "updated"]).optional(),
@@ -304,19 +306,19 @@ async function listFilters(ctx: ToolContext, args: z.infer<typeof filtersSchema>
   if (args.sort !== undefined) filters.sort = args.sort;
   if (args.limit !== undefined) filters.limit = args.limit;
   // "current" and "none" are filters the adapters take as they are; names and "next" are looked up.
+  // A "none" is never dropped: that would list every ticket instead of the ones with the field empty.
   const cycle = args.cycle?.trim().toLowerCase();
   if (cycle === "current" || cycle === NONE) filters.cycleId = cycle;
   if (args.project !== undefined && isNone(args.project)) filters.projectId = NONE;
+  if (args.milestone !== undefined && isNone(args.milestone)) filters.milestoneId = NONE;
   const lookUpCycle = args.cycle !== undefined && filters.cycleId === undefined;
   const lookUpProject = args.project !== undefined && filters.projectId === undefined;
-  if (lookUpCycle || lookUpProject || args.milestone !== undefined) {
+  const lookUpMilestone = args.milestone !== undefined && filters.milestoneId === undefined;
+  if (lookUpCycle || lookUpProject || lookUpMilestone) {
     const planning = await ctx.adapter.listPlanning();
     if (lookUpProject) filters.projectId = (resolveProject(planning, args.project as string) as Ref).id;
     if (lookUpCycle) filters.cycleId = (resolveCycle(planning, args.cycle as string) as Ref).id;
-    if (args.milestone !== undefined) {
-      const ref = resolveMilestone(planning, args.milestone);
-      if (ref) filters.milestoneId = ref.id;
-    }
+    if (lookUpMilestone) filters.milestoneId = (resolveMilestone(planning, args.milestone as string) as Ref).id;
   }
   return filters;
 }
@@ -461,6 +463,7 @@ export function chatTools(ctx: ToolContext): ChatTool[] {
       if (!targetAllowed(ctx, args.key)) return GUARD_REFUSAL;
       const ticket = await adapter.findTicket(args.key);
       if (!ticket) return `Error: ${noTicket(args.key)}`;
+      if (ticket.state === "closed") return `Error: ${closedRefusal(ticket)}`;
       const item = await getItemByExternal(ctx.db, ctx.project.id, ctx.project.sourceKind, ticket.externalId);
       return propose(ctx, args.key, [
         {

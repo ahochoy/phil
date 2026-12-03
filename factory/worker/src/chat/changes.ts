@@ -23,6 +23,11 @@ export type ChangesCard = { mode: "pending" | "done"; rows: ChangeRow[] };
 /** Queues a ticket for Phil, as the phil label or a pick-up mention does. Already-active items are left alone. */
 export type PickUp = (ticket: Ticket) => Promise<{ started: boolean; state: ItemState }>;
 
+/** Why a closed ticket isn't picked up: closed work isn't Phil's to start. */
+export function closedRefusal(ticket: Pick<Ticket, "externalKey">): string {
+  return `${ticket.externalKey} is closed; I only pick up open tickets.`;
+}
+
 type Row = {
   id: string;
   chat_id: string;
@@ -104,9 +109,32 @@ export async function changesThisChat(db: SqlDb, chatId: string): Promise<Change
   return rows.map(fromRow);
 }
 
-/** Cancels every row waiting for Apply (see pendingChanges); applied rows stay as they are. */
-export async function cancelPending(db: SqlDb, chatId: string): Promise<void> {
-  await db.run("UPDATE chat_changes SET status = 'cancelled' WHERE chat_id = ? AND status IN ('pending', 'failed')", [chatId]);
+/**
+ * Cancels the given rows of this chat that still wait for Apply (see pendingChanges). Rows of another
+ * chat, and rows already applied or cancelled, stay as they are.
+ */
+export async function cancelRows(db: SqlDb, chatId: string, ids: string[]): Promise<void> {
+  const waiting = (await pendingChanges(db, chatId)).filter((r) => ids.includes(r.id));
+  if (waiting.length === 0) return;
+  await db.batch(
+    waiting.map((r) => ({
+      sql: "UPDATE chat_changes SET status = 'cancelled' WHERE chat_id = ? AND id = ? AND status IN ('pending', 'failed')",
+      params: [chatId, r.id],
+    })),
+  );
+}
+
+/**
+ * The card after a turn or a tap. While any row of the chat waits for Apply, it is a pending card with
+ * every waiting row, then the given rows that are done (applied ones show their result), so neither an
+ * applied change nor the Apply button is hidden. Otherwise a done card with the given rows.
+ */
+export async function changesCard(db: SqlDb, chatId: string, rows: ChangeRow[]): Promise<ChangesCard> {
+  // A copy of a row the caller holds may be stale (a newer proposal cancelled it), so only rows that
+  // are settled are taken from it; what waits is read from the table.
+  const done = rows.filter((r) => r.status === "applied" || r.status === "cancelled");
+  const waiting = await pendingChanges(db, chatId);
+  return waiting.length ? { mode: "pending", rows: [...waiting, ...done] } : { mode: "done", rows: done };
 }
 
 export type ApplyDeps = { db: SqlDb; adapter: TicketAdapter; pickUp: PickUp; chatId: string; projectId: string; sourceKind: SourceKind };

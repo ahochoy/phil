@@ -76,8 +76,12 @@ async function streamRound(
   return { text, calls: [...valid, ...invalid], usage: merged ? usageFrom(merged) : ZERO };
 }
 
+// A result holds text from tickets and code, which anyone may have written. A wrapper tag inside it
+// would end the result early (and what follows would read as something else), so its "<" becomes
+// "‹". Other angle brackets stay: code read through read_code must stay readable.
 function wrap(result: string): string {
-  return `${OPEN}${result.slice(0, RESULT_CHARS - OPEN.length - CLOSE.length)}${CLOSE}`;
+  const safe = result.replace(/<(\/?tool_result)/gi, "‹$1");
+  return `${OPEN}${safe.slice(0, RESULT_CHARS - OPEN.length - CLOSE.length)}${CLOSE}`;
 }
 
 function errorText(err: unknown): string {

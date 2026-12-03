@@ -525,6 +525,11 @@ describe("linearAdapter", () => {
     });
     expect(second.json!.variables.filter).toMatchObject({ project: { id: { eq: PROJECT } }, cycle: { id: { eq: "cy-1" } } });
 
+    // Milestone "none" is the tickets in no milestone, not a milestone ID.
+    const none = makeFetch(() => ({ data: { issues: { nodes: [] } } }));
+    await adapterFor(none.impl, { teamId: TEAM }).listTickets({ milestoneId: "none" });
+    expect(gqlCalls(none.calls)[0].json!.variables.filter).toMatchObject({ team: { id: { eq: TEAM } }, projectMilestone: { null: true } });
+
     // A project-scoped Phil project never lists another project's tickets.
     const scoped = makeFetch(() => ({ data: { issues: { nodes: [] } } }));
     expect(await adapterFor(scoped.impl).listTickets({ projectId: "none" })).toEqual([]);
@@ -731,7 +736,7 @@ describe("linearAdapter", () => {
     const CYCLE = "66666666-6666-4666-8666-666666666666";
     const MILESTONE = "77777777-7777-4777-8777-777777777777";
     const OTHER_PROJECT = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
-    const LABELS: Record<string, string> = { bug: "label-bug", "needs info": "label-ni" };
+    const LABELS: Record<string, string> = { bug: "label-bug", "needs info": "label-ni", "area/ui": "label-area-ui" };
 
     type Lookups = { issue?: unknown; cycleTeam?: string; projectTeams?: string[]; milestoneProject?: string; milestoneTeams?: string[] };
     // Answers each lookup the way Linear would for an in-scope ticket, unless a lookup is overridden.
@@ -828,10 +833,16 @@ describe("linearAdapter", () => {
 
     test("refuses empty or path-like label names before any request", async () => {
       const { calls, impl } = changeFetch();
-      for (const [name, shown] of [["..", ".."], [".", "."], [" ", ""], ["a/b", "a/b"]]) {
+      for (const [name, shown] of [["..", ".."], [".", "."], [" ", ""]]) {
         await expect(adapterFor(impl).updateTicket(ISSUE, { addLabels: [name] })).rejects.toThrow(new ChangeRefusedError(`There's no label named ${shown}.`));
       }
       expect(calls).toHaveLength(0);
+    });
+
+    test("a label name with a slash is looked up like any other", async () => {
+      const { calls, impl } = changeFetch();
+      await adapterFor(impl).updateTicket(ISSUE, { addLabels: ["area/ui"] });
+      expect(mutations(calls)[0].json!.variables.input).toEqual({ addedLabelIds: ["label-area-ui"] });
     });
 
     test("project-scoped project can't change projectId", async () => {

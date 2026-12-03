@@ -26,7 +26,7 @@ import "./langgraph-runtime";
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import { DurableObject } from "cloudflare:workers";
 import { z } from "zod";
-import type { ChangesCard } from "./chat/changes";
+import { type ChangesCard, closedRefusal } from "./chat/changes";
 import { otherComment, statusComment, untrackedComment } from "./comments";
 import {
   type Item,
@@ -108,13 +108,21 @@ function errorMessage(err: unknown): string {
 }
 
 const MAX_CHAT_TEXT = 20_000;
+// Far more rows than a card holds; a bound on what a message may carry.
+const MAX_CARD_ROWS = 500;
 
 /** What the chat page sends over the socket. */
 export const ChatClientMessage = z.discriminatedUnion("type", [
   z.object({ type: z.literal("user"), chatId: z.string().min(1), text: z.string().trim().min(1).max(MAX_CHAT_TEXT) }),
   z.object({ type: z.literal("confirm"), chatId: z.string().min(1), choice: z.enum(["use", "file_new"]) }),
   z.object({ type: z.literal("history"), chatId: z.string().min(1) }),
-  z.object({ type: z.literal("changes"), chatId: z.string().min(1), action: z.enum(["apply", "cancel"]) }),
+  // The ids of the rows the card showed: Apply and Cancel touch only those, never a row proposed since.
+  z.object({
+    type: z.literal("changes"),
+    chatId: z.string().min(1),
+    action: z.enum(["apply", "cancel"]),
+    ids: z.array(z.string().min(1)).min(1).max(MAX_CARD_ROWS),
+  }),
 ]);
 export type ChatClientMessage = z.infer<typeof ChatClientMessage>;
 
@@ -437,7 +445,7 @@ export class ProjectAgent extends DurableObject<Env> {
           ? { text: message.text }
           : message.type === "confirm"
             ? { confirm: message.choice }
-            : { changes: message.action };
+            : { changes: message.action, ids: message.ids };
       const out = await runChatTurn(
         deps,
         message.chatId,
@@ -482,6 +490,8 @@ export class ProjectAgent extends DurableObject<Env> {
     ticket: Ticket,
     paused: boolean,
   ): Promise<{ started: boolean; state: ItemState }> {
+    // The ticket is read again at Apply, so one closed since it was proposed isn't queued; the row fails with this.
+    if (ticket.state === "closed") throw new Error(closedRefusal(ticket));
     const existing = await getItemByExternal(this.db, project.id, project.sourceKind, ticket.externalId);
     if (existing && existing.state !== "dropped") return { started: false, state: existing.state };
     await adapter.addLabel(ticket.externalId, PHIL_LABEL);

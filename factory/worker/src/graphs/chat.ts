@@ -28,7 +28,8 @@ import {
   type ChangesCard,
   type PickUp,
   applyRows,
-  cancelPending,
+  cancelRows,
+  changesCard,
   changesThisChat,
   pendingChanges,
 } from "../chat/changes";
@@ -79,7 +80,9 @@ export type ChatDeps = {
   code?: CodeReader | null;
 };
 
-export type ChatInput = { text: string } | { confirm: "use" | "file_new" } | { changes: "apply" | "cancel" };
+// Apply and Cancel carry the ids of the rows on the card the user tapped, so a row proposed since (one
+// the user never saw) is never applied or cancelled by that tap.
+export type ChatInput = { text: string } | { confirm: "use" | "file_new" } | { changes: "apply" | "cancel"; ids: string[] };
 // The match shows who opened the ticket and how it starts, so the owner can spot a ticket an outsider
 // wrote to be matched. `preview` is plain text; the page must render it as text.
 export type ConfirmCard = {
@@ -188,11 +191,19 @@ const MODE_LINES: Record<ActionMode, string> = {
   trusted: "Action mode: trusted (changes to tickets the user named apply at once; others wait for the user's tap on Apply)",
 };
 
+// Ticket titles, values and errors come from the ticket system, where anyone who can file a ticket
+// writes them. In <chat_state> each stays on its own line and can't close the block or open a tag.
+function stateLine(text: string): string {
+  return text.replace(/\s+/g, " ").replace(/</g, "‹").replace(/>/g, "›");
+}
+
 /** What the chat has done so far, for the model: the action mode, the tickets it surfaced and its changes. */
-function chatStateText(mode: ActionMode, surfaced: Surfaced, changes: ChangeRow[]): string {
-  const tickets = surfaced.length ? surfaced.map((s) => `- ${s.key} ${s.title}`).join("\n") : "none";
+export function chatStateText(mode: ActionMode, surfaced: Surfaced, changes: ChangeRow[]): string {
+  const tickets = surfaced.length ? surfaced.map((s) => `- ${stateLine(`${s.key} ${s.title}`)}`).join("\n") : "none";
   const rows = changes.length
-    ? changes.map((r) => `- ${r.externalKey} ${r.field}: ${r.from ?? "none"} → ${r.to} (${r.status}${r.error ? `: ${r.error}` : ""})`).join("\n")
+    ? changes
+        .map((r) => `- ${stateLine(`${r.externalKey} ${r.field}: ${r.from ?? "none"} → ${r.to} (${r.status}${r.error ? `: ${r.error}` : ""})`)}`)
+        .join("\n")
     : "none";
   return `${MODE_LINES[mode]}\n\nTickets in this chat:\n${tickets}\n\nChanges in this chat:\n${rows}`;
 }
@@ -223,13 +234,6 @@ function lazyCodeReader(env: Env, repo: string): CodeReader | null {
   let reader: CodeReader | undefined;
   const get = () => (reader ??= codeReader(env, repo));
   return { read: (path) => get().read(path), search: (query) => get().search(query) };
-}
-
-/** The card for the changes a turn proposed or made: pending while any of them waits for Apply. */
-async function turnCard(db: SqlDb, chatId: string, turnChanges: ChangeRow[]): Promise<ChangesCard> {
-  // A failed row waits for Apply too (Apply retries it), so it keeps the card open.
-  const waiting = turnChanges.some((r) => r.status === "pending" || r.status === "failed");
-  return waiting ? { mode: "pending", rows: await pendingChanges(db, chatId) } : { mode: "done", rows: turnChanges };
 }
 
 function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { onToken(t: string): void; onStatus(t: string): void }) {
@@ -272,13 +276,15 @@ function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { on
         // A reply cut off part way isn't kept: the page drops what it showed when the error arrives.
         // Changes made before the failure are still reported.
         await logFailure("converse", err);
-        if (tools.turnChanges.length) out.changes = await turnCard(db, chatId, tools.turnChanges);
+        if (tools.turnChanges.length) out.changes = await changesCard(db, chatId, tools.turnChanges);
         out.error = "I couldn't reply just now. Send that again and I'll pick it up.";
         return { goal: null, failed: true, surfaced: tools.surfaced };
       }
       // One record for the turn, with the usage of every round summed.
       await recordModelCall(db, { chatId, step: "converse", model: modelFor("converse", project.settings), ...result.usage });
-      if (tools.turnChanges.length) out.changes = await turnCard(db, chatId, tools.turnChanges);
+      // Pending while anything in the chat waits for Apply, older rows included, with this turn's
+      // applied changes shown after them; done only when nothing waits.
+      if (tools.turnChanges.length) out.changes = await changesCard(db, chatId, tools.turnChanges);
       // The reply is the final text, sent whole: the out-of-lookups fallback is never streamed.
       out.reply = result.text;
       const turn: ChatTurn = { role: "assistant", text: result.text };
@@ -432,19 +438,24 @@ async function filedItem(db: SqlDb, itemId: string | null): Promise<FiledItem | 
   return item ? { id: item.id, externalKey: item.externalKey, url: item.externalUrl } : undefined;
 }
 
-// Apply or Cancel on the changes card. Neither touches the graph: the rows live in chat_changes.
-async function changesTurn(deps: ChatDeps, chatId: string, action: "apply" | "cancel"): Promise<ChatOutput> {
+// Apply or Cancel on the changes card. Neither touches the graph: the rows live in chat_changes. Only
+// the rows the card showed (`ids`) that are this chat's and still wait are acted on: a row proposed
+// after the card was drawn, say by a turn still running, is one the user hasn't seen, and in trusted
+// mode a row waits only because the user must see it first.
+async function changesTurn(deps: ChatDeps, chatId: string, action: "apply" | "cancel", ids: string[]): Promise<ChatOutput> {
   const { db, project } = deps;
   if (action === "cancel") {
-    await cancelPending(db, chatId);
-    return { changes: { mode: "done", rows: [] } };
+    await cancelRows(db, chatId, ids);
+    return { changes: await changesCard(db, chatId, []) };
   }
+  const shown = (await pendingChanges(db, chatId)).filter((r) => ids.includes(r.id));
   const rows = await applyRows(
     { db, adapter: deps.adapter, pickUp: deps.pickUp, chatId, projectId: project.id, sourceKind: project.sourceKind },
-    await pendingChanges(db, chatId),
+    shown,
   );
-  // A failed row keeps the card open, with its error, so Apply can retry it.
-  return { changes: { mode: rows.some((r) => r.status === "failed") ? "pending" : "done", rows } };
+  // A failed row keeps the card open, with its error, so Apply can retry it; so does a row not on the
+  // tapped card that still waits.
+  return { changes: await changesCard(db, chatId, rows) };
 }
 
 /**
@@ -463,7 +474,7 @@ export async function runChatTurn(
   const { db } = deps;
   const chat = await getChat(db, chatId);
   if (!chat || chat.projectId !== deps.project.id) return { error: "I can't find that chat on this project." };
-  if ("changes" in input) return changesTurn(deps, chatId, input.changes);
+  if ("changes" in input) return changesTurn(deps, chatId, input.changes, input.ids);
   if (chat.state === "filed" && "confirm" in input) return { filed: await filedItem(db, chat.itemId) };
 
   const out: ChatOutput = {};

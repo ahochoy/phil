@@ -495,7 +495,9 @@ export function linearAdapter(
       extra.cycle =
         filters.cycleId === "current" ? { isActive: { eq: true } } : filters.cycleId === "none" ? { null: true } : { id: { eq: filters.cycleId } };
     }
-    if (filters.milestoneId !== undefined) extra.projectMilestone = { id: { eq: filters.milestoneId } };
+    if (filters.milestoneId !== undefined) {
+      extra.projectMilestone = filters.milestoneId === "none" ? { null: true } : { id: { eq: filters.milestoneId } };
+    }
     if (filters.label !== undefined) extra.labels = { some: { name: { eqIgnoreCase: filters.label } } };
     if (filters.dueBefore !== undefined) extra.dueDate = { lt: filters.dueBefore };
     return scopeFilter(extra);

@@ -1,4 +1,4 @@
-import type { PlanningOptions, Ticket, TicketAdapter, TicketChanges } from "../../src/tickets/types";
+import type { PlanningOptions, Ticket, TicketAdapter, TicketChanges, TicketFilters } from "../../src/tickets/types";
 
 export function linearTicket(n: number, overrides: Partial<Ticket> = {}): Ticket {
   return {
@@ -34,6 +34,7 @@ export class FakeTicketAdapter implements TicketAdapter {
   planning: PlanningOptions = PLANNING;
   readonly validated: { externalId: string; changes: TicketChanges }[] = [];
   readonly updates: { externalId: string; changes: TicketChanges }[] = [];
+  readonly listCalls: TicketFilters[] = [];
   // Thrown by validateChanges (and so by updateTicket) when set.
   refuse: Error | null = null;
   // How many of the next updateTicket calls fail.
@@ -69,7 +70,8 @@ export class FakeTicketAdapter implements TicketAdapter {
     const found = this.byKey(key);
     return found ? structuredClone(found) : null;
   }
-  async listTickets(): Promise<Ticket[]> {
+  async listTickets(filters: TicketFilters): Promise<Ticket[]> {
+    this.listCalls.push(filters);
     return structuredClone(this.listed);
   }
   async listPlanning(): Promise<PlanningOptions> {

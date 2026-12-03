@@ -1,7 +1,7 @@
 import { applyD1Migrations, type D1Migration } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeAll, expect, test } from "vitest";
-import { applyRows, cancelPending, changesThisChat, pendingChanges, proposeChanges, type PickUp } from "../../src/chat/changes";
+import { applyRows, cancelRows, changesCard, changesThisChat, pendingChanges, proposeChanges, type PickUp } from "../../src/chat/changes";
 import { createProject, type Project } from "../../src/db/repo";
 import { d1Sql } from "../../src/db/sql";
 import { FakeTicketAdapter, linearTicket } from "../support/fake-ticket-adapter";
@@ -69,19 +69,42 @@ test("a second apply skips applied rows and retries failed ones", async () => {
   ]);
 });
 
-test("cancelPending cancels only pending rows", async () => {
+test("cancelRows cancels only the named rows of this chat that still wait", async () => {
   const chatId = crypto.randomUUID();
+  const otherChat = crypto.randomUUID();
   const adapter = new FakeTicketAdapter();
-  adapter.tickets = [linearTicket(1), linearTicket(2)];
+  adapter.tickets = [linearTicket(1), linearTicket(2), linearTicket(3)];
   const [applied] = await proposeChanges(db, chatId, [row(1, "priority", "Urgent")], [{ priority: 1 }]);
   await applyRows({ db, adapter, pickUp, chatId, projectId: project.id, sourceKind: "linear" }, [applied]);
-  await proposeChanges(db, chatId, [row(2, "priority", "High")], [{ priority: 2 }]);
+  const [named] = await proposeChanges(db, chatId, [row(2, "priority", "High")], [{ priority: 2 }]);
+  // Proposed after the card was shown, so not among the ids.
+  await proposeChanges(db, chatId, [row(3, "priority", "Low")], [{ priority: 4 }]);
+  const [elsewhere] = await proposeChanges(db, otherChat, [row(1, "priority", "Low")], [{ priority: 4 }]);
 
-  await cancelPending(db, chatId);
-  expect(await pendingChanges(db, chatId)).toEqual([]);
+  await cancelRows(db, chatId, [applied.id, named.id, elsewhere.id]);
   expect((await changesThisChat(db, chatId)).map((r) => [r.externalKey, r.status])).toEqual([
     ["HHA-1", "applied"],
     ["HHA-2", "cancelled"],
+    ["HHA-3", "pending"],
+  ]);
+  expect((await pendingChanges(db, otherChat)).map((r) => r.id)).toEqual([elsewhere.id]);
+});
+
+test("changesCard is pending while anything waits, with the settled rows after the waiting ones", async () => {
+  const chatId = crypto.randomUUID();
+  const adapter = new FakeTicketAdapter();
+  adapter.tickets = [linearTicket(1), linearTicket(2)];
+  const [one] = await proposeChanges(db, chatId, [row(1, "priority", "Urgent")], [{ priority: 1 }]);
+  const applied = await applyRows({ db, adapter, pickUp, chatId, projectId: project.id, sourceKind: "linear" }, [one]);
+  expect(await changesCard(db, chatId, applied)).toEqual({ mode: "done", rows: applied });
+
+  const [two] = await proposeChanges(db, chatId, [row(2, "priority", "High")], [{ priority: 2 }]);
+  // A stale pending copy the caller holds isn't shown twice.
+  const card = await changesCard(db, chatId, [...applied, two]);
+  expect(card.mode).toBe("pending");
+  expect(card.rows.map((r) => [r.externalKey, r.status])).toEqual([
+    ["HHA-2", "pending"],
+    ["HHA-1", "applied"],
   ]);
 });
 
@@ -104,7 +127,7 @@ test("a failed row waits for Apply until it is cancelled or a new proposal repla
     ["HHA-1", "Low", "pending"],
   ]);
 
-  await cancelPending(db, chatId);
+  await cancelRows(db, chatId, (await pendingChanges(db, chatId)).map((r) => r.id));
   expect(await pendingChanges(db, chatId)).toEqual([]);
   expect((await changesThisChat(db, chatId)).map((r) => r.status)).toEqual(["cancelled", "cancelled", "cancelled"]);
 });
@@ -114,7 +137,7 @@ test("a cancelled row is not applied", async () => {
   const adapter = new FakeTicketAdapter();
   adapter.tickets = [linearTicket(1)];
   const rows = await proposeChanges(db, chatId, [row(1, "priority", "Urgent")], [{ priority: 1 }]);
-  await cancelPending(db, chatId);
+  await cancelRows(db, chatId, rows.map((r) => r.id));
   const after = await applyRows({ db, adapter, pickUp, chatId, projectId: project.id, sourceKind: "linear" }, rows);
   expect(after.map((r) => r.status)).toEqual(["cancelled"]);
   expect(adapter.updates).toEqual([]);
@@ -147,7 +170,7 @@ test("a Cancel that lands before the claim means no write", async () => {
     ...db,
     all: async <T>(sql: string, params: unknown[]): Promise<T[]> => {
       const read = await realAll<T>(sql, params);
-      if (sql.includes("id IN")) await cancelPending(db, chatId);
+      if (sql.includes("id IN")) await cancelRows(db, chatId, rows.map((r) => r.id));
       return read;
     },
   };

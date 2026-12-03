@@ -57,8 +57,11 @@ class FakeAdapter implements TicketAdapter {
     this.labelled.push({ externalId, label });
   }
   // For intake: the matched ticket, `id-<n>`.
+  // Tickets closed since the chat looked them up.
+  closed: string[] = [];
   async getTicket(externalId: string): Promise<Ticket> {
-    return ticket(Number(externalId.replace("id-", "")));
+    const found = ticket(Number(externalId.replace("id-", "")));
+    return this.closed.includes(externalId) ? { ...found, state: "closed" } : found;
   }
   async removeLabel(): Promise<void> {
     throw new Error("not used");
@@ -366,10 +369,32 @@ describe("chat over WebSocket", { timeout: 30_000 }, () => {
     const [history] = await c.waitFor("history");
     expect(history.changes).toEqual({ mode: pending.mode, rows: pending.rows });
 
+    // Apply names the rows on the card: none, or none at all, is a bad message.
     c.send({ type: "changes", chatId: t.chat.id, action: "apply" });
+    c.send({ type: "changes", chatId: t.chat.id, action: "apply", ids: [] });
+    c.send({ type: "changes", chatId: t.chat.id, action: "apply", ids: [""] });
+    await c.waitFor("error", 3);
+    expect(t.adapter.updates).toEqual([]);
+
+    c.send({ type: "changes", chatId: t.chat.id, action: "apply", ids: (pending.rows as { id: string }[]).map((r) => r.id) });
     const [, done] = await c.waitFor("changes", 2);
     expect(done).toMatchObject({ type: "changes", mode: "done", rows: [{ externalKey: "#5", status: "applied" }] });
     expect(t.adapter.updates).toEqual([{ externalId: "id-5", changes: { priority: 1 } }]);
+  });
+
+  test("Apply doesn't pick up a ticket that closed after it was proposed", async () => {
+    const t = await setup([{ calls: [{ name: "pick_up", args: { key: "#5" } }] }, { text: "Waiting for your tap." }, OPEN]);
+    const c = await t.connect();
+
+    c.send({ type: "user", chatId: t.chat.id, text: "Pick up #5." });
+    const [pending] = await c.waitFor("changes");
+    t.adapter.closed = ["id-5"];
+    c.send({ type: "changes", chatId: t.chat.id, action: "apply", ids: (pending.rows as { id: string }[]).map((r) => r.id) });
+    const [, after] = await c.waitFor("changes", 2);
+
+    expect(after).toMatchObject({ mode: "pending", rows: [{ kind: "pick_up", status: "failed", error: "#5 is closed; I only pick up open tickets." }] });
+    expect(t.adapter.labelled).toEqual([]);
+    expect(await getItemByExternal(db, t.project.id, "github", "id-5")).toBeNull();
   });
 
   test("pick_up starts intake once; a second pick_up reports already active", async () => {

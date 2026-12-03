@@ -442,7 +442,8 @@ export function githubAdapter(env: Env, repo: string, fetchImpl: typeof fetch = 
       // GitHub has no priority, so "priority" falls back to the most-recently-updated order.
       const params = new URLSearchParams({ state: "open", sort: "updated", per_page: String(listLimit(filters.limit)) });
       if (filters.milestoneId !== undefined) {
-        if (!/^\d+$/.test(filters.milestoneId)) throw new Error("invalid milestone");
+        // "none" is GitHub's own filter value for issues in no milestone.
+        if (filters.milestoneId !== "none" && !/^\d+$/.test(filters.milestoneId)) throw new Error("invalid milestone");
         params.set("milestone", filters.milestoneId);
       }
       if (filters.label !== undefined) params.set("labels", filters.label);

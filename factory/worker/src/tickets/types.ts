@@ -50,7 +50,7 @@ export type TicketFilters = {
   priority?: Priority;
   projectId?: string | "none";
   cycleId?: string | "current" | "none";
-  milestoneId?: string;
+  milestoneId?: string | "none";
   label?: string;
   dueBefore?: string;
   sort?: "priority" | "updated";
@@ -160,8 +160,9 @@ export function changeLabels(names: string[] | undefined): string[] {
 export function refuseLocally(changes: TicketChanges): void {
   for (const name of [...changeLabels(changes.addLabels), ...changeLabels(changes.removeLabels)]) {
     // No label is named like a path step: GitHub puts the name in the URL, where "." and ".." would
-    // climb to another endpoint and "/" would reach a deeper one.
-    if (name === "" || name === "." || name === ".." || name.includes("/")) throw new ChangeRefusedError(`There's no label named ${name}.`);
+    // climb to another endpoint. A "/" is fine (labels like area/ui are common): GitHub's lookup
+    // encodes it (%2F), so it stays in one path step, and Linear takes names as variables.
+    if (name === "" || name === "." || name === "..") throw new ChangeRefusedError(`There's no label named ${name}.`);
     refusePhilLabel(name);
   }
   if (changes.dueDate !== undefined && changes.dueDate !== null && !isCalendarDate(changes.dueDate)) {

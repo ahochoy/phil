@@ -206,7 +206,7 @@ describe("ChatPanel", () => {
 
     const user = userEvent.setup();
     await user.click(within(card).getByRole("button", { name: "Apply" }));
-    expect(socket.sent.at(-1)).toEqual({ type: "changes", chatId: "c1", action: "apply" });
+    expect(socket.sent.at(-1)).toEqual({ type: "changes", chatId: "c1", action: "apply", ids: ["r1"] });
     expect(within(card).getByRole("button", { name: "Apply" })).toBeDisabled();
     expect(within(card).getByRole("button", { name: "Cancel" })).toBeDisabled();
 
@@ -222,7 +222,46 @@ describe("ChatPanel", () => {
     receive(socket, { type: "changes", mode: "pending", rows: [pendingRow] });
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(socket.sent.at(-1)).toEqual({ type: "changes", chatId: "c1", action: "cancel" });
+    expect(socket.sent.at(-1)).toEqual({ type: "changes", chatId: "c1", action: "cancel", ids: ["r1"] });
+  });
+
+  it("Apply and Cancel carry the ids of the card's waiting rows only", async () => {
+    const socket = await connect();
+    receive(socket, {
+      type: "changes",
+      mode: "pending",
+      rows: [
+        pendingRow,
+        { ...pendingRow, id: "r2", status: "failed", error: "Linear said no" },
+        { ...pendingRow, id: "r3", status: "applied" },
+      ],
+    });
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Apply" }));
+    expect(socket.sent.at(-1)).toEqual({ type: "changes", chatId: "c1", action: "apply", ids: ["r1", "r2"] });
+    receive(socket, { type: "error", message: "could not apply" });
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(socket.sent.at(-1)).toEqual({ type: "changes", chatId: "c1", action: "cancel", ids: ["r1", "r2"] });
+  });
+
+  it("Apply and Cancel are disabled while a turn runs", async () => {
+    const socket = await connect();
+    const user = userEvent.setup();
+    receive(socket, { type: "changes", mode: "pending", rows: [pendingRow] });
+    await user.type(screen.getByLabelText("Message"), "and raise HHA-5 too");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    expect(screen.getByRole("button", { name: "Apply" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    const sent = socket.sent.length;
+    await user.click(screen.getByRole("button", { name: "Apply" }));
+    expect(socket.sent).toHaveLength(sent);
+
+    receive(socket, { type: "changes", mode: "pending", rows: [pendingRow, { ...pendingRow, id: "r5", externalKey: "HHA-5" }] });
+    expect(screen.getByRole("button", { name: "Apply" })).toBeDisabled();
+    receive(socket, { type: "reply", text: "HHA-5 waits for you too." });
+    expect(screen.getByRole("button", { name: "Apply" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "Apply" }));
+    expect(socket.sent.at(-1)).toEqual({ type: "changes", chatId: "c1", action: "apply", ids: ["r1", "r5"] });
   });
 
   it("re-enables Apply after an error, and a changes or filed message clears the status line", async () => {

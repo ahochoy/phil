@@ -230,11 +230,16 @@ export function ChatPanel({ projectId }: { projectId: string }) {
     send({ type: "confirm", choice });
   }
 
+  // The tap names the rows on the card that still wait (pending or failed), so the worker never applies
+  // a row the user hasn't seen. While a turn runs it may be proposing rows this card doesn't show yet,
+  // so the buttons wait for it to finish.
   function decide(action: "apply" | "cancel") {
-    if (changesTapped || !open) return;
+    if (changesTapped || !open || busy || !changes) return;
+    const ids = changes.rows.filter((r) => r.status === "pending" || r.status === "failed").map((r) => r.id);
+    if (ids.length === 0) return;
     setChangesTapped(true);
     setError(null);
-    send({ type: "changes", action });
+    send({ type: "changes", action, ids });
   }
 
   function newChat() {
@@ -302,10 +307,10 @@ export function ChatPanel({ projectId }: { projectId: string }) {
               ))}
               {changes.mode === "pending" && (
                 <Group>
-                  <Button disabled={changesTapped || !open} onClick={() => decide("apply")}>
+                  <Button disabled={changesTapped || !open || busy} onClick={() => decide("apply")}>
                     Apply
                   </Button>
-                  <Button variant="default" disabled={changesTapped || !open} onClick={() => decide("cancel")}>
+                  <Button variant="default" disabled={changesTapped || !open || busy} onClick={() => decide("cancel")}>
                     Cancel
                   </Button>
                 </Group>

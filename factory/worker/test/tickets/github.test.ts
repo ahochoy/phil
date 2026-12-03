@@ -450,6 +450,10 @@ describe("githubAdapter", () => {
       updatedAt: "2026-12-01T10:00:00Z",
     });
     await expect(adapter.listTickets({ milestoneId: "3&state=closed" })).rejects.toThrow("invalid milestone");
+
+    // Milestone "none" is GitHub's own filter for issues in no milestone.
+    await adapter.listTickets({ milestoneId: "none" });
+    expect(apiCalls(calls).at(-1)!.url.searchParams.get("milestone")).toBe("none");
   });
 
   test("github findTicket accepts #12 and refuses other/repo#12", async () => {
@@ -591,7 +595,7 @@ describe("githubAdapter", () => {
           const name = decodeURIComponent(path.slice("/repos/acme/widgets/labels/".length)).toLowerCase();
           // "bugs" answers with another label's name and "listy" with a list, as a confused endpoint would.
           if (name === "listy") return [{ name: "listy" }];
-          const found = { bug: "bug", "needs info": "Needs Info", bugs: "bug" }[name];
+          const found = { bug: "bug", "needs info": "Needs Info", bugs: "bug", "area/ui": "area/ui" }[name];
           return found ? { name: found } : new Response("{}", { status: 404 });
         }
         if (c.method === "PATCH" && path === "/repos/acme/widgets/issues/5") return issueJson(5, { milestone: { number: 3, title: "v1.2" } });
@@ -664,12 +668,23 @@ describe("githubAdapter", () => {
       const { pkcs8Pem } = await makeKey();
       const { calls, impl } = changeFetch();
       const adapter = githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl);
-      for (const [name, shown] of [["..", ".."], [".", "."], [" ", ""], ["a/b", "a/b"], [" .. ", ".."]]) {
+      for (const [name, shown] of [["..", ".."], [".", "."], [" ", ""], [" .. ", ".."]]) {
         for (const changes of [{ addLabels: [name] }, { removeLabels: [name] }, { milestoneId: "3", addLabels: ["bug", name] }]) {
           await expect(adapter.updateTicket("5", changes)).rejects.toThrow(new ChangeRefusedError(`There's no label named ${shown}.`));
         }
       }
       expect(apiCalls(calls)).toHaveLength(0);
+    });
+
+    test("github looks up a label name with a slash with the slash encoded, and keeps the name check", async () => {
+      const { pkcs8Pem } = await makeKey();
+      const { calls, impl } = changeFetch();
+      const adapter = githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl);
+      await adapter.validateChanges("5", { addLabels: ["area/ui"] });
+      // The slash stays inside the one path step, so the lookup can't reach a deeper endpoint.
+      expect(apiCalls(calls).map((c) => c.url.pathname)).toContain("/repos/acme/widgets/labels/area%2Fui");
+      await expect(adapter.validateChanges("5", { addLabels: ["a/b"] })).rejects.toThrow(new ChangeRefusedError("There's no label named a/b."));
+      expect(writes(calls)).toHaveLength(0);
     });
 
     test("github refuses a label lookup that answers with another name or a list", async () => {
