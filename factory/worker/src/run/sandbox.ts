@@ -1,0 +1,174 @@
+import { Files, SandboxFileError } from "@cloudflare/sandbox";
+import { DurableObject } from "cloudflare:workers";
+import type { Env } from "../env";
+import type { SandboxOutbound } from "./sandbox-outbound";
+
+/**
+ * The seam between a build run and its code container. The run agent talks only to this interface:
+ * CodeSandbox implements it over a real Cloudflare container, and tests use an in-memory fake (containers
+ * can't run in vitest).
+ */
+export interface SandboxClient {
+  /** Ensures the container is up. startCount goes up each time it starts on a fresh disk, which tells the
+   *  caller the repo (and Pi's sessions) were lost and need a restore. */
+  start(): Promise<{ startCount: number }>;
+  exec(command: string, opts?: ExecOptions): Promise<ExecResult>;
+  writeFile(path: string, content: string): Promise<void>;
+  /** null when the file doesn't exist. */
+  readFile(path: string): Promise<string | null>;
+  /** Saves the repo and /root/.pi to the sandbox's Durable Object storage. */
+  snapshot(): Promise<void>;
+  /** Puts the last snapshot back; false when there is none. */
+  restore(): Promise<boolean>;
+  /** Stops the container and forgets everything, snapshot included. */
+  destroy(): Promise<void>;
+}
+
+export type ExecOptions = { cwd?: string; timeoutS?: number };
+export type ExecResult = { exitCode: number; stdout: string; stderr: string; timedOut: boolean };
+
+/** The sandbox of one run: the CodeSandbox Durable Object named by the run's ID. */
+export function sandboxFor(env: Env, runId: string): SandboxClient {
+  const stub = env.CODE_SANDBOX.getByName(runId);
+  return {
+    start: () => stub.start(),
+    exec: (command, opts) => stub.exec(command, opts),
+    writeFile: (path, content) => stub.writeFile(path, content),
+    readFile: (path) => stub.readFile(path),
+    snapshot: () => stub.snapshot(),
+    restore: () => stub.restore(),
+    destroy: () => stub.destroy(),
+  };
+}
+
+export const REPO_DIR = "/workspace/repo";
+const INACTIVITY_MS = 30 * 60 * 1_000;
+const DEFAULT_TIMEOUT_S = 120;
+const SNAPSHOT_TIMEOUT_S = 300;
+const SNAPSHOT_PATH = "/tmp/snapshot.tgz";
+// Durable Object storage caps one key plus value at a few MB; a repo tarball can be larger, so it is
+// stored in 1 MiB chunks (`snapshot:0`, `snapshot:1`, ...) described by `snapshot-meta`.
+const SNAPSHOT_CHUNK_BYTES = 1024 * 1024;
+const CA_PATH = "/etc/cloudflare/certs/cloudflare-containers-ca.crt";
+// Outbound HTTPS is intercepted by the Worker, so every tool in the container trusts its CA.
+const TRUST_ENV = {
+  GIT_SSL_CAINFO: CA_PATH,
+  SSL_CERT_FILE: CA_PATH,
+  CURL_CA_BUNDLE: CA_PATH,
+  NODE_EXTRA_CA_CERTS: CA_PATH, // Pi runs on Node, which keeps its own CA list
+  HOME: "/root",
+};
+
+type SnapshotMeta = { chunks: number; bytes: number; at: number };
+type SandboxExports = { SandboxOutbound: LoopbackForExport<typeof SandboxOutbound> };
+type StateWithExports = DurableObjectState & { readonly exports: Cloudflare.Exports & SandboxExports };
+
+/**
+ * One run's code container (named by the run ID). It holds the cloned repo and runs Pi and the tests.
+ * It has no internet of its own: every HTTP(S) request it makes goes to SandboxOutbound, which applies
+ * the run's rules (handleOutbound). No secret ever enters it.
+ */
+export class CodeSandbox extends DurableObject<Env> implements SandboxClient {
+  readonly #container: Container;
+  readonly #files: Files;
+  readonly #exports: SandboxExports;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    if (ctx.container === undefined) throw new Error("Container attachment is unavailable");
+    this.#container = ctx.container;
+    this.#files = new Files(this.#container);
+    this.#exports = (ctx as StateWithExports).exports;
+  }
+
+  async start(): Promise<{ startCount: number }> {
+    await this.#ensure();
+    return { startCount: this.ctx.storage.kv.get<number>("starts") ?? 0 };
+  }
+
+  async exec(command: string, opts: ExecOptions = {}): Promise<ExecResult> {
+    await this.#ensure();
+    const timeoutS = opts.timeoutS ?? DEFAULT_TIMEOUT_S;
+    const process = await this.#container.exec(["/bin/bash", "-lc", command], { cwd: opts.cwd ?? REPO_DIR, env: TRUST_ENV });
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      process.kill();
+    }, timeoutS * 1_000);
+    try {
+      const output = await process.output();
+      const decoder = new TextDecoder();
+      return { exitCode: output.exitCode, stdout: decoder.decode(output.stdout), stderr: decoder.decode(output.stderr), timedOut };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async writeFile(path: string, content: string): Promise<void> {
+    await this.#ensure();
+    const parent = path.slice(0, path.lastIndexOf("/")) || "/";
+    await this.#files.mkdir(parent, { recursive: true });
+    await this.#files.writeFile(path, content);
+  }
+
+  async readFile(path: string): Promise<string | null> {
+    await this.#ensure();
+    try {
+      return await (await this.#files.readFile(path)).text();
+    } catch (cause) {
+      if (SandboxFileError.is(cause) && cause.code === "ENOENT") return null;
+      throw cause;
+    }
+  }
+
+  async snapshot(): Promise<void> {
+    const tar = await this.exec(`tar czf ${SNAPSHOT_PATH} -C / workspace/repo $(test -d /root/.pi && echo root/.pi)`, {
+      cwd: "/",
+      timeoutS: SNAPSHOT_TIMEOUT_S,
+    });
+    if (tar.exitCode !== 0) throw new Error(`snapshot failed (exit ${tar.exitCode}): ${tar.stderr.slice(0, 500)}`);
+    const bytes = new Uint8Array(await (await this.#files.readFile(SNAPSHOT_PATH)).arrayBuffer());
+    const kv = this.ctx.storage.kv;
+    // One transaction: a crash mid-write leaves the previous snapshot whole.
+    this.ctx.storage.transactionSync(() => {
+      const previous = kv.get<SnapshotMeta>("snapshot-meta");
+      for (let i = 0; i < (previous?.chunks ?? 0); i++) kv.delete(`snapshot:${i}`);
+      const chunks = Math.ceil(bytes.length / SNAPSHOT_CHUNK_BYTES);
+      for (let i = 0; i < chunks; i++) kv.put(`snapshot:${i}`, bytes.slice(i * SNAPSHOT_CHUNK_BYTES, (i + 1) * SNAPSHOT_CHUNK_BYTES));
+      kv.put("snapshot-meta", { chunks, bytes: bytes.length, at: Date.now() } satisfies SnapshotMeta);
+    });
+  }
+
+  async restore(): Promise<boolean> {
+    const kv = this.ctx.storage.kv;
+    const meta = kv.get<SnapshotMeta>("snapshot-meta");
+    if (meta === undefined) return false;
+    const bytes = new Uint8Array(meta.bytes);
+    for (let i = 0; i < meta.chunks; i++) {
+      const chunk = kv.get<Uint8Array>(`snapshot:${i}`);
+      if (chunk === undefined) throw new Error(`snapshot chunk ${i} is missing`);
+      bytes.set(chunk, i * SNAPSHOT_CHUNK_BYTES);
+    }
+    await this.#ensure();
+    await this.#files.writeFile(SNAPSHOT_PATH, bytes);
+    const untar = await this.exec(`rm -rf /workspace/repo /root/.pi && tar xzf ${SNAPSHOT_PATH} -C /`, { cwd: "/", timeoutS: SNAPSHOT_TIMEOUT_S });
+    if (untar.exitCode !== 0) throw new Error(`restore failed (exit ${untar.exitCode}): ${untar.stderr.slice(0, 500)}`);
+    return true;
+  }
+
+  async destroy(): Promise<void> {
+    if (this.#container.running) await this.#container.destroy();
+    await this.ctx.storage.deleteAll();
+  }
+
+  // Starts the container if it isn't running. A start is a fresh disk, so it bumps the start count.
+  async #ensure(): Promise<void> {
+    if (this.#container.running) return;
+    this.#container.start({ image: this.#container.images.sandbox, instance: "standard-1", enableInternet: false });
+    this.ctx.storage.kv.put("starts", (this.ctx.storage.kv.get<number>("starts") ?? 0) + 1);
+    const outbound = this.#exports.SandboxOutbound({ props: { runId: this.ctx.id.name ?? "" } });
+    await this.#container.interceptAllOutboundHttp(outbound);
+    await this.#container.interceptOutboundHttps("*", outbound);
+    await this.#container.setInactivityTimeout(INACTIVITY_MS);
+  }
+}

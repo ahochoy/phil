@@ -20,9 +20,27 @@
     { "binding": "DB", "database_name": "phil-factory", "database_id": "d95395b6-5eb2-4251-9dbe-aa634bc1586e", "migrations_dir": "migrations" }
   ],
   "durable_objects": {
-    "bindings": [{ "name": "PROJECT_AGENT", "class_name": "ProjectAgent" }]
+    "bindings": [
+      { "name": "PROJECT_AGENT", "class_name": "ProjectAgent" },
+      { "name": "RUN_AGENT", "class_name": "RunAgent" },
+      { "name": "CODE_SANDBOX", "class_name": "CodeSandbox" }
+    ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ProjectAgent"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["ProjectAgent"] },
+    { "tag": "v2", "new_sqlite_classes": ["CodeSandbox", "RunAgent"] }
+  ],
+  // One build run's code container, attached to its CodeSandbox Durable Object. The image is named
+  // `sandbox` (ctx.container.images.sandbox). It runs with internet off; SandboxOutbound handles all
+  // its traffic. Durable Object-managed containers can't set instance_type here: CodeSandbox picks
+  // `standard-1` when it starts the container.
+  "containers": [
+    {
+      "class_name": "CodeSandbox",
+      "scheduling_policy": "durable_object",
+      "images": { "sandbox": { "dockerfile": "./images/sandbox/Dockerfile" } }
+    }
+  ],
   // Secrets live in the account's default Secrets Store.
   "secrets_store_secrets": [
     { "binding": "OPENROUTER_KEY", "store_id": "8e00846ff3a64b279337dcb9cf69c395", "secret_name": "openrouter-api-key" },

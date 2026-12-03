@@ -1,0 +1,65 @@
+import type { ExecOptions, ExecResult, SandboxClient } from "../../src/run/sandbox";
+
+type Scripted = Partial<ExecResult> | ((command: string, opts: ExecOptions, sandbox: FakeSandbox) => Partial<ExecResult>);
+
+/**
+ * A sandbox in memory, for tests: files live in a map, `exec` answers from scripts keyed by command
+ * prefix (the first matching script wins, in the order added), and `lose()` simulates the container's
+ * disk going away. A command nobody scripted exits 127, so an unexpected command can't pass by accident.
+ */
+export class FakeSandbox implements SandboxClient {
+  readonly files = new Map<string, string>();
+  readonly execs: { command: string; cwd?: string; timeoutS?: number }[] = [];
+  startCount = 1;
+  destroyed = false;
+  private readonly scripts: { prefix: string; result: Scripted }[] = [];
+  private saved: Map<string, string> | null = null;
+
+  script(prefix: string, result: Scripted): this {
+    this.scripts.push({ prefix, result });
+    return this;
+  }
+
+  /** The container's disk is gone: files empty, and the next start reports a fresh disk. */
+  lose(): void {
+    this.files.clear();
+    this.startCount++;
+  }
+
+  async start(): Promise<{ startCount: number }> {
+    return { startCount: this.startCount };
+  }
+
+  async exec(command: string, opts: ExecOptions = {}): Promise<ExecResult> {
+    this.execs.push({ command, cwd: opts.cwd, timeoutS: opts.timeoutS });
+    const match = this.scripts.find((s) => command.startsWith(s.prefix));
+    if (!match) return { exitCode: 127, stdout: "", stderr: `FakeSandbox: no script for "${command}"`, timedOut: false };
+    const partial = typeof match.result === "function" ? match.result(command, opts, this) : match.result;
+    return { exitCode: 0, stdout: "", stderr: "", timedOut: false, ...partial };
+  }
+
+  async writeFile(path: string, content: string): Promise<void> {
+    this.files.set(path, content);
+  }
+
+  async readFile(path: string): Promise<string | null> {
+    return this.files.get(path) ?? null;
+  }
+
+  async snapshot(): Promise<void> {
+    this.saved = new Map(this.files);
+  }
+
+  async restore(): Promise<boolean> {
+    if (!this.saved) return false;
+    this.files.clear();
+    for (const [path, content] of this.saved) this.files.set(path, content);
+    return true;
+  }
+
+  async destroy(): Promise<void> {
+    this.files.clear();
+    this.saved = null;
+    this.destroyed = true;
+  }
+}

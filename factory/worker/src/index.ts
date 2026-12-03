@@ -4,6 +4,9 @@ import type { Env } from "./env";
 import { handleWebhook } from "./webhooks";
 
 export { ProjectAgent } from "./project-agent";
+export { RunAgent } from "./run/run-agent";
+export { CodeSandbox } from "./run/sandbox";
+export { SandboxOutbound } from "./run/sandbox-outbound";
 
 // /api/* (Access-checked, the chat WebSocket included), /webhooks/* (signature-checked). Everything
 // else is the web app, which wrangler.jsonc's assets binding serves before the Worker runs

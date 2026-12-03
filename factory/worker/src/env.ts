@@ -1,10 +1,14 @@
 import type { ProjectAgent } from "./project-agent";
+import type { RunAgent } from "./run/run-agent";
+import type { CodeSandbox } from "./run/sandbox";
 
 export type Env = AppEnv;
 
 interface AppEnv {
   DB: D1Database;
   PROJECT_AGENT: DurableObjectNamespace<ProjectAgent>;
+  RUN_AGENT: DurableObjectNamespace<RunAgent>;
+  CODE_SANDBOX: DurableObjectNamespace<CodeSandbox>;
   OPENROUTER_KEY: SecretsStoreSecret;
   AI_GATEWAY_TOKEN: SecretsStoreSecret;
   GITHUB_APP_PRIVATE_KEY: SecretsStoreSecret;

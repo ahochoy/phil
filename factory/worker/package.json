@@ -8,6 +8,7 @@
     "eval": "esbuild evals/run.ts --bundle --platform=node --format=esm --loader:.md=text --log-level=warning --outfile=node_modules/.cache/phil-evals/run.mjs && node node_modules/.cache/phil-evals/run.mjs"
   },
   "dependencies": {
+    "@cloudflare/sandbox": "1.0.3",
     "@langchain/core": "1.5.1",
     "@langchain/langgraph": "1.7.6",
     "@langchain/langgraph-checkpoint": "1.2.3",

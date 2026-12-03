@@ -1,0 +1,59 @@
+import { WorkerEntrypoint } from "cloudflare:workers";
+import type { Env } from "../env";
+import { type AgentCallUsage, type OutboundCtx, handleOutbound } from "./outbound";
+import type { RunOutboundState } from "./run-agent";
+
+/** The run agent as SandboxOutbound uses it (a Durable Object stub in production, a plain object in tests). */
+export type RunAgentPort = {
+  outboundContext(): Promise<RunOutboundState>;
+  budgetLeftUsd(): Promise<number>;
+  recordAgentCall(u: AgentCallUsage): Promise<void>;
+};
+
+const UNAVAILABLE = "outbound unavailable\n";
+
+/**
+ * The code sandbox's outbound handler: CodeSandbox routes every HTTP(S) request its container makes here,
+ * with the run's ID as props. The rules are handleOutbound's; this builds their context from the run agent.
+ */
+export class SandboxOutbound extends WorkerEntrypoint<Env, { runId: string }> {
+  override async fetch(request: Request): Promise<Response> {
+    const runId = this.ctx.props.runId;
+    const agent = this.env.RUN_AGENT.getByName(runId);
+    return serveSandboxRequest(request, this.env, () => outboundContextFor(runId, agent, (p) => this.ctx.waitUntil(p)));
+  }
+}
+
+/** The OutboundCtx for one request. The budget is read from the run agent afresh on every check. */
+export async function outboundContextFor(runId: string, agent: RunAgentPort, waitUntil: (p: Promise<unknown>) => void): Promise<OutboundCtx> {
+  const state = await agent.outboundContext();
+  return {
+    runId,
+    repo: state.repo,
+    registries: state.registries,
+    roundToken: state.roundToken,
+    pushBranch: state.pushBranch,
+    budgetLeftUsd: () => agent.budgetLeftUsd(),
+    recordAgentCall: (u) => agent.recordAgentCall(u),
+    waitUntil,
+  };
+}
+
+/**
+ * Builds the context and applies handleOutbound. Any failure is a plain 502 with a fixed body: no error
+ * text (which could carry a token or other detail) ever goes back to the container.
+ */
+export async function serveSandboxRequest(
+  request: Request,
+  env: Env,
+  buildContext: () => Promise<OutboundCtx>,
+  handle: typeof handleOutbound = handleOutbound,
+): Promise<Response> {
+  try {
+    return await handle(request, await buildContext(), env);
+  } catch (err) {
+    // For Phil's developers: the error's class only, never its message (it may hold a token).
+    console.error("sandbox outbound failed", { error: err instanceof Error ? err.name : "unknown" });
+    return new Response(UNAVAILABLE, { status: 502 });
+  }
+}
