@@ -330,6 +330,22 @@ describe("chat tools", () => {
     expect(ctx.turnChanges.map((r) => [r.kind, r.status])).toEqual([["pick_up", "applied"]]);
   });
 
+  test("a trusted change another Apply is already writing reads as in progress", async () => {
+    const { run, ctx, adapter } = setup({ mode: "trusted", userText: ["raise HHA-1 to urgent"] });
+    // Another Apply claims the row between the read and this one's claim.
+    const realAll = db.all.bind(db);
+    ctx.db = {
+      ...db,
+      all: async <T>(sql: string, params: unknown[]): Promise<T[]> => {
+        const read = await realAll<T>(sql, params);
+        if (sql.includes("id IN")) await db.run("UPDATE chat_changes SET status = 'applying', claimed_at = ? WHERE chat_id = ?", [Date.now(), ctx.chatId]);
+        return read;
+      },
+    };
+    expect(await run("update_ticket", { key: "HHA-1", priority: "urgent" })).toBe("In progress: HHA-1 priority none → Urgent");
+    expect(adapter.updates).toEqual([]);
+  });
+
   test("a trusted update that fails reports the failure", async () => {
     const { run, adapter } = setup({ mode: "trusted", userText: ["HHA-1"] });
     adapter.failUpdates = 1;

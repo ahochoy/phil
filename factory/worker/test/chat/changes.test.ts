@@ -263,6 +263,52 @@ test("a row left applying for 5 minutes waits as interrupted, and Apply claims a
   expect(await pendingChanges(db, chatId)).toEqual([]);
 });
 
+// While the first Apply's adapter call runs, `meanwhile` changes the row as a slow call would let
+// another Apply or a Cancel do once the claim went stale.
+async function slowApply(meanwhile: (id: string) => Promise<void>, fail: boolean) {
+  const chatId = crypto.randomUUID();
+  const adapter = new FakeTicketAdapter();
+  adapter.tickets = [linearTicket(1)];
+  const rows = await proposeChanges(db, chatId, [row(1, "priority", "Urgent")], [{ priority: 1 }]);
+  const realUpdate = adapter.updateTicket.bind(adapter);
+  adapter.updateTicket = async (externalId, changes) => {
+    await meanwhile(rows[0].id);
+    if (fail) throw new Error("ticket system is down");
+    return realUpdate(externalId, changes);
+  };
+  const after = await applyRows({ db, adapter, pickUp, chatId, projectId: project.id, sourceKind: "linear" }, rows);
+  const stored = await db.first<{ status: string; error: string | null; claimed_at: number | null }>(
+    "SELECT status, error, claimed_at FROM chat_changes WHERE id = ?",
+    [rows[0].id],
+  );
+  const events = await db.all("SELECT 1 FROM item_events WHERE kind = 'ticket_changed' AND detail_json LIKE ?", [`%${chatId}%`]);
+  return { after, stored, events };
+}
+
+const reclaim = (claimedAt: number) => (id: string) => db.run("UPDATE chat_changes SET status = 'applying', claimed_at = ? WHERE id = ?", [claimedAt, id]);
+
+test("a row another Apply re-claimed isn't marked applied by the first claimer, and no event is written", async () => {
+  const claimedAt = Date.now() + 1000;
+  const { after, stored, events } = await slowApply(reclaim(claimedAt), false);
+  expect(stored).toEqual({ status: "applying", error: null, claimed_at: claimedAt });
+  expect(after.map((r) => r.status)).toEqual(["applying"]);
+  expect(events).toEqual([]);
+});
+
+test("a row another Apply re-claimed isn't marked failed by the first claimer", async () => {
+  const claimedAt = Date.now() + 1000;
+  const { after, stored } = await slowApply(reclaim(claimedAt), true);
+  expect(stored).toEqual({ status: "applying", error: null, claimed_at: claimedAt });
+  expect(after.map((r) => r.status)).toEqual(["applying"]);
+});
+
+test("a row cancelled while its write ran stays cancelled, with no event", async () => {
+  const { after, stored, events } = await slowApply((id) => db.run("UPDATE chat_changes SET status = 'cancelled' WHERE id = ?", [id]), false);
+  expect(stored?.status).toBe("cancelled");
+  expect(after.map((r) => r.status)).toEqual(["cancelled"]);
+  expect(events).toEqual([]);
+});
+
 test("an interrupted row can be cancelled or replaced by a new proposal", async () => {
   const chatId = crypto.randomUUID();
   const [one, two] = await proposeChanges(db, chatId, [row(1, "priority", "Urgent"), row(2, "priority", "High")], [{ priority: 1 }, { priority: 2 }]);

@@ -430,18 +430,17 @@ export function linearAdapter(
 
   const inScope = (issue: GqlIssue) => issue.team?.id === teamId && (projectId === undefined || issue.project?.id === projectId);
 
-  const scopeFilter = (extra: Record<string, unknown> = {}) => ({
+  // The team and project, in any state: for a search that asks for closed tickets too.
+  const anyStateFilter = () => ({
     team: { id: { eq: teamId } },
     ...(projectId !== undefined ? { project: { id: { eq: projectId } } } : {}),
+  });
+
+  const scopeFilter = (extra: Record<string, unknown> = {}) => ({
+    ...anyStateFilter(),
     state: { type: { nin: [...CLOSED_TYPES] } },
     ...extra,
   });
-
-  // The scope without the closed-state exclusion, for a search that asks for closed tickets too.
-  const anyStateFilter = () => {
-    const { state: _open, ...scope } = scopeFilter();
-    return scope;
-  };
 
   /** The token is workspace-wide, so every write first confirms the issue belongs to this team/project. */
   async function assertInScope(externalId: string): Promise<void> {

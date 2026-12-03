@@ -198,21 +198,25 @@ export async function applyRows(deps: ApplyDeps, rows: ChangeRow[]): Promise<Cha
   }
   current.sort((a, b) => a.seq - b.seq);
   const out: ChangeRow[] = [];
+  const asItStands = async (row: Row) => fromRow((await db.first<Row>("SELECT * FROM chat_changes WHERE id = ?", [row.id])) ?? row);
   for (const row of current) {
     // Claimed before the write, in one status-conditional statement: of two Applies at once only one
     // gets the row, and a Cancel that landed first (or a row applied meanwhile) is never written. The
     // claim marks the row applying, so nothing else can take it while the adapter call runs, and only
     // a finished write marks it applied: a crash in between leaves it applying, and once that claim is
     // INTERRUPTED_MS old the row waits for Apply again.
+    const claimedAt = Date.now();
     const claimed = await db.first<{ id: string }>(
       `UPDATE chat_changes SET status = 'applying', error = NULL, claimed_at = ? WHERE id = ? AND ${WAITING} RETURNING id`,
-      [Date.now(), row.id, cutoff()],
+      [claimedAt, row.id, cutoff()],
     );
     if (!claimed) {
-      const now = await db.first<Row>("SELECT * FROM chat_changes WHERE id = ?", [row.id]);
-      out.push(fromRow(now ?? row));
+      out.push(await asItStands(row));
       continue;
     }
+    // The follow-up UPDATEs only touch the row while it still holds this claim: if the adapter call
+    // outlived INTERRUPTED_MS and another Apply re-claimed the row, or a Cancel took it, that state wins.
+    const ours = "WHERE id = ? AND status = 'applying' AND claimed_at = ? RETURNING id";
 
     let to = row.to_value;
     try {
@@ -227,17 +231,23 @@ export async function applyRows(deps: ApplyDeps, rows: ChangeRow[]): Promise<Cha
       // The write may have landed before the error (Linear re-checks scope after updating); the row
       // still reads failed, with the message, and Apply again would retry it.
       const message = err instanceof Error ? err.message : String(err);
-      await db.run("UPDATE chat_changes SET status = 'failed', error = ? WHERE id = ? AND status = 'applying'", [message, row.id]);
-      out.push(fromRow({ ...row, status: "failed", error: message }));
+      const failed = await db.first(`UPDATE chat_changes SET status = 'failed', error = ? ${ours}`, [message, row.id, claimedAt]);
+      out.push(failed ? fromRow({ ...row, status: "failed", error: message }) : await asItStands(row));
       continue;
     }
 
     // The write is done, so nothing below may mark the row failed (that would invite a second write).
-    await db.run("UPDATE chat_changes SET status = 'applied', applied_at = ?, to_value = ? WHERE id = ? AND status = 'applying'", [
+    const applied = await db.first(`UPDATE chat_changes SET status = 'applied', applied_at = ?, to_value = ? ${ours}`, [
       Date.now(),
       to,
       row.id,
+      claimedAt,
     ]);
+    // No longer ours: the other claim records its own result, and a cancelled row records none.
+    if (!applied) {
+      out.push(await asItStands(row));
+      continue;
+    }
     const item = await getItemByExternal(db, deps.projectId, deps.sourceKind, row.external_id);
     await appendEvent(db, item?.id ?? null, "ticket_changed", {
       chatId: deps.chatId,

@@ -215,9 +215,14 @@ async function propose(ctx: ToolContext, key: string, proposals: Proposal[]): Pr
     rows,
   );
   ctx.turnChanges.push(...applied);
-  return applied
-    .map((row) => (row.status === "applied" ? `Applied: ${describe(row)}` : `Failed: ${describe(row)}: ${row.error ?? row.status}`))
-    .join("\n");
+  return applied.map(appliedLine).join("\n");
+}
+
+// A row that comes back applying was claimed by another Apply that is still writing it.
+function appliedLine(row: ChangeRow): string {
+  if (row.status === "applied") return `Applied: ${describe(row)}`;
+  if (row.status === "applying") return `In progress: ${describe(row)}`;
+  return `Failed: ${describe(row)}: ${row.error ?? row.status}`;
 }
 
 type UpdateArgs = {
