@@ -17,9 +17,14 @@ export interface SandboxClient {
   writeFile(path: string, content: string): Promise<void>;
   /** null when the file doesn't exist. */
   readFile(path: string): Promise<string | null>;
-  /** Saves the repo, Phil's bare repo and /home/agent/.pi to the sandbox's Durable Object storage. */
+  /**
+   * Saves the agent's tree, Phil's bare repo and its index, and Pi's sessions (/home/agent/.pi) to the
+   * sandbox's Durable Object storage, ownership and modes kept. It first kills every agent process (so
+   * nothing changes a file under root while root reads the tree): call it only between rounds, never
+   * while Pi, an install or the check is running.
+   */
   snapshot(): Promise<void>;
-  /** Puts the last snapshot back; false when there is none. */
+  /** Puts the last snapshot back (owners and modes as saved); false when there is none. */
   restore(): Promise<boolean>;
   /** Stops the container and forgets everything, snapshot included. */
   destroy(): Promise<void>;

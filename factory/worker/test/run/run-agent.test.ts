@@ -3,12 +3,13 @@ import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, test } from "vitest";
 import { type Path, type Run, appendEvent, createProject, createRun, getItem, getRun, listRunEvents, setItem, updateRun, upsertItem } from "../../src/db/repo";
 import { type SqlDb, d1Sql } from "../../src/db/sql";
-import type { Note, Plan, Review } from "../../src/judge/judge";
+import { BudgetReachedError, type Note, type Plan, type Review } from "../../src/judge/judge";
 import { AS_AGENT, BASE_GIT, ISOLATED_GIT, SWEEP_COMMAND, inOwnGroup } from "../../src/run/commands";
 import type { PrClient } from "../../src/run/github-pr";
 import type { RunAgent } from "../../src/run/run-agent";
 import type { Ticket } from "../../src/tickets/types";
 import allErrors from "../fixtures/pi/all-errors.jsonl?raw";
+import budget402 from "../fixtures/pi/budget-402.jsonl?raw";
 import okEdit from "../fixtures/pi/ok-edit.jsonl?raw";
 import { FakeSandbox } from "../support/fake-sandbox";
 import { FakeTicketAdapter, linearTicket } from "../support/fake-ticket-adapter";
@@ -47,8 +48,11 @@ const revise = (n: number): Review => ({ verdict: "revise", feedback: `Fix thing
 
 type Opts = {
   path?: Path;
-  reviews?: Review[];
+  // In order (an Error is thrown); past the list, approve.
+  reviews?: (Review | Error)[];
   plan?: Partial<Plan>;
+  // Answers for the plan calls in order (an Error is thrown); past the list, `plan`.
+  plans?: (Partial<Plan> | Error)[];
   logs?: Record<number, string>;
   existingBranches?: string[];
   title?: string;
@@ -188,18 +192,26 @@ async function setup(opts: Opts = {}) {
     });
 
   const reviews = [...(opts.reviews ?? [APPROVE])];
+  const plans = [...(opts.plans ?? [])];
   const calls = {
     plan: [] as { summary: string | null; notes: Note[]; files: string[] }[],
-    review: [] as { round: number; maxRounds: number; strong: boolean; checkRan: boolean }[],
+    review: [] as { round: number; maxRounds: number; strong: boolean; checkRan: boolean; notes: Note[] }[],
   };
   const judge = {
     async plan(_deps: unknown, _ticket: Ticket, summary: string | null, notes: Note[], files: { path: string }[]): Promise<Plan> {
       calls.plan.push({ summary, notes, files: files.map((f) => f.path) });
-      return { ...PLAN, ...opts.plan };
+      const next = plans.shift();
+      if (next instanceof Error) throw next;
+      return { ...PLAN, ...(next ?? opts.plan) };
     },
-    async review(_deps: unknown, input: { round: number; maxRounds: number; strong: boolean; check: { ran: boolean } }): Promise<Review> {
-      calls.review.push({ round: input.round, maxRounds: input.maxRounds, strong: input.strong, checkRan: input.check.ran });
-      return reviews.shift() ?? APPROVE;
+    async review(
+      _deps: unknown,
+      input: { round: number; maxRounds: number; strong: boolean; check: { ran: boolean }; notes: Note[] },
+    ): Promise<Review> {
+      calls.review.push({ round: input.round, maxRounds: input.maxRounds, strong: input.strong, checkRan: input.check.ran, notes: input.notes });
+      const next = reviews.shift() ?? APPROVE;
+      if (next instanceof Error) throw next;
+      return next;
     },
   };
 
@@ -251,6 +263,14 @@ async function setup(opts: Opts = {}) {
     for (let i = 0; i < max; i++) if (!(await alarm())) return;
     throw new Error("run did not settle");
   };
+  // Steps the agent until `done` holds.
+  const until = async (done: () => boolean | Promise<boolean>, max = 60) => {
+    for (let i = 0; i < max; i++) {
+      if (await done()) return;
+      await alarm();
+    }
+    throw new Error("never got there");
+  };
   const current = async () => (await getRun(db, run.id)) as Run;
   const feed = async () => (await listRunEvents(db, run.id)).map((e) => e.text);
   const commands = () => sandbox.execs.map((e) => e.command);
@@ -274,8 +294,10 @@ async function setup(opts: Opts = {}) {
     crashOnce,
     crash,
     githubFaults,
+    logs,
     alarm,
     drive,
+    until,
     current,
     feed,
     commands,
@@ -550,13 +572,334 @@ describe("RunAgent", { timeout: 30_000 }, () => {
     expect(t.sandbox.destroyed).toBe(true);
   });
 
-  test("a plan with a question fails until questions are supported", async () => {
-    const t = await setup({ plan: { question: "Which page?" } });
+  describe("needs you", () => {
+    test("plan question pauses as needs_you and frees the slot", async () => {
+      const t = await setup({ plan: { question: "Which page?" } });
+
+      await t.drive();
+
+      expect(await t.current()).toMatchObject({ status: "needs_you", questionKind: "ask", question: "Which page?", outcome: null, endedAt: null });
+      expect(t.finished).toEqual([t.project.id]);
+      expect(await t.feed()).toContain("Asked you: Which page?");
+      expect((await getItem(db, t.item.id))?.state).toBe("building");
+      expect(t.launches()).toHaveLength(0);
+      // Not an ending: the sandbox is left to sleep, nothing is scheduled, no question on the ticket.
+      expect(t.sandbox.destroyed).toBe(false);
+      expect(await t.alarmAt()).toBeNull();
+      expect(await t.storage("step")).toBe("plan");
+      expect(t.adapter.comments).toEqual(["Started building."]);
+      // A stray alarm leaves a paused run alone.
+      await runInDurableObject(t.stub, (_a: RunAgent, state) => state.storage.setAlarm(t.clock.t));
+      await t.alarm();
+      expect(t.calls.plan).toHaveLength(1);
+      expect((await t.current()).status).toBe("needs_you");
+    });
+
+    test("answer queues and resumes at the asking step with the answer in notes", async () => {
+      const t = await setup({ plans: [{ question: "Which page?" }] });
+      await t.drive();
+      await expect(t.stub.raiseBudget(10)).rejects.toThrow();
+
+      await t.stub.answer("The cart page");
+
+      expect(await t.current()).toMatchObject({ status: "queued", question: null, questionKind: null });
+      expect(await t.feed()).toContain("You answered: The cart page");
+      expect(t.calls.plan).toHaveLength(1);
+
+      await t.stub.start(t.run.id);
+      expect((await t.current()).status).toBe("running");
+      await t.drive();
+
+      expect(t.calls.plan).toHaveLength(2);
+      expect(t.calls.plan[1].notes).toEqual([{ from: "user", text: "The cart page" }]);
+      expect(t.seen.prompts[0]).toContain("The cart page");
+      expect(await t.current()).toMatchObject({ status: "pr_open", question: null });
+      expect(t.finished).toEqual([t.project.id, t.project.id]);
+      // A finished run takes no more answers.
+      await expect(t.stub.answer("late")).rejects.toThrow();
+    });
+
+    test("a review ask pauses and resumes at the review", async () => {
+      const t = await setup({ reviews: [{ verdict: "ask", feedback: "Keep the old tests?", concerns: [], question: "Keep the old login tests?" }] });
+      await t.drive();
+      expect(await t.current()).toMatchObject({ status: "needs_you", questionKind: "ask", question: "Keep the old login tests?" });
+      expect(await t.storage("step")).toBe("review");
+      expect(t.sandbox.snapshots).toBe(1);
+
+      await t.stub.answer("Remove them");
+      await t.stub.start(t.run.id);
+      await t.drive();
+
+      expect(t.launches()).toHaveLength(1);
+      expect(t.calls.review).toHaveLength(2);
+      expect(t.calls.review[1].notes).toEqual([{ from: "user", text: "Remove them" }]);
+      expect((await t.current()).status).toBe("pr_open");
+    });
+
+    test("budget reached mid-round pauses as budget, raiseBudget resumes", async () => {
+      const logs: Record<number, string> = { 1: budget402 };
+      const t = await setup({ logs });
+      // The handler refused the call because the spend reached the budget.
+      await updateRun(db, t.run.id, { spentUsd: 5 });
+
+      await t.drive();
+
+      const paused = await t.current();
+      expect(paused).toMatchObject({ status: "needs_you", questionKind: "budget", question: "Budget reached ($5.00). Raise it or stop.", outcome: null });
+      expect((await getItem(db, t.item.id))?.state).toBe("building");
+      expect(t.finished).toEqual([t.project.id]);
+      expect(await t.storage("roundToken")).toBeUndefined();
+      expect(t.sandbox.snapshots).toBe(1);
+      expect(t.sandbox.destroyed).toBe(false);
+      expect(t.calls.review).toHaveLength(0);
+
+      await expect(t.stub.raiseBudget(5)).rejects.toThrow();
+      await t.stub.raiseBudget(8);
+      expect(await t.current()).toMatchObject({ status: "queued", budgetUsd: 8, question: null, questionKind: null });
+      expect(await t.feed()).toContain("Budget raised to $8.00");
+
+      logs[1] = okEdit;
+      await t.stub.start(t.run.id);
+      await t.drive();
+
+      // The interrupted round runs again, continuing Pi's session, with a fresh token.
+      expect(t.launches()).toHaveLength(2);
+      expect(t.launches()[1].command).toContain("/opt/phil/round-1.sh");
+      expect(t.seen.scripts[1]).toContain("--continue");
+      expect(t.seen.tokens[0]).not.toBe(t.seen.tokens[1]);
+      expect(await t.current()).toMatchObject({ status: "pr_open", round: 1, budgetUsd: 8 });
+    });
+
+    test("a 402 in Pi's log without the budget spent fails the run", async () => {
+      const t = await setup({ logs: { 1: budget402 } });
+
+      await t.drive();
+
+      expect(await t.current()).toMatchObject({ status: "failed", outcome: "Coding agent failed: 402 Budget reached" });
+    });
+
+    test("budget reached in the plan pauses there and raiseBudget re-plans", async () => {
+      const t = await setup({ plans: [new BudgetReachedError()] });
+      await t.drive();
+      expect(await t.current()).toMatchObject({ status: "needs_you", questionKind: "budget", question: "Budget reached ($5.00). Raise it or stop." });
+      expect(await t.storage("step")).toBe("plan");
+
+      await t.stub.raiseBudget(7.5);
+      expect(await t.feed()).toContain("Budget raised to $7.50");
+      await t.stub.start(t.run.id);
+      await t.drive();
+
+      expect(t.calls.plan).toHaveLength(2);
+      expect((await t.current()).status).toBe("pr_open");
+    });
+  });
+
+  test("nudge is delivered in the next round prompt", async () => {
+    const t = await setup({ reviews: [revise(1)] });
+    await t.until(() => t.launches().length === 1);
+
+    await t.stub.nudge("Use the existing Redis client", "user");
+    await t.stub.nudge("Title changed to Gift wrap v2", "ticket");
+
+    expect((await t.current()).nudges).toEqual(["Use the existing Redis client", "Title changed to Gift wrap v2"]);
+    expectInOrder(await t.feed(), ["Nudge from you: Use the existing Redis client", "Ticket updated: Title changed to Gift wrap v2"]);
 
     await t.drive();
 
-    expect(await t.current()).toMatchObject({ status: "failed", outcome: "Phil needs an answer: Which page?" });
+    // Round 1's prompt was written before the nudges; round 2's carries them, the ticket's marked as such.
+    expect(t.seen.prompts[0]).not.toContain("Redis");
+    expect(t.seen.prompts[1]).toContain("Use the existing Redis client");
+    expect(t.seen.prompts[1]).toContain("(from the ticket) Title changed to Gift wrap v2");
+    expectInOrder(await t.feed(), ["Review: revise (round 1)", "Nudge delivered", "Coding agent started (round 2)"]);
+    expect((await t.current()).nudges).toEqual([]);
+    expect(t.calls.review[1].notes).toEqual([
+      { from: "user", text: "Use the existing Redis client" },
+      { from: "ticket", text: "Title changed to Gift wrap v2" },
+    ]);
+    expect((await t.current()).status).toBe("pr_open");
+  });
+
+  describe("stop", () => {
+    test("stop by user: no push, sandbox destroyed, item stopped", async () => {
+      const t = await setup({ logs: { 1: "hang" } });
+      await t.until(() => t.launches().length === 1);
+      await t.alarm(); // polling round 1
+
+      await t.stub.stop("user");
+      // Pi and every agent process are killed at once.
+      expect(t.commands()).toContain(`kill -KILL -- -${PI_PGID} 2>/dev/null || true`);
+      expect(t.commands().filter((c) => c === SWEEP_COMMAND)).toHaveLength(1);
+      expect(await t.storage("roundToken")).toBeUndefined();
+      await t.drive();
+
+      expect(await t.current()).toMatchObject({ status: "stopped", outcome: "Stopped by you" });
+      expect((await t.current()).endedAt).not.toBeNull();
+      expect((await getItem(db, t.item.id))?.state).toBe("stopped");
+      expect(t.commands().some((c) => c.startsWith(`${BASE_GIT} push`))).toBe(false);
+      expect(t.prs).toHaveLength(0);
+      expect(t.calls.review).toHaveLength(0);
+      expect(t.sandbox.destroyed).toBe(true);
+      expect(t.finished).toEqual([t.project.id]);
+      expect(await t.storage("step")).toBe("done");
+      expect(t.adapter.comments).toEqual(["Started building."]);
+    });
+
+    test("a closed ticket stops the run and leaves the item to the project", async () => {
+      const t = await setup({ logs: { 1: "hang" } });
+      await t.until(() => t.launches().length === 1);
+
+      await t.stub.stop("closed");
+      await t.drive();
+
+      expect(await t.current()).toMatchObject({ status: "stopped", outcome: "Ticket closed" });
+      expect((await getItem(db, t.item.id))?.state).toBe("building");
+      expect(t.sandbox.destroyed).toBe(true);
+      expect(t.finished).toEqual([t.project.id]);
+    });
+
+    test("an unlabelled ticket stops a paused run without waking its sandbox", async () => {
+      const t = await setup({ plan: { question: "Which page?" } });
+      await t.drive();
+      const execs = t.sandbox.execs.length;
+
+      await t.stub.stop("unlabeled");
+      await t.drive();
+
+      expect(t.sandbox.execs).toHaveLength(execs);
+      expect(await t.current()).toMatchObject({ status: "stopped", outcome: "Label removed" });
+      expect(t.sandbox.destroyed).toBe(true);
+      expect(t.finished).toEqual([t.project.id, t.project.id]);
+    });
+
+    test("a stop before the push: nothing is pushed", async () => {
+      const t = await setup();
+      await t.until(async () => (await t.storage("step")) === "pr");
+
+      await t.stub.stop("user");
+      await t.drive();
+
+      expect(t.commands().some((c) => c.startsWith(`${BASE_GIT} push`))).toBe(false);
+      expect(t.seen.pushBranch).toEqual([]);
+      expect(t.prs).toHaveLength(0);
+      expect((await t.current()).status).toBe("stopped");
+    });
+
+    test("a stop once the PR is open leaves the run pr_open", async () => {
+      const t = await setup();
+      t.dbFaults.push((sql) => sql.startsWith("UPDATE runs SET pr_number"));
+      await t.until(async () => !!(await t.storage("pr")));
+
+      await t.stub.stop("user");
+      await t.drive();
+
+      expect(await t.current()).toMatchObject({ status: "pr_open", prNumber: 7 });
+      expect((await getItem(db, t.item.id))?.state).toBe("pr_open");
+      expect(t.finished).toEqual([t.project.id]);
+    });
+  });
+
+  describe("lost sandbox", () => {
+    test("lost sandbox mid-round restores and relaunches", async () => {
+      const logs: Record<number, string> = { 2: "hang" };
+      const t = await setup({ reviews: [revise(1)], logs });
+      await t.until(() => t.launches().length === 2);
+      await t.alarm(); // polling round 2
+      expect(t.sandbox.snapshots).toBe(1);
+
+      t.sandbox.lose();
+      delete logs[2];
+      await t.drive();
+
+      expect(t.sandbox.restores).toBe(1);
+      expect(await t.feed()).toContain("Sandbox restarted; resuming round 2");
+      // Round 2 again, continuing Pi's restored session, with the same prompt and a fresh token.
+      expect(t.launches()).toHaveLength(3);
+      expect(t.launches()[2].command).toContain("/opt/phil/round-2.sh");
+      expect(t.seen.scripts[2]).toContain("--continue");
+      expect(t.seen.prompts[2]).toBe(t.seen.prompts[1]);
+      expect(new Set(t.seen.tokens).size).toBe(3);
+      // No fresh clone.
+      expect(t.commands().filter((c) => c.includes("clone -q --bare"))).toHaveLength(1);
+      expect(t.calls.review.map((r) => r.round)).toEqual([1, 2]);
+      expect(await t.current()).toMatchObject({ status: "pr_open", round: 2 });
+    });
+
+    test("lost in round 1 with no snapshot: a fresh clone and round 1 again", async () => {
+      const logs: Record<number, string> = { 1: "hang" };
+      const t = await setup({ logs });
+      await t.until(() => t.launches().length === 1);
+
+      t.sandbox.lose();
+      t.sandbox.files.set("/workspace/repo/package.json", '{"name":"r"}');
+      delete logs[1];
+      await t.drive();
+
+      expect(await t.feed()).toContain("Sandbox restarted; starting round 1 again");
+      expect(t.commands().filter((c) => c.includes("clone -q --bare"))).toHaveLength(2);
+      expect(t.commands().filter((c) => c === inOwnGroup("npm ci", 600))).toHaveLength(2);
+      expect(t.launches()).toHaveLength(2);
+      expect(t.launches()[1].command).toContain("/opt/phil/round-1.sh");
+      expect(t.seen.scripts[1]).not.toContain("--continue");
+      expect(t.calls.plan).toHaveLength(1);
+      expect(t.adapter.comments).toEqual(["Started building.", "PR opened: https://github.com/o/r/pull/7"]);
+      expect(await t.current()).toMatchObject({ status: "pr_open", round: 1 });
+    });
+
+    test("lost before the review: the snapshot is restored and the round reviewed", async () => {
+      const t = await setup();
+      await t.until(async () => (await t.storage("step")) === "review");
+
+      t.sandbox.lose();
+      await t.drive();
+
+      expect(t.sandbox.restores).toBe(1);
+      expect(await t.feed()).toContain("Sandbox restarted; resuming round 1");
+      expect(t.launches()).toHaveLength(1);
+      expect(await t.current()).toMatchObject({ status: "pr_open", round: 1 });
+    });
+  });
+
+  test("hold waits for round end", async () => {
+    const t = await setup({ logs: { 1: "hang" } });
+    await t.until(() => t.launches().length === 1);
+
+    await t.stub.hold();
+    expect(await t.feed()).toContain("Project paused; holding after this round");
+    await t.alarm(); // round 1 still going
+    expect((await t.current()).status).toBe("running");
+    expect(t.commands()).not.toContain(`kill -KILL -- -${PI_PGID} 2>/dev/null || true`);
+
+    // Round 1 ends.
+    t.sandbox.files.set("/tmp/pi/round-1.jsonl", okEdit);
+    t.sandbox.files.set("/tmp/pi/round-1.exit", "0\n");
+    await t.drive();
+
+    expect(await t.current()).toMatchObject({ status: "held", question: null });
+    expect(t.finished).toEqual([t.project.id]);
+    expect(t.calls.review).toHaveLength(0);
+    expect(t.sandbox.snapshots).toBe(1);
+    expect(t.sandbox.destroyed).toBe(false);
+    expect(await t.storage("step")).toBe("review");
+
+    await t.stub.release();
+    expect((await t.current()).status).toBe("queued");
+    await t.stub.start(t.run.id);
+    await t.drive();
+
+    expect(await t.current()).toMatchObject({ status: "pr_open", round: 1 });
+    expect(t.launches()).toHaveLength(1);
+  });
+
+  test("hold before a round: held before the launch", async () => {
+    const t = await setup();
+    await t.until(async () => (await t.storage("step")) === "install");
+
+    await t.stub.hold();
+    await t.drive();
+
+    expect((await t.current()).status).toBe("held");
     expect(t.launches()).toHaveLength(0);
+    expect(await t.storage("step")).toBe("launch");
   });
 
   test("a branch that already exists on GitHub gets the next free suffix", async () => {
@@ -813,6 +1156,20 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       await t.drive();
       expect(await t.current()).toMatchObject({ status: "failed", outcome: "Phil lost track of this run" });
       expect((await getItem(db, t.item.id))?.state).toBe("failed");
+      expect(t.finished).toEqual([t.project.id]);
+      expect(await t.storage("step")).toBe("done");
+    });
+
+    test("a project gone after the PR opened: the run ends pr_open, not lost", async () => {
+      const t = await setup();
+      t.dbFaults.push((sql) => sql.startsWith("UPDATE runs SET pr_number"));
+      await t.until(async () => !!(await t.storage("pr")));
+      t.dbHides.push((sql) => sql.startsWith("SELECT * FROM projects"));
+
+      await t.alarm();
+
+      expect(await t.current()).toMatchObject({ status: "pr_open", outcome: "PR #7 opened", prNumber: 7, prUrl: "https://github.com/o/r/pull/7" });
+      expect((await getItem(db, t.item.id))?.state).toBe("pr_open");
       expect(t.finished).toEqual([t.project.id]);
       expect(await t.storage("step")).toBe("done");
     });

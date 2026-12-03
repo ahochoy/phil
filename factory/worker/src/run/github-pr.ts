@@ -28,11 +28,16 @@ export function githubPrClient(env: Env, fetchImpl: typeof fetch = fetch): PrCli
     },
     async openPullRequest(repo, p) {
       const { api, expectOk } = client(repo);
-      const response = await expectOk(
-        await api(`/repos/${repo}/pulls`, { method: "POST", body: { head: p.head, base: p.base, title: p.title, body: p.body, draft: p.draft } }),
-        "pull request creation",
-      );
-      const pr = (await response.json()) as { number: number; html_url: string };
+      const created = await api(`/repos/${repo}/pulls`, { method: "POST", body: { head: p.head, base: p.base, title: p.title, body: p.body, draft: p.draft } });
+      if (created.status === 422 && /A pull request already exists/i.test(await created.clone().text())) {
+        // A replay after the response was lost: the PR this run opened for its branch is the one.
+        const head = `${repo.split("/")[0]}:${p.head}`;
+        const open = (await (
+          await expectOk(await api(`/repos/${repo}/pulls?head=${encodeURIComponent(head)}&state=open`), "pull request lookup")
+        ).json()) as { number: number; html_url: string }[];
+        if (open.length > 0) return { number: open[0].number, url: open[0].html_url };
+      }
+      const pr = (await (await expectOk(created, "pull request creation")).json()) as { number: number; html_url: string };
       return { number: pr.number, url: pr.html_url };
     },
     async getPullRequest(repo, n) {

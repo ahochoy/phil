@@ -1,0 +1,8 @@
+{"type":"session","version":3,"id":"sess-budget-1","timestamp":"2026-12-03T10:00:00.000Z","cwd":"/workspace/repo"}
+{"type":"agent_start"}
+{"type":"message_end","message":{"role":"user","content":"Fix the bug","timestamp":1796292000000}}
+{"type":"tool_execution_start","toolCallId":"t1","toolName":"edit","args":{"path":"src/a.ts"}}
+{"type":"tool_execution_end","toolCallId":"t1","toolName":"edit","result":{"content":[{"type":"text","text":"ok"}]},"isError":false}
+{"type":"message_end","message":{"role":"assistant","content":[],"api":"openai-completions","provider":"openrouter","model":"m","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"error","errorMessage":"402 Budget reached","timestamp":1796292001000}}
+{"type":"agent_end","messages":[],"willRetry":false}
+{"type":"agent_settled","aborted":false}

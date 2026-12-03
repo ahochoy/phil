@@ -116,6 +116,38 @@ describe("githubPrClient", () => {
     expect(post.headers.get("authorization")).toBe("Bearer ghs_test");
   });
 
+  test("openPullRequest replayed after a lost response returns the PR that already exists", async () => {
+    const { calls, impl } = makeFetch((c) => {
+      if (c.method === "POST" && c.url.pathname === "/repos/o/r/pulls") {
+        return Response.json(
+          { message: "Validation Failed", errors: [{ resource: "PullRequest", code: "custom", message: "A pull request already exists for o:phil/hha-1." }] },
+          { status: 422 },
+        );
+      }
+      if (c.method === "GET" && c.url.pathname === "/repos/o/r/pulls" && c.url.searchParams.get("head") === "o:phil/hha-1" && c.url.searchParams.get("state") === "open") {
+        return [{ number: 7, html_url: "https://github.com/o/r/pull/7" }];
+      }
+      return undefined;
+    });
+    const client = githubPrClient(await fakeEnv(), impl);
+
+    const pr = await client.openPullRequest("o/r", { head: "phil/hha-1", base: "main", title: "t", body: "b", draft: false });
+
+    expect(pr).toEqual({ number: 7, url: "https://github.com/o/r/pull/7" });
+    expect(calls.some((c) => c.method === "GET" && c.url.pathname === "/repos/o/r/pulls")).toBe(true);
+  });
+
+  test("openPullRequest: any other 422 still fails", async () => {
+    const { impl } = makeFetch((c) =>
+      c.method === "POST" && c.url.pathname === "/repos/o/r/pulls"
+        ? Response.json({ message: "Validation Failed", errors: [{ message: "No commits between main and phil/hha-1" }] }, { status: 422 })
+        : undefined,
+    );
+    const client = githubPrClient(await fakeEnv(), impl);
+
+    await expect(client.openPullRequest("o/r", { head: "phil/hha-1", base: "main", title: "t", body: "b", draft: false })).rejects.toThrow(/422/);
+  });
+
   test("branchExists, defaultBranch and getPullRequest read the repo", async () => {
     const { calls, impl } = makeFetch((c) => {
       if (c.url.pathname === "/repos/o/r/git/ref/heads/phil/taken") return { ref: "refs/heads/phil/taken" };

@@ -12,6 +12,8 @@ export class FakeSandbox implements SandboxClient {
   readonly execs: { command: string; cwd?: string; timeoutS?: number; login?: boolean }[] = [];
   startCount = 1;
   destroyed = false;
+  snapshots = 0;
+  restores = 0;
   private readonly scripts: { prefix: string; result: Scripted }[] = [];
   private saved: Map<string, string> | null = null;
 
@@ -53,10 +55,12 @@ export class FakeSandbox implements SandboxClient {
   }
 
   async snapshot(): Promise<void> {
+    this.snapshots++;
     this.saved = new Map(this.files);
   }
 
   async restore(): Promise<boolean> {
+    this.restores++;
     if (!this.saved) return false;
     this.files.clear();
     for (const [path, content] of this.saved) this.files.set(path, content);

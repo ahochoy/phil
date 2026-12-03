@@ -8,15 +8,22 @@
 //   plan     Phil's plan from the ticket, the readiness summary and the manifests
 //   install  the plan's install command, if any, as the agent in its own process group (a failure
 //            skips the check)
-//   launch   round N: write the prompt and the script, grant a fresh round token, start Pi detached as
-//            the agent in its own process group
-//   wait     every 5 s: read round N's exit file; then revoke the token, kill Pi's group, read its log
+//   launch   round N: (held here if the project was paused) deliver pending nudges into the notes,
+//            write the prompt and the script, grant a fresh round token, start Pi detached as the agent
+//            in its own process group
+//   wait     every 5 s: read round N's exit file; then revoke the token, kill Pi's group, read its log,
+//            kill every agent process and snapshot the sandbox (the state a resumed run needs); a round
+//            refused for budget pauses (and later runs again); held here if the project was paused
 //   review   run the check (as the agent, own process group), kill every agent process, refuse a
 //            nested git repository, record the agent's files in Phil's repo (`add -A`, `write-tree`),
 //            refuse a new submodule, diff that tree against the cloned commit, Phil's review:
 //            revise → launch, approve or out of rounds → pr
 //   pr       kill every agent process, commit the reviewed tree with plumbing in Phil's repo, push
 //            exactly that commit (the only moment pushBranch and pushSha are set), open the PR
+//
+// A plan question or review "ask" pauses the run as "Needs you" (host.pause), as does a refused budget
+// (a BudgetReachedError, handled by the agent, or Pi's 402); the run resumes at the step that paused.
+// A step that finds the sandbox restarted on a fresh disk recovers first (recovery.ts).
 //
 // Who runs what (commands.ts): root (Phil) never runs git on the agent's .git, never reads or writes
 // a file where the agent could have planted a symlink, and never uses a login shell (`login: false`).
@@ -26,14 +33,19 @@
 //
 // Durable Object storage keys (host.kv):
 //   step, runId                       where the run is
-//   notes, notesDelivered             Note[] for plan/review and Pi (Task 7 appends); how many Pi has had
+//   notes, notesDelivered             Note[] for plan/review and Pi (answers, delivered nudges); how many Pi has had
+//   nudges, nudgeFeed                 nudges not yet delivered; "Nudge delivered" is due
 //   repoFiles, baseSha, plan          setup and plan results
 //   startedComment                    "Started building." was posted
 //   checkSkipped, check, feedback     install failure reason; the last check; review feedback for Pi
 //   roundToken, launchedRound, roundStartedAt, piPgid   the current round
+//   roundBrief, relaunch              the round's notes and feedback; a round to run again (Relaunch)
+//   startCount, afterSetup            the sandbox's start count when last seen; where a re-setup goes
+//   hold                              the project is paused: hold at the next round boundary
 //   transcript:<N>                    round N's Pi log (first 1 MiB)
 //   treeSha, concerns                 the reviewed tree; concerns for the PR body
 //   commitSha, pushTarget, pushed, pushBranch, pushSha, pr   the pr step's progress
+//   pausing, pauseFed, pauseNotified  a pause's progress (run-agent.ts)
 //   ending, prCommented, prFeed, notified               the ending's progress (run-agent.ts)
 import {
   type Item,
@@ -70,12 +82,23 @@ import { type PrCheck, type PrClient, githubSafe, prBody } from "./github-pr";
 import { parsePiLog } from "./pi-log";
 import type { ExecResult, SandboxClient } from "./sandbox";
 
-export type Step = "setup" | "plan" | "install" | "launch" | "wait" | "review" | "pr" | "finish" | "done";
+export type Step = "setup" | "plan" | "install" | "launch" | "wait" | "review" | "pr" | "pause" | "finish" | "done";
 
 /** What one step works with, loaded fresh at each alarm. */
 export type StepCtx = { run: Run; item: Item; project: Project; sandbox: SandboxClient };
 
 export type JudgeFns = { plan: typeof judgeModule.plan; review: typeof judgeModule.review };
+
+/** A pause: the run waits (needs_you, or held for a paused project) and later resumes at `resume`. */
+export type Pause = { status: "needs_you" | "held"; kind: "ask" | "budget" | null; question: string | null; resume: Step };
+
+/**
+ * A round to run again: interrupted (budget, lost sandbox), so not round run.round + 1. Fresh when Pi's
+ * session is gone (the sandbox came back without a snapshot): the whole task again, no --continue.
+ */
+export type Relaunch = { round: number; fresh: boolean };
+
+type RoundBrief = { notes: string[]; feedback: string | null };
 
 /** What a step needs from the run agent. */
 export type RunHost = {
@@ -90,7 +113,20 @@ export type RunHost = {
   next(step: Step, delayMs?: number): Promise<void>;
   /** Records a terminal state; the agent then finishes up (comment, sandbox, the project's slot). */
   end(ctx: StepCtx, status: "failed" | "pr_open", outcome: string): Promise<void>;
+  /** Pauses the run (not an ending): it gives up the project's slot and waits; its sandbox sleeps. */
+  pause(p: Pause): Promise<void>;
 };
+
+/** The question a refused budget asks. */
+export function budgetQuestion(budgetUsd: number): string {
+  return `Budget reached ($${budgetUsd.toFixed(2)}). Raise it or stop.`;
+}
+
+/** The run has ended (stopped from outside, say) while a step was working. */
+export function ended(h: Pick<RunHost, "kv">): boolean {
+  const step = h.kv.get<Step>("step");
+  return step === "finish" || step === "done";
+}
 
 /** A run that can't go on: the outcome the user sees. */
 export class RunFailure extends Error {
@@ -127,8 +163,8 @@ export const STAGE_NAMES: Record<RunStage, string> = { setup: "Setup", plan: "Pl
 
 type Transcript = { jsonl: string; truncated: boolean; bytes: number };
 
-/** Runs one step. `finish` and `done` belong to the agent, not here. */
-export function runStep(h: RunHost, step: Exclude<Step, "finish" | "done">, ctx: StepCtx): Promise<void> {
+/** Runs one step. `pause`, `finish` and `done` belong to the agent, not here. */
+export function runStep(h: RunHost, step: Exclude<Step, "pause" | "finish" | "done">, ctx: StepCtx): Promise<void> {
   switch (step) {
     case "setup":
       return setup(h, ctx);
@@ -190,7 +226,10 @@ async function setup(h: RunHost, { run, item, project, sandbox }: StepCtx): Prom
     await updateRun(h.db, run.id, { branch });
     run.branch = branch;
   }
-  await sandbox.start();
+  // Set by recovery.ts when the sandbox came back without a snapshot: this setup is a fresh clone for
+  // the round to run again, not the run's start.
+  const after = h.kv.get<Step>("afterSetup");
+  h.kv.put("startCount", (await sandbox.start()).startCount);
   // Phil's clone: a bare repo only root can read. A replayed setup clears what an earlier attempt left.
   const clone = await sh(
     sandbox,
@@ -218,6 +257,11 @@ async function setup(h: RunHost, { run, item, project, sandbox }: StepCtx): Prom
   if (tree.exitCode !== 0) throw new RunFailure(`Couldn't prepare the working tree (exit ${tree.exitCode})`);
   const checkout = await sh(sandbox, `${AS_AGENT} /usr/bin/git checkout -q -b ${shellQuote(branch)}`, { cwd: REPO_DIR });
   if (checkout.exitCode !== 0) throw new RunFailure(`Couldn't create branch ${branch} (exit ${checkout.exitCode})`);
+  if (after) {
+    await h.next(after);
+    h.kv.delete("afterSetup");
+    return;
+  }
   await feed(h, run, "phil", `Branch ${branch} created`);
   h.kv.put("repoFiles", await readRepoFiles(sandbox));
   if (!h.kv.get<boolean>("startedComment")) {
@@ -237,9 +281,9 @@ async function plan(h: RunHost, { run, item, project }: StepCtx): Promise<void> 
     notes(h),
     h.kv.get<{ path: string; content: string }[]>("repoFiles") ?? [],
   );
+  // Asked here, answered in the notes: the plan runs again then.
+  if (result.question) return h.pause({ status: "needs_you", kind: "ask", question: result.question, resume: "plan" });
   h.kv.put("plan", result);
-  // Task 7 pauses here as "Needs you" instead.
-  if (result.question) throw new RunFailure(`Phil needs an answer: ${result.question}`);
   await feed(h, run, "phil", `Plan ready: ${result.acceptanceCriteria.length} acceptance criteria`);
   await enterStage(h, run, "build");
   await h.next(result.installCommand ? "install" : "launch");
@@ -262,27 +306,34 @@ async function launch(h: RunHost, { run, project, sandbox }: StepCtx): Promise<v
   // launchedRound is set from just before Pi starts until wait reads the round's exit file. Replayed
   // in between (whether or not the round was recorded on the run yet): the same round, no second Pi.
   const launched = h.kv.get<number>("launchedRound");
-  const round = launched ?? run.round + 1;
+  const relaunch = h.kv.get<Relaunch>("relaunch");
+  const round = launched ?? relaunch?.round ?? run.round + 1;
   if (launched === undefined) {
+    // A paused project holds the run between rounds.
+    if (h.kv.get<boolean>("hold")) return h.pause({ status: "held", kind: null, question: null, resume: "launch" });
     const paths = piPaths(round);
-    const all = notes(h);
-    const delivered = h.kv.get<number>("notesDelivered") ?? 0;
-    const fresh = all.slice(delivered).map((n) => (n.from === "ticket" ? `(from the ticket) ${n.text}` : n.text));
-    const feedback = h.kv.get<string>("feedback") ?? null;
-    await sandbox.writeFile(paths.prompt, piPrompt(stored<Plan>(h, "plan"), fresh, feedback));
+    const brief = roundBrief(h, relaunch);
+    await sandbox.writeFile(paths.prompt, piPrompt(stored<Plan>(h, "plan"), brief.notes, brief.feedback));
     // A token valid only for this round: the outbound handler swaps it for the real key.
     const token = randomToken();
     h.kv.put("roundToken", token);
-    await sandbox.writeFile(paths.script, piScript(round, modelFor("build", project.settings), token, round > 1));
+    // A round run again continues Pi's session (restored with the sandbox, or kept while it slept).
+    const resume = relaunch ? !relaunch.fresh : round > 1;
+    await sandbox.writeFile(paths.script, piScript(round, modelFor("build", project.settings), token, resume));
     h.kv.put("roundStartedAt", h.now());
-    h.kv.put("notesDelivered", all.length);
-    h.kv.delete("feedback");
+    commitBrief(h, brief);
+    h.kv.delete("relaunch");
     h.kv.delete("piPgid");
     h.kv.put("launchedRound", round);
     const started = await sh(sandbox, piLaunch(round), { cwd: REPO_DIR, timeoutS: 30 });
     if (started.exitCode !== 0) throw new RunFailure(`Coding agent didn't start (exit ${started.exitCode})`);
     const pgid = Number(started.stdout.trim());
     if (Number.isInteger(pgid) && pgid > 1) h.kv.put("piPgid", pgid);
+  }
+  if (h.kv.get<boolean>("nudgeFeed")) {
+    await updateRun(h.db, run.id, { nudges: (h.kv.get<Note[]>("nudges") ?? []).map((n) => n.text) });
+    await feed(h, run, "phil", "Nudge delivered");
+    h.kv.delete("nudgeFeed");
   }
   await updateRun(h.db, run.id, { round });
   run.round = round;
@@ -305,9 +356,39 @@ async function wait(h: RunHost, { run, sandbox }: StepCtx): Promise<void> {
   await keepTranscript(h, run, jsonl);
   const result = parsePiLog(jsonl);
   for (const line of result.feed) await feed(h, run, "agent", line);
-  if (!result.ok) throw new RunFailure(`Coding agent failed: ${result.error}`);
+  const budget = result.ok ? null : await budgetRefused(h, run, result.error);
+  if (!result.ok && budget === null) throw new RunFailure(`Coding agent failed: ${result.error}`);
+  // Between rounds: no agent process left, then what a resumed run needs is saved.
+  await stopAgent(h, run, sandbox);
+  await snapshot(run, sandbox);
+  if (budget !== null) {
+    // The round was cut short: it runs again once the budget is raised.
+    h.kv.put("relaunch", { round: run.round, fresh: false } satisfies Relaunch);
+    return h.pause({ status: "needs_you", kind: "budget", question: budgetQuestion(budget), resume: "launch" });
+  }
   await enterStage(h, run, "review");
+  if (h.kv.get<boolean>("hold")) return h.pause({ status: "held", kind: null, question: null, resume: "review" });
   await h.next("review");
+}
+
+/**
+ * The run's budget when Pi's round ended on the outbound handler's 402 "Budget reached", else null.
+ * Pi's log is the agent's to write, so the spend must show the budget really was reached.
+ */
+async function budgetRefused(h: RunHost, run: Run, error: string | null): Promise<number | null> {
+  if (error === null || !/\b402\b/.test(error) || !/budget reached/i.test(error)) return null;
+  const fresh = await getRun(h.db, run.id);
+  return fresh && fresh.spentUsd >= fresh.budgetUsd ? fresh.budgetUsd : null;
+}
+
+/** Saves the sandbox between rounds. A failed snapshot only weakens recovery; the run goes on. */
+async function snapshot(run: Run, sandbox: SandboxClient): Promise<void> {
+  try {
+    await sandbox.snapshot();
+  } catch (err) {
+    // For Phil's developers: a sandbox lost before the next snapshot restarts its round from a fresh clone.
+    console.error("run.snapshot_failed", { runId: run.id, error: describeError(err) });
+  }
 }
 
 async function review(h: RunHost, { run, item, project, sandbox }: StepCtx): Promise<void> {
@@ -360,8 +441,8 @@ async function review(h: RunHost, { run, item, project, sandbox }: StepCtx): Pro
     strong: item.path === "high_risk",
     notes: notes(h),
   });
-  // Task 7 pauses here as "Needs you" instead.
-  if (verdict.verdict === "ask") throw new RunFailure(`Phil needs an answer: ${verdict.question ?? verdict.feedback}`);
+  // Asked here, answered in the notes: the check and the review run again then.
+  if (verdict.verdict === "ask") return h.pause({ status: "needs_you", kind: "ask", question: verdict.question ?? verdict.feedback, resume: "review" });
   await feed(h, run, "phil", `Review: ${verdict.verdict} (round ${run.round})`);
   if (verdict.verdict === "revise" && run.round < rounds) {
     h.kv.put("feedback", verdict.feedback);
@@ -381,6 +462,8 @@ async function pr(h: RunHost, ctx: StepCtx): Promise<void> {
   const title = githubSafe(`${item.externalKey}: ${item.title}`);
   if (!h.kv.get("pr")) {
     if (!h.kv.get<boolean>("pushed")) await commitAndPush(h, ctx, title);
+    // Stopped meanwhile: no PR (and no push, unless it had already gone through).
+    if (ended(h)) return;
     const strong = item.path === "high_risk";
     const fresh = (await getRun(h.db, run.id)) as Run;
     const body = prBody({
@@ -432,7 +515,8 @@ async function commitAndPush(h: RunHost, ctx: StepCtx, message: string): Promise
 
   const branch = await pushTarget(h, ctx);
   // The outbound handler allows a push only while pushBranch is set, and only one creating that branch
-  // at pushSha.
+  // at pushSha. A stop revokes both; once stopped, they're never set again.
+  if (ended(h)) return;
   h.kv.put("pushBranch", branch);
   h.kv.put("pushSha", commitSha);
   let push: ExecResult;
@@ -445,6 +529,7 @@ async function commitAndPush(h: RunHost, ctx: StepCtx, message: string): Promise
     h.kv.delete("pushSha");
   }
   if (push.exitCode !== 0) {
+    if (ended(h)) return; // refused because the run was stopped mid-push
     await feed(h, run, "error", `git push: ${tail(push.stderr.trim(), STDERR_CHARS)}`);
     throw new RunFailure(`Push failed (exit ${push.exitCode})`);
   }
@@ -539,7 +624,12 @@ export async function enterStage(h: RunHost, run: Run, stage: RunStage): Promise
   await feed(h, run, "phil", `Stage: ${STAGE_NAMES[stage]}`);
 }
 
-export function feed(h: Pick<RunHost, "db">, run: Pick<Run, "id" | "itemId">, kind: "phil" | "agent" | "error", text: string): Promise<void> {
+export function feed(
+  h: Pick<RunHost, "db">,
+  run: Pick<Run, "id" | "itemId">,
+  kind: "phil" | "agent" | "error" | "user" | "ticket",
+  text: string,
+): Promise<void> {
   return appendRunEvent(h.db, run, kind, text);
 }
 
@@ -587,4 +677,35 @@ async function readinessSummary(h: RunHost, itemId: string): Promise<string | nu
 
 function notes(h: RunHost): Note[] {
   return h.kv.get<Note[]>("notes") ?? [];
+}
+
+/**
+ * What a round's prompt carries besides the plan: notes Pi hasn't had (pending nudges join the notes
+ * here, so plan and review see them from now on) and review feedback. A round run again carries what it
+ * carried the first time, plus anything new; a fresh one (Pi's session lost) carries every note.
+ * Recorded as delivered by commitBrief, once the round is launched.
+ */
+function roundBrief(h: RunHost, relaunch: Relaunch | undefined): RoundBrief {
+  const pending = h.kv.get<Note[]>("nudges") ?? [];
+  if (pending.length > 0) {
+    h.kv.put("notes", [...notes(h), ...pending]);
+    h.kv.delete("nudges");
+    h.kv.put("nudgeFeed", true);
+  }
+  const all = notes(h);
+  const shown = (ns: Note[]) => ns.map((n) => (n.from === "ticket" ? `(from the ticket) ${n.text}` : n.text));
+  const unseen = shown(all.slice(h.kv.get<number>("notesDelivered") ?? 0));
+  let brief: RoundBrief;
+  if (relaunch?.fresh) brief = { notes: shown(all), feedback: null };
+  else if (relaunch) {
+    const before = h.kv.get<RoundBrief>("roundBrief") ?? { notes: [], feedback: null };
+    brief = { notes: [...before.notes, ...unseen], feedback: before.feedback };
+  } else brief = { notes: unseen, feedback: h.kv.get<string>("feedback") ?? null };
+  return brief;
+}
+
+function commitBrief(h: RunHost, brief: RoundBrief): void {
+  h.kv.put("roundBrief", brief);
+  h.kv.put("notesDelivered", notes(h).length);
+  h.kv.delete("feedback");
 }
