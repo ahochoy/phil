@@ -1,0 +1,149 @@
+// Reads the JSONL log that `pi --mode json` writes (Pi @earendil-works/pi-coding-agent 1.7.0). Pi exits 0
+// even when every model call failed, so this log, not the exit code, says whether a round did anything.
+//
+// Field names, confirmed against the package's docs/json.md and its .d.ts files:
+//   - session header:  { type: "session", id }                      (docs/json.md, "Session header")
+//   - message_end:     { type: "message_end", message }             (pi-agent-core types.d.ts)
+//     assistant message: role "assistant", content[] of { type: "text", text } | thinking | toolCall,
+//     stopReason "pending"|"stop"|"length"|"toolUse"|"error"|"aborted"|"deferred", optional errorMessage,
+//     usage { input, output, cacheRead, cacheWrite, reasoning?, totalTokens, cost { ..., total } }
+//     (pi-ai types.d.ts; cost.total is the billed cost when the provider reports it, else the catalog estimate)
+//   - tool_execution_start: { toolCallId, toolName, args }          (pi-agent-core types.d.ts)
+//   - tool_execution_end:   { toolCallId, toolName, result, isError, durationMs? }
+//   - built-in tool names: read, bash, powershell, edit, write, grep, find, ls   (pi-coding-agent tools/index.d.ts)
+//   - edit and write take args.path; bash takes args.command.
+//
+// NOT settled by the types: where a bash exit code appears in tool_execution_end.result. `result` is typed
+// `any`. bash.js builds { content, details, structuredContent: { exit_code }, isError } and, for a non-zero
+// exit, appends "Command exited with code N" to the text content. Whether structuredContent survives into the
+// JSON event is unconfirmed, so exitCodeOf() tries the structured fields first and falls back to that text.
+// The parser is tolerant: every field is optional, malformed lines are skipped, unknown events are ignored.
+
+export type PiRound = {
+  ok: boolean;
+  error: string | null;
+  sessionId: string | null;
+  usage: { input: number; output: number; cacheRead: number; cacheWrite: number; costUsd: number };
+  feed: string[];
+  finalText: string;
+};
+
+type Json = Record<string, unknown>;
+
+const COMMAND_CHARS = 80;
+const EDIT_TOOLS = new Set(["edit", "write"]);
+const BASH_TOOLS = new Set(["bash", "powershell"]);
+
+function isObject(value: unknown): value is Json {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function num(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function str(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function textOf(message: Json): string {
+  const content = message.content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((part): part is Json => isObject(part) && part.type === "text" && typeof part.text === "string")
+    .map((part) => part.text as string)
+    .join("\n");
+}
+
+function exitCodeOf(result: unknown): number | null {
+  if (!isObject(result)) return null;
+  for (const holder of [result, result.structuredContent, result.details]) {
+    if (isObject(holder) && typeof holder.exit_code === "number") return holder.exit_code;
+    if (isObject(holder) && typeof holder.exitCode === "number") return holder.exitCode;
+  }
+  const content = result.content;
+  if (Array.isArray(content)) {
+    for (const part of content) {
+      const text = isObject(part) ? str(part.text) : null;
+      const match = text?.match(/Command exited with code (-?\d+)/);
+      if (match) return Number(match[1]);
+    }
+  }
+  return null;
+}
+
+export function parsePiLog(jsonl: string): PiRound {
+  const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0 };
+  const feed: string[] = [];
+  // toolCallId -> index of its "Ran ..." feed line, so the result event can add the exit code.
+  const bashLines = new Map<string, number>();
+  let sessionId: string | null = null;
+  let ok = false;
+  let lastError: string | null = null;
+  let sawAssistant = false;
+  let finalText = "";
+
+  for (const line of jsonl.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let event: unknown;
+    try {
+      event = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!isObject(event)) continue;
+
+    if (event.type === "session") {
+      sessionId ??= str(event.id);
+    } else if (event.type === "message_end") {
+      const message = event.message;
+      if (!isObject(message) || message.role !== "assistant") continue;
+      sawAssistant = true;
+      const messageUsage = isObject(message.usage) ? message.usage : {};
+      usage.input += num(messageUsage.input);
+      usage.output += num(messageUsage.output);
+      usage.cacheRead += num(messageUsage.cacheRead);
+      usage.cacheWrite += num(messageUsage.cacheWrite);
+      usage.costUsd += isObject(messageUsage.cost) ? num(messageUsage.cost.total) : 0;
+      finalText = textOf(message);
+      if (message.stopReason === "error") {
+        lastError = str(message.errorMessage) ?? "unknown error";
+        feed.push(`Agent error: ${lastError}`);
+      } else {
+        ok = true;
+      }
+    } else if (event.type === "tool_execution_start") {
+      const name = str(event.toolName) ?? "";
+      const args = isObject(event.args) ? event.args : {};
+      if (EDIT_TOOLS.has(name)) {
+        const path = str(args.path) ?? str(args.file_path);
+        if (path) feed.push(`Edited ${path}`);
+      } else if (BASH_TOOLS.has(name)) {
+        const command = str(args.command);
+        if (command !== null) {
+          feed.push(`Ran ${command.slice(0, COMMAND_CHARS)}`);
+          const id = str(event.toolCallId);
+          if (id) bashLines.set(id, feed.length - 1);
+        }
+      }
+    } else if (event.type === "tool_execution_end") {
+      const id = str(event.toolCallId);
+      const index = id === null ? undefined : bashLines.get(id);
+      if (index === undefined) continue;
+      const code = exitCodeOf(event.result);
+      if (code !== null) feed[index] += ` (exit ${code})`;
+      bashLines.delete(id as string);
+    }
+  }
+
+  return {
+    ok,
+    error: ok ? null : (lastError ?? (sawAssistant ? "unknown error" : "Pi wrote no assistant message")),
+    sessionId,
+    usage,
+    feed,
+    finalText,
+  };
+}

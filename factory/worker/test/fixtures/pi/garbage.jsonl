@@ -1,0 +1,14 @@
+npm warn something on stdout
+{"type":"session","version":3,"id":"sess-ok-1","timestamp":"2026-12-03T10:00:00.000Z","cwd":"/workspace/repo"}
+{"type":"agent_start"}
+not json at all
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_2","name":"edit","arguments":{"path":"src/a.ts"}}],"usage":{"input":150,"output":25,"cacheRead":50,"cacheWrite":0,"totalTokens":225,"cost":{"total":0.01}},"stopReason":"toolUse"}}
+{"type":"tool_execution_start","toolCallId":"call_2","toolName":"edit","args":{"path":"src/a.ts"}}
+{"type":"tool_execution_end","toolCallId":"call_2","toolName":"edit","result":{"content":[{"type":"text","text":"Edited src/a.ts"}],"details":{}},"isError":false}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Done.
+{"type":"tool_execution_start","toolCallId":"call_3","toolName":"bash","args":{"command":"npm test"}}
+[1,2,3]
+null
+{"type":"tool_execution_end","toolCallId":"call_3","toolName":"bash","result":{"content":[{"type":"text","text":"ok"}],"details":{}},"isError":false}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Done."}],"usage":{"input":200,"output":30,"cacheRead":100,"cacheWrite":0,"totalTokens":330,"cost":{"total":0.02}},"stopReason":"stop"}}
+{"type":"agent_settled","aborted":false}

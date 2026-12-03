@@ -1,0 +1,66 @@
+import { describe, expect, it } from "vitest";
+import { parsePiLog } from "../../src/run/pi-log";
+import okEdit from "../fixtures/pi/ok-edit.jsonl?raw";
+import allErrors from "../fixtures/pi/all-errors.jsonl?raw";
+import garbage from "../fixtures/pi/garbage.jsonl?raw";
+
+describe("parsePiLog", () => {
+  it("ok-edit gives ok, feed lines and summed usage", () => {
+    const round = parsePiLog(okEdit);
+    expect(round.ok).toBe(true);
+    expect(round.error).toBeNull();
+    expect(round.sessionId).toBe("sess-ok-1");
+    expect(round.feed).toEqual(["Edited src/a.ts", "Ran npm test (exit 1)"]);
+    expect(round.usage.input).toBe(450);
+    expect(round.usage.output).toBe(75);
+    expect(round.usage.cacheRead).toBe(150);
+    expect(round.usage.cacheWrite).toBe(50);
+    expect(round.usage.costUsd).toBeCloseTo(0.04, 10);
+    expect(round.finalText).toBe("Fixed the bug; one unrelated test still fails.");
+  });
+
+  it("all-errors is not ok", () => {
+    const round = parsePiLog(allErrors);
+    expect(round.ok).toBe(false);
+    expect(round.error).toBe("401 Unauthorized");
+    expect(round.sessionId).toBe("sess-err-1");
+    expect(round.feed).toEqual(["Agent error: 401 Unauthorized", "Agent error: 401 Unauthorized"]);
+    expect(round.finalText).toBe("");
+    expect(round.usage.costUsd).toBe(0);
+  });
+
+  it("garbage lines are skipped", () => {
+    const valid = garbage
+      .split("\n")
+      .filter((line) => {
+        try {
+          const value: unknown = JSON.parse(line);
+          return typeof value === "object" && value !== null && !Array.isArray(value);
+        } catch {
+          return false;
+        }
+      })
+      .join("\n");
+    const round = parsePiLog(garbage);
+    expect(round).toEqual(parsePiLog(valid));
+    expect(round.ok).toBe(true);
+    expect(round.feed).toEqual(["Edited src/a.ts", "Ran npm test"]);
+    expect(round.finalText).toBe("Done.");
+  });
+
+  it("truncates the bash command to 80 characters and omits reads", () => {
+    const command = "x".repeat(100);
+    const log = [
+      JSON.stringify({ type: "tool_execution_start", toolCallId: "c1", toolName: "bash", args: { command } }),
+      JSON.stringify({ type: "tool_execution_start", toolCallId: "c2", toolName: "grep", args: { pattern: "a" } }),
+      JSON.stringify({ type: "tool_execution_start", toolCallId: "c3", toolName: "write", args: { path: "b.md", content: "" } }),
+    ].join("\n");
+    expect(parsePiLog(log).feed).toEqual([`Ran ${"x".repeat(80)}`, "Edited b.md"]);
+  });
+
+  it("an empty log is not ok", () => {
+    const round = parsePiLog("");
+    expect(round.ok).toBe(false);
+    expect(round.error).not.toBeNull();
+  });
+});
