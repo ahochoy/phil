@@ -645,10 +645,8 @@ async function readAsAgent(sandbox: SandboxClient, path: string): Promise<string
  * background goes with it), deletes the script holding the token, and clears launchedRound.
  */
 async function endRound(h: RunHost, sandbox: SandboxClient, round: number): Promise<void> {
+  // Model calls still held (kv modelCalls) are left to settle or expire: one may still be streaming.
   h.kv.delete("roundToken");
-  // With the token gone no call of this round settles anything but its own record: the next round
-  // starts with no reservation held.
-  h.kv.delete("modelCalls");
   const pgid = h.kv.get<number>("piPgid");
   if (pgid !== undefined) {
     await sh(sandbox, killGroup(pgid), { cwd: "/", timeoutS: 30 });

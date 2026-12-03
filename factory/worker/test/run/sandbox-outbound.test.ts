@@ -211,23 +211,30 @@ describe("RunAgent outbound state", () => {
     });
   });
 
-  test("a reservation counts against the budget: a call that could take the run past it is refused", async () => {
+  test("a call is refused when spend, what is held and its own estimate would pass the budget", async () => {
+    const { stub } = await startedAgent(1);
+    await runInDurableObject(stub, async (agent: RunAgent) => {
+      // $0 spent + $0.60 for this call: within $1.
+      const first = await agent.reserveModelCall(0.6);
+      expect(first.ok).toBe(true);
+      // $0.60 held + $0.60 more would pass $1: refused, and nothing is held for it.
+      expect(await agent.reserveModelCall(0.6)).toEqual({ ok: false, reason: "budget" });
+      expect((await agent.reserveModelCall(0.4)).ok).toBe(true);
+    });
+  });
+
+  test("spend recorded frees the hold but counts itself; a run at its budget refuses even a free call", async () => {
     const { stub } = await startedAgent(1);
     await runInDurableObject(stub, async (agent: RunAgent) => {
       const first = await agent.reserveModelCall(0.8);
       expect(first.ok).toBe(true);
-      // $0 spent, $0.80 reserved, $1 budget: room for this one.
-      const second = await agent.reserveModelCall(0.8);
-      expect(second.ok).toBe(true);
-      await agent.releaseModelCall((second as { id: string }).id);
-      // The first call spent $0.50: $0.50 spent + nothing reserved leaves room...
       await agent.recordAgentCall({ ...USAGE, costUsd: 0.5 }, (first as { id: string }).id);
-      const third = await agent.reserveModelCall(0.8);
-      expect(third.ok).toBe(true);
-      // ...but $0.50 spent + $0.80 reserved reaches the $1 budget: refused, and nothing is held for it.
-      expect(await agent.reserveModelCall(0.01)).toEqual({ ok: false, reason: "budget" });
-      await agent.releaseModelCall((third as { id: string }).id);
-      expect((await agent.reserveModelCall(0.01)).ok).toBe(true);
+      // $0.50 spent + $0.60 would pass $1; $0.50 spent + $0.50 doesn't.
+      expect(await agent.reserveModelCall(0.6)).toEqual({ ok: false, reason: "budget" });
+      const second = await agent.reserveModelCall(0.5);
+      expect(second.ok).toBe(true);
+      await agent.recordAgentCall({ ...USAGE, costUsd: 0.5 }, (second as { id: string }).id);
+      expect(await agent.reserveModelCall(0)).toEqual({ ok: false, reason: "budget" });
     });
   });
 

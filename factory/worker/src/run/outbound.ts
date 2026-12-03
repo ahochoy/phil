@@ -45,6 +45,10 @@ export type ModelCallReservation = { ok: true; id: string } | { ok: false; reaso
 export const MAX_OUTPUT_TOKENS = 32_000;
 // Model calls one run may have in flight at once.
 export const MAX_MODEL_CALLS_IN_FLIGHT = 2;
+// A model request body larger than this is refused (413): it bounds the input a call can be billed for.
+export const MAX_MODEL_BODY_BYTES = 4 * 1024 * 1024;
+// For the reservation: a request body's bytes per input token (a rough, high-side count of tokens).
+const BYTES_PER_INPUT_TOKEN = 4;
 
 export type AgentCallUsage = {
   model: string;
@@ -288,26 +292,32 @@ async function modelCall(request: Request, url: URL, ctx: OutboundCtx, env: Env,
     return text("no model access outside a round\n", 401);
   }
 
-  let body: Record<string, unknown>;
+  let raw: string;
   try {
-    const parsed: unknown = JSON.parse(await request.text());
+    raw = await new Response(request.body?.pipeThrough(byteCap(MAX_MODEL_BODY_BYTES)) ?? "").text();
+  } catch {
+    return text(`model request body is over ${MAX_MODEL_BODY_BYTES} bytes\n`, 413);
+  }
+  const bodyBytes = new TextEncoder().encode(raw).byteLength;
+  let sent: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(raw);
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
-    body = parsed as Record<string, unknown>;
+    sent = parsed as Record<string, unknown>;
   } catch {
     return text("model request body must be a JSON object\n", 400);
   }
-  if (typeof body.model !== "string" || body.model === "") return text("model request needs a model\n", 400);
+  if (typeof sent.model !== "string" || sent.model === "") return text("model request needs a model\n", 400);
   // Only the run's build model: another could cost many times more than the budget allows for.
-  if (body.model !== ctx.buildModel) return text(`this run's model calls must use model ${ctx.buildModel}\n`, 400);
-  const model = body.model;
-  // OpenRouter routing fields could bill a model (or a provider) other than the one recorded.
-  delete body.models;
-  delete body.route;
-  delete body.provider;
+  if (sent.model !== ctx.buildModel) return text(`this run's model calls must use model ${ctx.buildModel}\n`, 400);
+  const model = sent.model;
+  // Only fields known to be safe go out: anything else (OpenRouter routing, plugins, n, ...) could bill
+  // more, or another model or provider, than the one recorded.
+  const body = allowedFields(sent, ctx.runId);
   body.usage = { include: true };
   capOutputTokens(body);
 
-  const reservation = await ctx.reserveModelCall(reservationUsd(model));
+  const reservation = await ctx.reserveModelCall(reservationUsd(model, bodyBytes));
   if (!reservation.ok) {
     if (reservation.reason === "busy") {
       return Response.json({ error: { message: `Too many model calls at once: at most ${MAX_MODEL_CALLS_IN_FLIGHT}. Wait for one to finish.` } }, { status: 429 });
@@ -367,10 +377,69 @@ function capOutputTokens(body: Record<string, unknown>): void {
   if (!capped) body.max_tokens = MAX_OUTPUT_TOKENS;
 }
 
-/** What one call may cost at most in output: the model's output price (or the fallback) times the cap. */
-function reservationUsd(model: string): number {
+/**
+ * What one call is held at: its input (about 4 bytes of request body per token, all uncached) at the
+ * model's input price, plus the max_tokens cap at its output price (the fallback price for an unknown model).
+ */
+function reservationUsd(model: string, bodyBytes: number): number {
   const price = Object.hasOwn(PRICES, model) ? PRICES[model] : FALLBACK_PRICE;
-  return MAX_OUTPUT_TOKENS * price.out;
+  return (bodyBytes / BYTES_PER_INPUT_TOKEN) * price.in + MAX_OUTPUT_TOKENS * price.out;
+}
+
+// Request fields passed on as they are: the OpenAI chat-completions and Anthropic messages fields a
+// coding agent sends. Others are dropped (and logged by name).
+const PASSED_FIELDS = new Set([
+  "model",
+  "messages",
+  "system",
+  "stream",
+  "stream_options",
+  "max_tokens",
+  "max_completion_tokens",
+  "temperature",
+  "top_p",
+  "top_k",
+  "stop",
+  "stop_sequences",
+  "tools",
+  "tool_choice",
+  "parallel_tool_calls",
+  "response_format",
+  "reasoning_effort",
+  "seed",
+]);
+
+/** The request with only PASSED_FIELDS, plus reasoning and thinking with their token budgets capped. */
+function allowedFields(sent: Record<string, unknown>, runId: string): Record<string, unknown> {
+  const body: Record<string, unknown> = {};
+  const dropped: string[] = [];
+  for (const [field, value] of Object.entries(sent)) {
+    if (PASSED_FIELDS.has(field)) body[field] = value;
+    else if (field === "reasoning" && isPlainObject(value)) {
+      // OpenRouter's reasoning: effort, a token budget, whether to leave it out of the reply.
+      const r: Record<string, unknown> = {};
+      for (const key of ["effort", "exclude", "enabled"]) if (key in value) r[key] = value[key];
+      if ("max_tokens" in value) r.max_tokens = cappedTokens(value.max_tokens);
+      body.reasoning = r;
+    } else if (field === "thinking" && isPlainObject(value)) {
+      // Anthropic's extended thinking: its type and token budget.
+      const t: Record<string, unknown> = {};
+      if ("type" in value) t.type = value.type;
+      if ("budget_tokens" in value) t.budget_tokens = cappedTokens(value.budget_tokens);
+      body.thinking = t;
+    } else if (field !== "usage") dropped.push(field.slice(0, 40));
+  }
+  if (dropped.length > 0) console.log({ event: "sandbox.model.fields_dropped", run: runId, fields: dropped.slice(0, 20) });
+  return body;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** A token budget at most MAX_OUTPUT_TOKENS; the cap itself when it isn't a usable number. */
+function cappedTokens(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 1 ? Math.min(Math.floor(value), MAX_OUTPUT_TOKENS) : MAX_OUTPUT_TOKENS;
 }
 
 // Charged for an ok model response that reported no usage at all, so the budget never fails open.

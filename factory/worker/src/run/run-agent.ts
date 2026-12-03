@@ -303,7 +303,8 @@ export class RunAgent extends DurableObject<Env> {
   /**
    * Holds `estimateUsd` for one of the sandbox's model calls. Refused as busy with
    * MAX_MODEL_CALLS_IN_FLIGHT already held, and for the budget when what is spent plus what is held
-   * reaches it. The slot is taken before anything is awaited, so concurrent calls can't both see room
+   * plus this call's estimate would pass it (or the spend alone has reached it). Holds outlive the
+   * round that took them: a call still streaming keeps counting until it settles or expires. The slot is taken before anything is awaited, so concurrent calls can't both see room
    * for one; a reservation never settled lets go after MODEL_CALL_HOLD_MS.
    */
   async reserveModelCall(estimateUsd: number): Promise<ModelCallReservation> {
@@ -324,7 +325,7 @@ export class RunAgent extends DurableObject<Env> {
       this.releaseHeld(id);
       throw err;
     }
-    if (run.spentUsd + reserved >= run.budgetUsd) {
+    if (run.spentUsd >= run.budgetUsd || run.spentUsd + reserved + usd > run.budgetUsd) {
       this.releaseHeld(id);
       return { ok: false, reason: "budget" };
     }

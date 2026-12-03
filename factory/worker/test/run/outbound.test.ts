@@ -525,20 +525,67 @@ describe("handleOutbound: model calls", () => {
     }
   });
 
-  test("each call reserves the model's output price for the max_tokens cap; the reservation is settled by the recorded call", async () => {
+  test("each call reserves its input (body bytes / 4 at the input price) and the max_tokens cap at the output price; the recorded call settles it", async () => {
     const { impl } = makeFetch(() => Response.json({ usage: { prompt_tokens: 1, completion_tokens: 1, cost: 0.001 } }));
     const known = makeCtx({ buildModel: "anthropic/claude-sonnet-5.5" });
-    await (await handleOutbound(modelRequest(chatUrl, { model: "anthropic/claude-sonnet-5.5" }), known.ctx, fakeEnv(), impl)).text();
+    const messages = [{ role: "user", content: "x".repeat(400_000) }];
+    await (await handleOutbound(modelRequest(chatUrl, { model: "anthropic/claude-sonnet-5.5", messages }), known.ctx, fakeEnv(), impl)).text();
     await known.settle();
-    // 32,000 * 1e-5
-    expect(known.reservations.asked[0]).toBeCloseTo(0.32, 9);
+    const bytes = JSON.stringify({ model: "anthropic/claude-sonnet-5.5", messages }).length;
+    // bytes / 4 * 2e-6 + 32,000 * 1e-5
+    expect(known.reservations.asked[0]).toBeCloseTo((bytes / 4) * 2e-6 + 0.32, 9);
     expect(known.reservations.recordedWith).toEqual(["r1"]);
     expect(known.reservations.released).toEqual([]);
 
-    // A model with no price: the conservative fallback, 32,000 * 75e-6.
+    // A model with no price: the conservative fallback, 32,000 * 75e-6 plus the input at 15e-6.
     const unknown = makeCtx({ buildModel: "someone/new-model" });
     await (await handleOutbound(modelRequest(chatUrl, { model: "someone/new-model" }), unknown.ctx, fakeEnv(), impl)).text();
-    expect(unknown.reservations.asked[0]).toBeCloseTo(2.4, 9);
+    const small = JSON.stringify({ model: "someone/new-model" }).length;
+    expect(unknown.reservations.asked[0]).toBeCloseTo(2.4 + (small / 4) * 15e-6, 9);
+  });
+
+  test("a request body over 4 MiB is refused with 413 before anything is reserved", async () => {
+    const { forwarded, impl } = makeFetch();
+    const { ctx, reservations } = makeCtx();
+    const response = await handleOutbound(modelRequest(chatUrl, { model: "m", messages: [{ role: "user", content: "x".repeat(4 * 1024 * 1024) }] }), ctx, fakeEnv(), impl);
+    expect(response.status).toBe(413);
+    expect(forwarded).toHaveLength(0);
+    expect(reservations.asked).toEqual([]);
+  });
+
+  test("only known request fields go out: unknown ones, plugins and n are dropped, reasoning budgets are capped", async () => {
+    const { forwarded, impl } = makeFetch(() => Response.json({ usage: { prompt_tokens: 1, completion_tokens: 1, cost: 0.001 } }));
+    const kept = {
+      model: "m",
+      messages: [{ role: "user", content: "hi" }],
+      system: "be brief",
+      stream: true,
+      stream_options: { include_usage: true },
+      max_tokens: 1000,
+      temperature: 0.2,
+      top_p: 0.9,
+      stop: ["END"],
+      tools: [{ type: "function", function: { name: "read" } }],
+      tool_choice: "auto",
+      response_format: { type: "text" },
+      reasoning_effort: "high",
+    };
+    const request = modelRequest(chatUrl, {
+      ...kept,
+      plugins: [{ id: "web" }],
+      n: 8,
+      transforms: ["middle-out"],
+      some_new_field: "x",
+      reasoning: { effort: "high", max_tokens: 900_000, exclude: false, sneaky: 1 },
+      thinking: { type: "enabled", budget_tokens: 900_000, other: 1 },
+    });
+    await (await handleOutbound(request, makeCtx().ctx, fakeEnv(), impl)).text();
+    expect(JSON.parse(forwarded[0].body)).toEqual({
+      ...kept,
+      usage: { include: true },
+      reasoning: { effort: "high", max_tokens: 32_000, exclude: false },
+      thinking: { type: "enabled", budget_tokens: 32_000 },
+    });
   });
 
   test("a call that fails or comes back with an error releases its reservation and records nothing", async () => {
