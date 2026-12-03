@@ -602,13 +602,24 @@ export function linearAdapter(
     async listTickets(filters) {
       const filter = listFilter(filters);
       if (!filter) return [];
-      const data = await gql<{ issues: { nodes: GqlIssue[] } }>(
-        `query($first: Int!, $filter: IssueFilter) { issues(first: $first, filter: $filter, orderBy: updatedAt) { nodes { ${ISSUE_FIELDS} } } }`,
-        { first: listLimit(filters.limit), filter },
-        "list issues",
-      );
+      const first = listLimit(filters.limit);
+      type Data = { issues: { nodes: GqlIssue[] } };
+      // By priority, Linear sorts on the server, so the limit takes the most urgent tickets rather than
+      // the most recently updated ones. `sort` can't be combined with `orderBy`.
+      const data =
+        filters.sort === "priority"
+          ? await gql<Data>(
+              `query($first: Int!, $filter: IssueFilter, $sort: [IssueSortInput!]) { issues(first: $first, filter: $filter, sort: $sort) { nodes { ${ISSUE_FIELDS} } } }`,
+              { first, filter, sort: [{ priority: { order: "Ascending", noPriorityFirst: false } }] },
+              "list issues",
+            )
+          : await gql<Data>(
+              `query($first: Int!, $filter: IssueFilter) { issues(first: $first, filter: $filter, orderBy: updatedAt) { nodes { ${ISSUE_FIELDS} } } }`,
+              { first, filter },
+              "list issues",
+            );
       const tickets = data.issues.nodes.filter(inScope).map(toTicket);
-      // Array.sort is stable, so tickets of equal priority keep Linear's most-recently-updated order.
+      // A safety net for the server's order: urgent first, no priority last. Array.sort is stable.
       if (filters.sort === "priority") tickets.sort((a, b) => priorityRank(a.planning.priority) - priorityRank(b.planning.priority));
       return tickets;
     },

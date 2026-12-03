@@ -489,7 +489,23 @@ describe("linearAdapter", () => {
       labels: { some: { name: { eqIgnoreCase: "bug" } } },
     });
     expect(call.json!.query).not.toContain("bug");
+    // Sorted on the server, so the limit keeps the most urgent tickets; orderBy can't be combined with sort.
+    expect(call.json!.variables.sort).toEqual([{ priority: { order: "Ascending", noPriorityFirst: false } }]);
+    expect(call.json!.query).toContain("sort: $sort");
+    expect(call.json!.query).toContain("$sort: [IssueSortInput!]");
+    expect(call.json!.query).not.toContain("orderBy");
     expect(tickets.map((t) => t.planning.priority)).toEqual([1, 2, 0]);
+  });
+
+  test("linear listTickets without a priority sort orders by update and sends no sort", async () => {
+    const { calls, impl } = makeFetch(() => ({ data: { issues: { nodes: [] } } }));
+    await adapterFor(impl).listTickets({ sort: "updated" });
+    await adapterFor(impl).listTickets({});
+    for (const call of gqlCalls(calls)) {
+      expect(call.json!.query).toContain("orderBy: updatedAt");
+      expect(call.json!.query).not.toContain("sort:");
+      expect(call.json!.variables).not.toHaveProperty("sort");
+    }
   });
 
   test("linear listTickets maps the other filters and caps the limit", async () => {
