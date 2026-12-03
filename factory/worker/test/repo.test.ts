@@ -232,6 +232,19 @@ test("createRun and appendRunEvent set last activity", async () => {
   expect(await listRunEvents(db, run.id, events[0]?.id)).toEqual([events[1]]);
 });
 
+test("a feed line over 2,000 characters is cut, with an ellipsis", async () => {
+  const project = await createProject(db, projectInput({ sourceRef: "acme/feedcap", repo: "acme/feedcap" }));
+  const { item } = await upsertItem(db, project.id, ticket("21"));
+  const run = await createRun(db, item, { attempt: 1, budgetUsd: 5, branch: null });
+
+  await appendRunEvent(db, run, "agent", "x".repeat(2_000));
+  await appendRunEvent(db, run, "agent", `${"y".repeat(1_999)}😀tail`);
+  const [exact, long] = await listRunEvents(db, run.id);
+  expect(exact.text).toBe("x".repeat(2_000));
+  expect(long.text).toBe(`${"y".repeat(1_999)}…`);
+  expect([...long.text].length).toBe(2_000);
+});
+
 test("updateRun patches whitelisted fields, latestRun, activeRun and listRuns read them back", async () => {
   const project = await createProject(db, projectInput({ sourceRef: "acme/runs2", repo: "acme/runs2" }));
   const { item } = await upsertItem(db, project.id, ticket("21"));

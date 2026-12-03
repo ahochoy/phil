@@ -868,10 +868,19 @@ export async function nextQueuedItem(db: SqlDb, projectId: string): Promise<Item
 export type RunEvent = { id: number; runId: string; itemId: string; at: number; kind: string; text: string };
 
 // Adds a line to a run's feed and marks the run active at that moment (the stuck check reads it).
+// The longest feed line kept, in characters (code points): longer ones end in an ellipsis.
+const RUN_EVENT_MAX_CHARS = 2_000;
+
+function capFeedLine(text: string): string {
+  if (text.length <= RUN_EVENT_MAX_CHARS) return text;
+  const chars = [...text];
+  return chars.length <= RUN_EVENT_MAX_CHARS ? text : `${chars.slice(0, RUN_EVENT_MAX_CHARS - 1).join("")}…`;
+}
+
 export async function appendRunEvent(db: SqlDb, run: Pick<Run, "id" | "itemId">, kind: string, text: string): Promise<void> {
   const at = Date.now();
   await db.batch([
-    { sql: "INSERT INTO run_events (run_id, item_id, at, kind, text) VALUES (?, ?, ?, ?, ?)", params: [run.id, run.itemId, at, kind, text] },
+    { sql: "INSERT INTO run_events (run_id, item_id, at, kind, text) VALUES (?, ?, ?, ?, ?)", params: [run.id, run.itemId, at, kind, capFeedLine(text)] },
     { sql: "UPDATE runs SET last_activity_at = ? WHERE id = ?", params: [at, run.id] },
   ]);
 }
