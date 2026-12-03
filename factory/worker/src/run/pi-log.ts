@@ -17,6 +17,9 @@
 // `any`. bash.js builds { content, details, structuredContent: { exit_code }, isError } and, for a non-zero
 // exit, appends "Command exited with code N" to the text content. Whether structuredContent survives into the
 // JSON event is unconfirmed, so exitCodeOf() tries the structured fields first and falls back to that text.
+// Round verdict (rule R6): ok is true only when the LAST assistant message_end has a stopReason that is neither
+// "error" nor "aborted" (no assistant message at all is not ok). When not ok, error is that message's
+// errorMessage, else "Agent stopped: <stopReason>". finalText is the last assistant message with non-empty text.
 // The parser is tolerant: every field is optional, malformed lines are skipped, unknown events are ignored.
 
 export type PiRound = {
@@ -79,9 +82,7 @@ export function parsePiLog(jsonl: string): PiRound {
   // toolCallId -> index of its "Ran ..." feed line, so the result event can add the exit code.
   const bashLines = new Map<string, number>();
   let sessionId: string | null = null;
-  let ok = false;
-  let lastError: string | null = null;
-  let sawAssistant = false;
+  let lastMessage: Json | null = null;
   let finalText = "";
 
   for (const line of jsonl.split("\n")) {
@@ -100,20 +101,16 @@ export function parsePiLog(jsonl: string): PiRound {
     } else if (event.type === "message_end") {
       const message = event.message;
       if (!isObject(message) || message.role !== "assistant") continue;
-      sawAssistant = true;
+      lastMessage = message;
       const messageUsage = isObject(message.usage) ? message.usage : {};
       usage.input += num(messageUsage.input);
       usage.output += num(messageUsage.output);
       usage.cacheRead += num(messageUsage.cacheRead);
       usage.cacheWrite += num(messageUsage.cacheWrite);
       usage.costUsd += isObject(messageUsage.cost) ? num(messageUsage.cost.total) : 0;
-      finalText = textOf(message);
-      if (message.stopReason === "error") {
-        lastError = str(message.errorMessage) ?? "unknown error";
-        feed.push(`Agent error: ${lastError}`);
-      } else {
-        ok = true;
-      }
+      const text = textOf(message);
+      if (text.trim()) finalText = text;
+      if (message.stopReason === "error") feed.push(`Agent error: ${str(message.errorMessage) ?? "unknown error"}`);
     } else if (event.type === "tool_execution_start") {
       const name = str(event.toolName) ?? "";
       const args = isObject(event.args) ? event.args : {};
@@ -123,7 +120,7 @@ export function parsePiLog(jsonl: string): PiRound {
       } else if (BASH_TOOLS.has(name)) {
         const command = str(args.command);
         if (command !== null) {
-          feed.push(`Ran ${command.slice(0, COMMAND_CHARS)}`);
+          feed.push(`Ran ${command.replace(/\s+/g, " ").trim().slice(0, COMMAND_CHARS)}`);
           const id = str(event.toolCallId);
           if (id) bashLines.set(id, feed.length - 1);
         }
@@ -138,9 +135,17 @@ export function parsePiLog(jsonl: string): PiRound {
     }
   }
 
+  const stopReason = lastMessage ? str(lastMessage.stopReason) : null;
+  const ok = lastMessage !== null && stopReason !== "error" && stopReason !== "aborted";
+  const error = ok
+    ? null
+    : lastMessage === null
+      ? "Pi wrote no assistant message"
+      : (str(lastMessage.errorMessage) ?? `Agent stopped: ${stopReason ?? "unknown"}`);
+
   return {
     ok,
-    error: ok ? null : (lastError ?? (sawAssistant ? "unknown error" : "Pi wrote no assistant message")),
+    error,
     sessionId,
     usage,
     feed,

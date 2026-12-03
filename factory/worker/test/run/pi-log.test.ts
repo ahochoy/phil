@@ -61,6 +61,35 @@ describe("parsePiLog", () => {
   it("an empty log is not ok", () => {
     const round = parsePiLog("");
     expect(round.ok).toBe(false);
-    expect(round.error).not.toBeNull();
+    expect(round.error).toBe("Pi wrote no assistant message");
+  });
+
+  const assistant = (stopReason: string, extra: Record<string, unknown> = {}, text = "") =>
+    JSON.stringify({
+      type: "message_end",
+      message: { role: "assistant", content: text ? [{ type: "text", text }] : [], stopReason, ...extra },
+    });
+
+  it("success then final error is not ok, keeps earlier finalText", () => {
+    const round = parsePiLog(
+      [assistant("stop", {}, "Did the work."), assistant("error", { errorMessage: "529 overloaded" })].join("\n"),
+    );
+    expect(round.ok).toBe(false);
+    expect(round.error).toBe("529 overloaded");
+    expect(round.finalText).toBe("Did the work.");
+    expect(round.feed).toEqual(["Agent error: 529 overloaded"]);
+  });
+
+  it("final aborted is not ok with Agent stopped: aborted", () => {
+    const round = parsePiLog([assistant("stop", {}, "Partial."), assistant("aborted")].join("\n"));
+    expect(round.ok).toBe(false);
+    expect(round.error).toBe("Agent stopped: aborted");
+    expect(round.finalText).toBe("Partial.");
+  });
+
+  it("multi-line command collapses to one line", () => {
+    const command = "echo a\n  echo   b\r\n\techo c";
+    const log = JSON.stringify({ type: "tool_execution_start", toolCallId: "c1", toolName: "bash", args: { command } });
+    expect(parsePiLog(log).feed).toEqual(["Ran echo a echo b echo c"]);
   });
 });
