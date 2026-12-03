@@ -225,6 +225,24 @@ describe("ChatPanel", () => {
     expect(socket.sent.at(-1)).toEqual({ type: "changes", chatId: "c1", action: "cancel" });
   });
 
+  it("re-enables Apply after an error, and a changes or filed message clears the status line", async () => {
+    const socket = await connect();
+    receive(socket, { type: "changes", mode: "pending", rows: [pendingRow] });
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Apply" }));
+    expect(screen.getByRole("button", { name: "Apply" })).toBeDisabled();
+    receive(socket, { type: "error", message: "could not apply" });
+    expect(screen.getByRole("button", { name: "Apply" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
+
+    receive(socket, { type: "status", text: "Applying…" });
+    receive(socket, { type: "changes", mode: "pending", rows: [pendingRow] });
+    expect(screen.queryByTestId("chat-status")).not.toBeInTheDocument();
+    receive(socket, { type: "status", text: "Filing…" });
+    receive(socket, { type: "filed", item: { id: "i9", externalKey: "ENG-30", url: "https://linear.app/acme/issue/ENG-30" } });
+    expect(screen.queryByTestId("chat-status")).not.toBeInTheDocument();
+  });
+
   it("hides a done card with no rows", async () => {
     const socket = await connect();
     receive(socket, { type: "changes", mode: "pending", rows: [pendingRow] });

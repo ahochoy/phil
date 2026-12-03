@@ -109,6 +109,8 @@ export function ChatPanel({ projectId }: { projectId: string }) {
         case "changes":
           setChanges(visibleChanges({ mode: msg.mode as ChangesCard["mode"], rows: (msg.rows as ChangeRow[]) ?? [] }));
           setChangesTapped(false);
+          // A turn can end on a card with no reply, so the status line must not outlive it.
+          setToolStatus("");
           break;
         case "reply":
           setStreaming("");
@@ -125,6 +127,7 @@ export function ChatPanel({ projectId }: { projectId: string }) {
         case "filed":
           setFiled(msg.item as Filed);
           setCard(null);
+          setToolStatus("");
           setBusy(false);
           break;
         case "history":
@@ -143,6 +146,8 @@ export function ChatPanel({ projectId }: { projectId: string }) {
           // A stream that failed part way leaves no half reply behind.
           setStreaming("");
           setToolStatus("");
+          // A failed Apply or Cancel sends only this, so the card must be tappable again.
+          setChangesTapped(false);
           setError(String(msg.message ?? "something went wrong"));
           setBusy(false);
           break;
