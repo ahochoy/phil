@@ -34,6 +34,8 @@ export const formatClock = (ms: number) => new Date(ms).toLocaleTimeString();
 
 /** A run still going (or waiting for its turn or for the user): the pages keep polling it. */
 export const isActiveRun = (status: RunStatus) => status === "queued" || status === "running" || status === "needs_you";
+/** A run that hasn't ended: an active one, or one held while its project is paused. It can be stopped (and, once started, nudged). Matches LIVE_STATUSES in the worker's run/contract.ts. */
+export const isLiveRun = (status: RunStatus) => isActiveRun(status) || status === "held";
 /** A running build with no sign of life for this long looks stuck. Matches STUCK_AFTER_MS in the worker's db/repo.ts. */
 export const STUCK_AFTER_MS = 300_000;
 export const STAGE_LABEL: Record<RunStage, string> = { setup: "Setup", plan: "Plan", build: "Build", review: "Review", pr: "PR" };

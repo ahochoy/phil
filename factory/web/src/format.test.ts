@@ -1,5 +1,21 @@
 import { describe, expect, it } from "vitest";
-import { formatCost, formatDuration } from "./format";
+import type { RunStatus } from "./api";
+import { formatCost, formatDuration, isActiveRun, isLiveRun } from "./format";
+
+describe("isLiveRun", () => {
+  it.each([
+    ["queued", true, true],
+    ["running", true, true],
+    ["needs_you", true, true],
+    ["held", false, true],
+    ["stopped", false, false],
+    ["failed", false, false],
+    ["pr_open", false, false],
+  ] as const)("%s: active %s, live %s", (status: RunStatus, active, live) => {
+    expect(isActiveRun(status)).toBe(active);
+    expect(isLiveRun(status)).toBe(live);
+  });
+});
 
 describe("formatDuration", () => {
   it.each([

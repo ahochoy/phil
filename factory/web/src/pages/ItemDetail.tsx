@@ -14,7 +14,7 @@ import {
   type RunEvent,
 } from "../api";
 import { TicketLink } from "../components/TicketLink";
-import { attentionReason, formatClock, formatCost, formatDuration, formatPath, formatTime, formatUsd, isActiveRun, STUCK_AFTER_MS } from "../format";
+import { attentionReason, formatClock, formatCost, formatDuration, formatPath, formatTime, formatUsd, isActiveRun, isLiveRun, STUCK_AFTER_MS } from "../format";
 import { usePolling } from "../usePolling";
 
 const POLL_MS = 2_000;
@@ -270,16 +270,19 @@ export function ItemDetail() {
   const { item, events, runs } = detail;
 
   const active = run !== null && isActiveRun(run.status);
+  // Held while the project is paused: not going, but not ended either, so it can still be stopped or steered.
+  const live = run !== null && isLiveRun(run.status);
   const quietFor = run !== null && run.status === "running" ? now - (run.lastActivityAt ?? run.startedAt ?? now) : 0;
   const stuck = run !== null && run.status === "running" && quietFor > STUCK_AFTER_MS;
   const askingBudget = run?.status === "needs_you" && run.questionKind === "budget";
   const bannerHasStop = stuck || askingBudget;
-  const canStart = item.state === "ready" && item.buildQueuedAt === null && !active;
+  const canStart = item.state === "ready" && item.buildQueuedAt === null && !live;
   // What the server will take (retryBuild): a failed or stopped item, one paused on its budget, or an item
   // whose PR the server checks was closed unmerged. A ready item is already queued; a dropped one is done.
   const prOpen = item.state === "pr_open";
   const canRetry = run !== null && (item.state === "failed" || item.state === "stopped" || prOpen || (run.status === "needs_you" && run.questionKind === "budget"));
-  const nudgeable = active && !(run.status === "queued" && run.startedAt === null);
+  // A run that never started has no agent to take a nudge yet.
+  const nudgeable = live && run.startedAt !== null;
   const stopButton = (
     <Button color="red" variant="light" loading={busy === "stop"} onClick={() => void steer("stop", "stop")}>
       Stop
@@ -430,7 +433,7 @@ export function ItemDetail() {
         </Stack>
       )}
 
-      {(canStart || canRetry || (active && !bannerHasStop)) && (
+      {(canStart || canRetry || (live && !bannerHasStop)) && (
         <Stack gap="xs">
           <Group align="flex-end">
             {canStart && (
@@ -454,7 +457,7 @@ export function ItemDetail() {
                 )}
               </>
             )}
-            {active && !bannerHasStop && stopButton}
+            {live && !bannerHasStop && stopButton}
           </Group>
           {(errors.control || (!bannerHasStop && errors.stop)) && (
             <Text c="red" size="sm" role="alert">

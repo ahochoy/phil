@@ -522,6 +522,22 @@ describe("ItemDetail", () => {
     expect(pills[3]).toHaveTextContent("✓ Build");
   });
 
+  it("a held run that had started can still be stopped and nudged", async () => {
+    stubFetch({ "GET /api/items/i1": { body: detail({ run: run({ status: "held" }) }) } });
+    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    await screen.findByText("Held while the project is paused");
+    expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Nudge" })).toBeInTheDocument();
+  });
+
+  it("a held run that never started can be stopped, not nudged", async () => {
+    stubFetch({ "GET /api/items/i1": { body: detail({ run: run({ status: "held", startedAt: null, lastActivityAt: null }) }) } });
+    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    await screen.findByText("Held while the project is paused");
+    expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: "Nudge" })).not.toBeInTheDocument();
+  });
+
   it("no nudge box for a run that is queued and has not started", async () => {
     stubFetch({ "GET /api/items/i1": { body: detail({ run: run({ status: "queued", stage: "setup", startedAt: null, lastActivityAt: null }) }) } });
     renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
