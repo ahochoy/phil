@@ -2,14 +2,18 @@
 // state machine stepped by its alarm, one step per alarm, so nothing holds the project's serial chain.
 // The steps themselves are in steps.ts; this is the shell: starting, stepping, and the endings.
 //
-// Every terminal state sets the run's status, outcome and end time, closes the stage, sets the item's
-// state and revokes the round token (end), then finishes up (finish): the "PR opened" comment and feed
-// line on a PR, destroying the sandbox (a retry starts from a fresh one), and calling onFinished once so
-// the project can start its next build. Finishing is a step of its own, retried until done.
+// Every terminal state is first recorded in storage with the stage closed (end), and the sandbox's
+// grants (round token, push) are revoked; then finishing up (finish), a step of its own retried until
+// done, sets the run's status, outcome and end time and the item's state, posts the "PR opened"
+// comment and feed line on a PR, destroys the sandbox (a retry starts from a fresh one), and calls
+// onFinished once so the project can start its next build. A run found not running at a step other
+// than finish (stopped from outside) goes straight to finish.
 //
 // Alarms run at least once. An error a step throws ends the run as failed, unless a PR is already open
 // (then the step is retried). An error outside a step (loading the run, recording the failure itself)
-// re-arms the alarm after RETRY_MS, so a run never sits at "running" with nothing scheduled.
+// re-arms the alarm after RETRY_MS, up to MAX_RETRIES times in a row, so a run doesn't sit at
+// "running" with nothing scheduled unless something is badly wrong (logged). A run, item or project
+// that no longer exists stops the agent (logged).
 //
 // Plan questions and review "ask" end the run for now; Task 7 turns them into a "Needs you" pause.
 //
@@ -48,10 +52,17 @@ export type RunOutboundState = {
   registries: string[];
   roundToken: string | null;
   pushBranch: string | null;
+  /** The one commit the push may create pushBranch at. */
+  pushSha: string | null;
   budgetLeftUsd: number;
 };
 
+/** How a run ended, recorded before finish applies it. */
+type Ending = { status: Run["status"]; outcome: string; endedAt: number; stageTimes?: Run["stageTimes"] };
+
 const RETRY_MS = 30_000;
+// Consecutive failed alarms before the agent stops retrying (about 10 minutes at RETRY_MS).
+const MAX_RETRIES = 20;
 const OUTCOME_CHARS = 500;
 
 function outcomeOf(err: unknown): string {
@@ -99,6 +110,7 @@ export class RunAgent extends DurableObject<Env> {
       registries: registryHosts(project),
       roundToken: this.kv.get<string>("roundToken") ?? null,
       pushBranch: this.kv.get<string>("pushBranch") ?? null,
+      pushSha: this.kv.get<string>("pushSha") ?? null,
       budgetLeftUsd: run.budgetUsd - run.spentUsd,
     };
   }
@@ -114,13 +126,24 @@ export class RunAgent extends DurableObject<Env> {
     await recordModelCall(this.db, { runId: run.id, itemId: run.itemId, step: "build", ...u });
   }
 
-  /** Advances the run by one step. Never throws: an unexpected error re-arms the alarm. */
+  /**
+   * Advances the run by one step. Never throws: an unexpected error re-arms the alarm, up to
+   * MAX_RETRIES times in a row.
+   */
   override async alarm(): Promise<void> {
     try {
       await this.advance();
+      this.kv.delete("retries");
     } catch (err) {
       // For Phil's developers. The step that was due runs again; steps are safe to replay.
-      console.error("run.alarm_failed", { runId: this.kv.get<string>("runId"), error: describeError(err) });
+      const retries = (this.kv.get<number>("retries") ?? 0) + 1;
+      const runId = this.kv.get<string>("runId");
+      if (retries > MAX_RETRIES) {
+        console.error("run.alarm_gave_up", { runId, retries: MAX_RETRIES, error: describeError(err) });
+        return;
+      }
+      this.kv.put("retries", retries);
+      console.error("run.alarm_failed", { runId, retry: retries, error: describeError(err) });
       await this.ctx.storage.setAlarm(this.now() + RETRY_MS);
     }
   }
@@ -128,15 +151,22 @@ export class RunAgent extends DurableObject<Env> {
   private async advance(): Promise<void> {
     const runId = this.kv.get<string>("runId");
     if (!runId) return;
-    const step = this.kv.get<Step>("step") ?? "setup";
+    let step = this.kv.get<Step>("step") ?? "setup";
     if (step === "done") return;
     const run = await getRun(this.db, runId);
-    if (!run) throw new Error(`run ${runId} not found`);
-    // A run that isn't running (stopped, or ended) only finishes up.
-    if (step !== "finish" && run.status !== "running") return;
-    const item = await getItem(this.db, run.itemId);
-    const project = await getProject(this.db, run.projectId);
-    if (!item || !project) throw new Error(`run ${run.id} has no item or project`);
+    const item = run && (await getItem(this.db, run.itemId));
+    const project = run && (await getProject(this.db, run.projectId));
+    if (!run || !item || !project) {
+      // Deleted under the run: nothing left to drive, so no retry.
+      console.error("run.missing", { runId, run: !!run, item: !!item, project: !!project });
+      return;
+    }
+    if (step !== "finish" && run.status !== "running") {
+      // Ended, or stopped from outside: only finishing up is left.
+      if (!this.kv.get<Ending>("ending")) this.kv.put("ending", { status: run.status, outcome: run.outcome ?? "", endedAt: run.endedAt ?? this.now() });
+      step = "finish";
+      this.kv.put("step", step);
+    }
     const ctx: StepCtx = { run, item, project, sandbox: this.sandbox(run) };
     if (step !== "finish") {
       try {
@@ -159,37 +189,46 @@ export class RunAgent extends DurableObject<Env> {
       return;
     }
     if (this.kv.get("pr")) {
-      // The PR is open: the run must not be marked failed. The pr step records it on its next try.
+      // The PR is open: the run must not be marked failed. The pr step records it on its next try
+      // (the alarm's retry).
       console.error("run.error_after_pr_opened", { runId: ctx.run.id, outcome });
-      await this.ctx.storage.setAlarm(this.now() + RETRY_MS);
-      return;
+      throw err;
     }
     // The first write: if it fails, the alarm re-arms and the step is replayed.
     await feed(this.host(), ctx.run, "error", outcome);
-    this.kv.delete("roundToken");
-    this.kv.delete("pushBranch");
+    this.revokeGrants();
     await this.end(ctx, "failed", outcome);
   }
 
-  // Records a terminal state on the run and the item; finishing up follows as the `finish` step.
-  private async end({ run, item }: StepCtx, status: "failed" | "pr_open", outcome: string): Promise<void> {
+  // Records the ending and makes finishing up the next step, before touching the database: finish
+  // applies it (to the run and the item) and is retried until it is done, so an ending half-written to
+  // the database can't strand the run.
+  private async end({ run }: StepCtx, status: "failed" | "pr_open", outcome: string): Promise<void> {
     const now = this.now();
     const stageTimes = { ...run.stageTimes };
     const current = stageTimes[run.stage];
     if (current && current.end === undefined) stageTimes[run.stage] = { ...current, end: now };
-    await updateRun(this.db, run.id, { status, outcome, endedAt: now, stageTimes });
-    await setItem(this.db, item.id, { state: status });
-    this.kv.delete("roundToken");
-    this.kv.delete("pushBranch");
-    this.kv.put("ending", status);
+    this.kv.put("ending", { status, outcome, endedAt: now, stageTimes } satisfies Ending);
+    this.revokeGrants();
     await this.next("finish");
   }
 
-  // Each part runs once (markers), so a retried finish doesn't repeat a comment or a notification.
+  // Each part is safe to repeat: the ending is (re)applied, and the comment, the feed line and the
+  // notification run once (markers).
   private async finish(ctx: StepCtx): Promise<void> {
     const { run, item, project, sandbox } = ctx;
     const host = this.host();
-    if (this.kv.get("ending") === "pr_open") {
+    const ending = this.kv.get<Ending>("ending");
+    if (ending) {
+      await updateRun(this.db, run.id, {
+        status: ending.status,
+        outcome: ending.outcome,
+        endedAt: ending.endedAt,
+        ...(ending.stageTimes ? { stageTimes: ending.stageTimes } : {}),
+      });
+      if (ending.status === "failed" || ending.status === "pr_open") await setItem(this.db, item.id, { state: ending.status });
+    }
+    if (ending?.status === "pr_open") {
       const pr = this.kv.get<{ number: number; url: string }>("pr");
       if (pr && !this.kv.get<boolean>("prCommented")) {
         await comment(host, run, item, project, `PR opened: ${pr.url}`);
@@ -200,8 +239,7 @@ export class RunAgent extends DurableObject<Env> {
         this.kv.put("prFeed", true);
       }
     }
-    this.kv.delete("roundToken");
-    this.kv.delete("pushBranch");
+    this.revokeGrants();
     try {
       await sandbox.destroy();
     } catch (err) {
@@ -227,6 +265,13 @@ export class RunAgent extends DurableObject<Env> {
   }
 
   // ---------- Helpers ----------
+
+  /** What the sandbox may do through the outbound handler: call models (round token), push. */
+  private revokeGrants(): void {
+    this.kv.delete("roundToken");
+    this.kv.delete("pushBranch");
+    this.kv.delete("pushSha");
+  }
 
   private async next(step: Step, delayMs = 0): Promise<void> {
     this.kv.put("step", step);

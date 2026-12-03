@@ -1,8 +1,11 @@
 // What Phil hands the coding agent (Pi) each round: the prompt, and the script that runs Pi detached.
 import type { Plan } from "../judge/judge";
-import { shellQuote } from "./commands";
-import { REPO_DIR } from "./sandbox";
+import { AS_AGENT, REPO_DIR, shellQuote } from "./commands";
 
+// Phil writes the round's prompt and script in a directory only root can write (the agent can read
+// them: the script holds the agent's own round token). A file Phil writes in a directory the agent can
+// write could be a symlink the agent planted. Pi's output goes where the agent can write.
+export const BRIEF_DIR = "/opt/phil";
 export const PI_DIR = "/tmp/pi";
 
 const RULES =
@@ -31,17 +34,17 @@ export function piPrompt(plan: Plan, notes: string[], feedback: string | null): 
 }
 
 export const piPaths = (round: number) => ({
-  prompt: `${PI_DIR}/prompt-${round}.txt`,
-  script: `${PI_DIR}/round-${round}.sh`,
+  prompt: `${BRIEF_DIR}/prompt-${round}.txt`,
+  script: `${BRIEF_DIR}/round-${round}.sh`,
   events: `${PI_DIR}/round-${round}.jsonl`,
   err: `${PI_DIR}/round-${round}.err`,
   exit: `${PI_DIR}/round-${round}.exit`,
 });
 
 /**
- * The script that runs one round of Pi, as the spike's run_pi does: JSON events to round-N.jsonl, the
- * exit code to round-N.exit. The round token goes in as OPENROUTER_API_KEY from inside this file, so
- * it never appears on a command line; the script deletes itself once it has read the token.
+ * The script that runs one round of Pi as `agent`, as the spike's run_pi does: JSON events to
+ * round-N.jsonl, the exit code to round-N.exit. The round token goes in as OPENROUTER_API_KEY from
+ * inside this file, so it never appears on a command line; Phil deletes the file when the round ends.
  */
 export function piScript(round: number, model: string, token: string, resume: boolean): string {
   const p = piPaths(round);
@@ -49,7 +52,7 @@ export function piScript(round: number, model: string, token: string, resume: bo
   return [
     "#!/bin/bash",
     `export OPENROUTER_API_KEY=${shellQuote(token)}`,
-    'rm -f -- "$0"',
+    `mkdir -p ${PI_DIR} && rm -f -- ${p.events} ${p.err} ${p.exit}`,
     `cd ${REPO_DIR} && pi --mode json ${flags}--provider openrouter --model ${shellQuote(model)} "$(cat ${p.prompt})" > ${p.events} 2> ${p.err}`,
     `echo $? > ${p.exit}`,
     "",
@@ -57,10 +60,11 @@ export function piScript(round: number, model: string, token: string, resume: bo
 }
 
 /**
- * The command that starts the round's script detached, so the exec returns at once, in a session and
- * process group of its own. It prints that group's ID ($!: a background job of a non-interactive shell
- * isn't a group leader, so setsid doesn't fork), which is killed when the round ends.
+ * The command that starts the round's script detached, as `agent`, so the exec returns at once, in a
+ * session and process group of its own. It prints that group's ID ($!: a background job of a
+ * non-interactive shell isn't a group leader, so setsid doesn't fork), which is killed when the round
+ * ends.
  */
 export function piLaunch(round: number): string {
-  return `setsid nohup bash -lc ${shellQuote(`bash ${piPaths(round).script}`)} > /dev/null 2>&1 < /dev/null & echo $!`;
+  return `/usr/bin/setsid /usr/bin/nohup ${AS_AGENT} /bin/bash ${piPaths(round).script} > /dev/null 2>&1 < /dev/null & echo $!`;
 }

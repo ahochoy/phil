@@ -33,6 +33,7 @@ export async function outboundContextFor(runId: string, agent: RunAgentPort, wai
     registries: state.registries,
     roundToken: state.roundToken,
     pushBranch: state.pushBranch,
+    pushSha: state.pushSha,
     budgetLeftUsd: () => agent.budgetLeftUsd(),
     recordAgentCall: (u) => agent.recordAgentCall(u),
     waitUntil,

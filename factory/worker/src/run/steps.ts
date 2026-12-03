@@ -2,17 +2,23 @@
 // one step per alarm through a RunHost, and handles the endings. Each step does its work, then names the
 // next step with host.next().
 //
-//   setup    start the sandbox, clone afresh, create the branch, record the cloned commit, read the
-//            manifests; post "Started building." (once)
+//   setup    start the sandbox, clone afresh into Phil's bare repo (root only), record the cloned
+//            commit, give the agent its working tree on the branch, read the manifests; post "Started
+//            building." (once)
 //   plan     Phil's plan from the ticket, the readiness summary and the manifests
-//   install  the plan's install command, if any, in its own process group (a failure skips the check)
-//   launch   round N: write the prompt and the script, grant a fresh round token, start Pi detached in
-//            its own process group
+//   install  the plan's install command, if any, as the agent in its own process group (a failure
+//            skips the check)
+//   launch   round N: write the prompt and the script, grant a fresh round token, start Pi detached as
+//            the agent in its own process group
 //   wait     every 5 s: read round N's exit file; then revoke the token, kill Pi's group, read its log
-//   review   run the check (own process group), record the tree to review (`git write-tree`), diff it
-//            against the cloned commit, Phil's review: revise → launch, approve or out of rounds → pr
-//   pr       stop every leftover process, commit the reviewed tree with plumbing, push it from a fresh
-//            repo with git's config isolated (the only moment pushBranch is set), open the PR
+//   review   run the check (as the agent, own process group), record the agent's files in Phil's repo
+//            (`add -A`, `write-tree`), diff that tree against the cloned commit, Phil's review:
+//            revise → launch, approve or out of rounds → pr
+//   pr       kill every agent process, commit the reviewed tree with plumbing in Phil's repo, push
+//            exactly that commit (the only moment pushBranch and pushSha are set), open the PR
+//
+// Who runs what (commands.ts): root (Phil) never runs git on the agent's .git, never reads or writes
+// a file where the agent could have planted a symlink, and never uses a login shell (`login: false`).
 //
 // Alarms run at least once, so a step may run again after a crash or deploy. Each step is safe to
 // replay: setup re-clones from scratch, launch and pr keep markers in storage and skip what's done.
@@ -26,7 +32,7 @@
 //   roundToken, launchedRound, roundStartedAt, piPgid   the current round
 //   transcript:<N>                    round N's Pi log (first 1 MiB)
 //   treeSha, concerns                 the reviewed tree; concerns for the PR body
-//   commitSha, pushTarget, pushed, pushBranch, pr       the pr step's progress
+//   commitSha, pushTarget, pushed, pushBranch, pushSha, pr   the pr step's progress
 //   ending, prCommented, prFeed, notified               the ending's progress (run-agent.ts)
 import {
   type Item,
@@ -46,10 +52,21 @@ import type { Note, Plan, RunJudgeDeps } from "../judge/judge";
 import { describeError, modelFor } from "../model/client";
 import type { TicketAdapter } from "../tickets/types";
 import { piLaunch, piPaths, piPrompt, piScript } from "./brief";
-import { ISOLATED_GIT, SWEEP_COMMAND, inOwnGroup, killGroup, shellQuote } from "./commands";
+import {
+  AS_AGENT,
+  BASE_DIR,
+  BASE_GIT,
+  BASE_INDEX,
+  ISOLATED_GIT,
+  REPO_DIR,
+  SWEEP_COMMAND,
+  inOwnGroup,
+  killGroup,
+  shellQuote,
+} from "./commands";
 import { type PrCheck, type PrClient, githubSafe, prBody } from "./github-pr";
 import { parsePiLog } from "./pi-log";
-import { REPO_DIR, type SandboxClient } from "./sandbox";
+import type { ExecResult, SandboxClient } from "./sandbox";
 
 export type Step = "setup" | "plan" | "install" | "launch" | "wait" | "review" | "pr" | "finish" | "done";
 
@@ -97,8 +114,9 @@ const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const MANIFESTS = ["package.json", "pyproject.toml", "requirements.txt", "Cargo.toml", "go.mod", "Gemfile", "Makefile"];
 const LISTING = "(top-level listing)";
 const MAX_SUFFIX = 50;
-// The pushed commit is built in a fresh repo, away from anything the sandbox's code configured.
-const PUSH_DIR = "/workspace/push";
+// Room for the exec over `timeout`'s own limit and its 10 s grace.
+const EXEC_SLACK_S = 30;
+const WORKSPACE = "/workspace";
 const REVIEWED_REF = "refs/phil/reviewed";
 const PHIL_EMAIL = "phil@users.noreply.github.com";
 const COMMIT_ENV = `GIT_AUTHOR_NAME=phil GIT_AUTHOR_EMAIL=${PHIL_EMAIL} GIT_COMMITTER_NAME=phil GIT_COMMITTER_EMAIL=${PHIL_EMAIL}`;
@@ -171,24 +189,33 @@ async function setup(h: RunHost, { run, item, project, sandbox }: StepCtx): Prom
     run.branch = branch;
   }
   await sandbox.start();
-  // /workspace/repo doesn't exist until the clone makes it, so the clone runs from its parent. A
-  // replayed setup clears what an earlier attempt left.
-  const clone = await sandbox.exec(`rm -rf ${REPO_DIR} && git clone --depth 50 https://github.com/${project.repo}.git ${REPO_DIR}`, {
-    cwd: "/workspace",
-    timeoutS: CLONE_TIMEOUT_S,
-  });
+  // Phil's clone: a bare repo only root can read. A replayed setup clears what an earlier attempt left.
+  const clone = await sh(
+    sandbox,
+    `rm -rf ${REPO_DIR} ${BASE_DIR} ${BASE_INDEX} && ` +
+      `${ISOLATED_GIT} clone -q --bare --depth 50 https://github.com/${project.repo}.git ${BASE_DIR} && chmod 700 ${BASE_DIR}`,
+    { timeoutS: CLONE_TIMEOUT_S },
+  );
   if (clone.exitCode !== 0) {
     await feed(h, run, "error", `git clone: ${tail(clone.stderr.trim(), STDERR_CHARS)}`);
     throw new RunFailure(`Clone failed (exit ${clone.exitCode})`);
   }
-  const checkout = await sandbox.exec(`git checkout -b ${shellQuote(branch)}`, { cwd: REPO_DIR });
-  if (checkout.exitCode !== 0) throw new RunFailure(`Couldn't create branch ${branch} (exit ${checkout.exitCode})`);
   // The commit the work starts from: reviews diff against it and the PR's commit has it as parent,
-  // whatever the agent does to HEAD.
-  const head = await sandbox.exec("git rev-parse HEAD", { cwd: REPO_DIR });
+  // whatever the agent does to its own HEAD.
+  const head = await sh(sandbox, `${BASE_GIT} rev-parse HEAD`);
   const baseSha = head.stdout.trim();
   if (head.exitCode !== 0 || !SHA.test(baseSha)) throw new RunFailure("Couldn't read the cloned commit");
   h.kv.put("baseSha", baseSha);
+  // The agent's working tree: a clone of Phil's repo (made before any agent code has run, then handed
+  // over), with Phil's index set to the cloned commit so files the repo tracks stay tracked.
+  const tree = await sh(
+    sandbox,
+    `${ISOLATED_GIT} clone -q --no-hardlinks ${BASE_DIR} ${REPO_DIR} && chown -R -h agent:agent ${REPO_DIR} && ${BASE_GIT} read-tree ${baseSha}`,
+    { timeoutS: CLONE_TIMEOUT_S },
+  );
+  if (tree.exitCode !== 0) throw new RunFailure(`Couldn't prepare the working tree (exit ${tree.exitCode})`);
+  const checkout = await sh(sandbox, `${AS_AGENT} /usr/bin/git checkout -q -b ${shellQuote(branch)}`, { cwd: REPO_DIR });
+  if (checkout.exitCode !== 0) throw new RunFailure(`Couldn't create branch ${branch} (exit ${checkout.exitCode})`);
   await feed(h, run, "phil", `Branch ${branch} created`);
   h.kv.put("repoFiles", await readRepoFiles(sandbox));
   if (!h.kv.get<boolean>("startedComment")) {
@@ -218,7 +245,7 @@ async function plan(h: RunHost, { run, item, project }: StepCtx): Promise<void> 
 
 async function install(h: RunHost, { run, sandbox }: StepCtx): Promise<void> {
   const command = stored<Plan>(h, "plan").installCommand as string;
-  const result = await sandbox.exec(inOwnGroup(command), { cwd: REPO_DIR, timeoutS: INSTALL_TIMEOUT_S });
+  const result = await sh(sandbox, inOwnGroup(command, INSTALL_TIMEOUT_S), { cwd: REPO_DIR, timeoutS: INSTALL_TIMEOUT_S + EXEC_SLACK_S });
   if (result.exitCode !== 0) {
     await feed(h, run, "phil", `Install failed (exit ${result.exitCode}); the check will be skipped`);
     h.kv.put("checkSkipped", `install failed (exit ${result.exitCode})`);
@@ -230,9 +257,11 @@ async function install(h: RunHost, { run, sandbox }: StepCtx): Promise<void> {
 }
 
 async function launch(h: RunHost, { run, project, sandbox }: StepCtx): Promise<void> {
-  const round = run.round + 1;
-  // Replayed after Pi was started: don't start a second Pi; its token is still the round's.
-  if (h.kv.get<number>("launchedRound") !== round) {
+  // launchedRound is set from just before Pi starts until wait reads the round's exit file. Replayed
+  // in between (whether or not the round was recorded on the run yet): the same round, no second Pi.
+  const launched = h.kv.get<number>("launchedRound");
+  const round = launched ?? run.round + 1;
+  if (launched === undefined) {
     const paths = piPaths(round);
     const all = notes(h);
     const delivered = h.kv.get<number>("notesDelivered") ?? 0;
@@ -248,7 +277,7 @@ async function launch(h: RunHost, { run, project, sandbox }: StepCtx): Promise<v
     h.kv.delete("feedback");
     h.kv.delete("piPgid");
     h.kv.put("launchedRound", round);
-    const started = await sandbox.exec(piLaunch(round), { cwd: REPO_DIR, timeoutS: 30 });
+    const started = await sh(sandbox, piLaunch(round), { cwd: REPO_DIR, timeoutS: 30 });
     if (started.exitCode !== 0) throw new RunFailure(`Coding agent didn't start (exit ${started.exitCode})`);
     const pgid = Number(started.stdout.trim());
     if (Number.isInteger(pgid) && pgid > 1) h.kv.put("piPgid", pgid);
@@ -261,20 +290,16 @@ async function launch(h: RunHost, { run, project, sandbox }: StepCtx): Promise<v
 
 async function wait(h: RunHost, { run, sandbox }: StepCtx): Promise<void> {
   const paths = piPaths(run.round);
-  const exit = await sandbox.readFile(paths.exit);
+  const exit = await readAsAgent(sandbox, paths.exit);
   if (exit === null || exit.trim() === "") {
     const startedAt = h.kv.get<number>("roundStartedAt") ?? h.now();
     if (h.now() - startedAt <= ROUND_TIMEOUT_MS) return h.next("wait", POLL_MS);
-    await sandbox.exec("pkill -f '[p]i --mode json' || true", { cwd: "/", timeoutS: 30 });
-    await stopPi(h, sandbox);
-    h.kv.delete("roundToken");
-    await keepTranscript(h, run, (await sandbox.readFile(paths.events)) ?? "");
+    await endRound(h, sandbox, run.round);
+    await keepTranscript(h, run, (await readAsAgent(sandbox, paths.events)) ?? "");
     throw new RunFailure("Coding agent timed out");
   }
-  h.kv.delete("roundToken");
-  // Whatever Pi left running in the background goes with its round.
-  await stopPi(h, sandbox);
-  const jsonl = (await sandbox.readFile(paths.events)) ?? "";
+  await endRound(h, sandbox, run.round);
+  const jsonl = (await readAsAgent(sandbox, paths.events)) ?? "";
   await keepTranscript(h, run, jsonl);
   const result = parsePiLog(jsonl);
   for (const line of result.feed) await feed(h, run, "agent", line);
@@ -288,7 +313,7 @@ async function review(h: RunHost, { run, item, project, sandbox }: StepCtx): Pro
   const skipped = h.kv.get<string | null>("checkSkipped") ?? null;
   let check = { ran: false, exitCode: null as number | null, output: "" };
   if (skipped === null && thePlan.checkCommand) {
-    const result = await sandbox.exec(inOwnGroup(thePlan.checkCommand), { cwd: REPO_DIR, timeoutS: CHECK_TIMEOUT_S });
+    const result = await sh(sandbox, inOwnGroup(thePlan.checkCommand, CHECK_TIMEOUT_S), { cwd: REPO_DIR, timeoutS: CHECK_TIMEOUT_S + EXEC_SLACK_S });
     check = { ran: true, exitCode: result.exitCode, output: `${result.stdout}\n${result.stderr}`.trim() };
     await feed(h, run, "phil", `Check: ${thePlan.checkCommand} (exit ${result.exitCode})`);
   }
@@ -299,11 +324,13 @@ async function review(h: RunHost, { run, item, project, sandbox }: StepCtx): Pro
     skipped: check.ran ? null : (skipped ?? "no check command"),
   } satisfies PrCheck);
 
-  // The tree reviewed is the tree committed: the pr step commits exactly this tree.
-  const written = await sandbox.exec("git add -A && git write-tree", { cwd: REPO_DIR });
+  // The tree reviewed is the tree committed: the pr step commits exactly this tree, from Phil's repo,
+  // which the agent can't write. The diff is git's own text: no external diff, no textconv, and
+  // binary-looking files shown as text, whatever attributes the agent's files set.
+  const written = await sh(sandbox, `${BASE_GIT} add -A && ${BASE_GIT} write-tree`, { timeoutS: CLONE_TIMEOUT_S });
   const treeSha = written.stdout.trim();
   if (written.exitCode !== 0 || !SHA.test(treeSha)) throw new RunFailure(`Couldn't record the changed files (exit ${written.exitCode})`);
-  const diff = await sandbox.exec(`git diff ${stored<string>(h, "baseSha")} ${treeSha}`, { cwd: REPO_DIR });
+  const diff = await sh(sandbox, `${BASE_GIT} diff --no-ext-diff --no-textconv --text ${stored<string>(h, "baseSha")} ${treeSha}`);
   if (diff.exitCode !== 0) throw new RunFailure(`Couldn't read the diff (exit ${diff.exitCode})`);
   if (diff.stdout.trim() === "") throw new RunFailure("No changes made");
 
@@ -365,14 +392,16 @@ async function pr(h: RunHost, ctx: StepCtx): Promise<void> {
   await h.end(ctx, "pr_open", `PR #${opened.number} opened`);
 }
 
-// Stops every leftover process, commits the reviewed tree with plumbing (no hooks, no signing program),
-// and pushes it from a fresh repo after checking that what it fetched is that tree on the cloned commit.
+// Kills every agent process, commits the reviewed tree with plumbing in Phil's repo (no hooks, no
+// signing program) and pushes exactly that commit.
 async function commitAndPush(h: RunHost, ctx: StepCtx, message: string): Promise<void> {
   const { run, project, sandbox } = ctx;
   const treeSha = stored<string>(h, "treeSha");
   const baseSha = stored<string>(h, "baseSha");
+  // The repo goes into a command line below.
+  if (!REPO_PATTERN.test(project.repo)) throw new RunFailure(`The project's repo "${project.repo}" isn't owner/repo`);
 
-  const sweep = await sandbox.exec(SWEEP_COMMAND, { cwd: "/", timeoutS: SWEEP_TIMEOUT_S });
+  const sweep = await sh(sandbox, SWEEP_COMMAND, { cwd: "/", timeoutS: SWEEP_TIMEOUT_S });
   if (sweep.exitCode !== 0) {
     await feed(h, run, "error", `Leftover processes: ${tail(`${sweep.stdout} ${sweep.stderr}`.trim(), STDERR_CHARS)}`);
     throw new RunFailure("Couldn't stop leftover processes before the push");
@@ -380,38 +409,28 @@ async function commitAndPush(h: RunHost, ctx: StepCtx, message: string): Promise
 
   let commitSha = h.kv.get<string>("commitSha");
   if (!commitSha) {
-    const commit = await sandbox.exec(`${COMMIT_ENV} ${ISOLATED_GIT} commit-tree ${treeSha} -p ${baseSha} -m ${shellQuote(message)}`, {
-      cwd: REPO_DIR,
-    });
+    const commit = await sh(sandbox, `${COMMIT_ENV} ${BASE_GIT} commit-tree ${treeSha} -p ${baseSha} -m ${shellQuote(message)}`);
     const sha = commit.stdout.trim();
     if (commit.exitCode !== 0 || !SHA.test(sha)) throw new RunFailure(`Commit failed (exit ${commit.exitCode})`);
-    const ref = await sandbox.exec(`${ISOLATED_GIT} update-ref ${REVIEWED_REF} ${sha}`, { cwd: REPO_DIR });
+    const ref = await sh(sandbox, `${BASE_GIT} update-ref ${REVIEWED_REF} ${sha}`);
     if (ref.exitCode !== 0) throw new RunFailure(`Commit failed (exit ${ref.exitCode})`);
     h.kv.put("commitSha", sha);
     commitSha = sha;
   }
 
   const branch = await pushTarget(h, ctx);
-  const init = await sandbox.exec(`rm -rf ${PUSH_DIR} && ${ISOLATED_GIT} init -q ${PUSH_DIR}`, { cwd: "/workspace" });
-  if (init.exitCode !== 0) throw new RunFailure(`Couldn't prepare the push (exit ${init.exitCode})`);
-  const fetched = await sandbox.exec(`${ISOLATED_GIT} fetch -q ${REPO_DIR} ${REVIEWED_REF}`, { cwd: PUSH_DIR });
-  if (fetched.exitCode !== 0) throw new RunFailure(`Couldn't prepare the push (exit ${fetched.exitCode})`);
-  const verify = await sandbox.exec(`${ISOLATED_GIT} rev-parse FETCH_HEAD 'FETCH_HEAD^{tree}' 'FETCH_HEAD^@'`, { cwd: PUSH_DIR });
-  const [commit, tree, ...parents] = verify.stdout.trim().split(/\s+/);
-  if (verify.exitCode !== 0 || commit !== commitSha || tree !== treeSha || parents.length !== 1 || parents[0] !== baseSha) {
-    throw new RunFailure("Reviewed code changed before push");
-  }
-
-  // The outbound handler allows a push only while pushBranch is set, and only creating that branch.
+  // The outbound handler allows a push only while pushBranch is set, and only one creating that branch
+  // at pushSha.
   h.kv.put("pushBranch", branch);
-  let push;
+  h.kv.put("pushSha", commitSha);
+  let push: ExecResult;
   try {
-    push = await sandbox.exec(`${ISOLATED_GIT} push https://github.com/${project.repo}.git ${commitSha}:refs/heads/${branch}`, {
-      cwd: PUSH_DIR,
+    push = await sh(sandbox, `${BASE_GIT} push https://github.com/${project.repo}.git ${commitSha}:refs/heads/${branch}`, {
       timeoutS: PUSH_TIMEOUT_S,
     });
   } finally {
     h.kv.delete("pushBranch");
+    h.kv.delete("pushSha");
   }
   if (push.exitCode !== 0) {
     await feed(h, run, "error", `git push: ${tail(push.stderr.trim(), STDERR_CHARS)}`);
@@ -446,11 +465,33 @@ async function pushTarget(h: RunHost, { run, project }: StepCtx): Promise<string
 
 // ---------- Helpers ----------
 
-async function stopPi(h: RunHost, sandbox: SandboxClient): Promise<void> {
+/** Root's commands: no login shell, a fixed PATH (SandboxClient's `login: false`), from /workspace. */
+function sh(sandbox: SandboxClient, command: string, opts: { cwd?: string; timeoutS?: number } = {}): Promise<ExecResult> {
+  return sandbox.exec(command, { cwd: WORKSPACE, ...opts, login: false });
+}
+
+/**
+ * A file in a place the agent can write, read as the agent (so a symlink it planted reads only what
+ * it could read anyway); null when it can't be read.
+ */
+async function readAsAgent(sandbox: SandboxClient, path: string): Promise<string | null> {
+  const result = await sh(sandbox, `${AS_AGENT} cat -- ${path}`, { cwd: "/" });
+  return result.exitCode === 0 ? result.stdout : null;
+}
+
+/**
+ * Ends Pi's round: revokes its token, kills its process group (whatever it left running in the
+ * background goes with it), deletes the script holding the token, and clears launchedRound.
+ */
+async function endRound(h: RunHost, sandbox: SandboxClient, round: number): Promise<void> {
+  h.kv.delete("roundToken");
   const pgid = h.kv.get<number>("piPgid");
-  if (pgid === undefined) return;
-  await sandbox.exec(killGroup(pgid), { cwd: "/", timeoutS: 30 });
-  h.kv.delete("piPgid");
+  if (pgid !== undefined) {
+    await sh(sandbox, killGroup(pgid), { cwd: "/", timeoutS: 30 });
+    h.kv.delete("piPgid");
+  }
+  await sh(sandbox, `rm -f -- ${piPaths(round).script}`, { cwd: "/" });
+  h.kv.delete("launchedRound");
 }
 
 /**
@@ -497,13 +538,15 @@ async function keepTranscript(h: RunHost, run: Run, jsonl: string): Promise<void
 
 async function readRepoFiles(sandbox: SandboxClient): Promise<{ path: string; content: string }[]> {
   const files: { path: string; content: string }[] = [];
+  // Read as the agent: the repo's files may be symlinks to anywhere.
   for (const path of MANIFESTS) {
-    const content = await sandbox.readFile(`${REPO_DIR}/${path}`);
+    const content = await readAsAgent(sandbox, `${REPO_DIR}/${path}`);
     if (content !== null) files.push({ path, content });
   }
   // package-lock.json is large; its name says npm is the installer, so that is all the plan gets.
-  if ((await sandbox.readFile(`${REPO_DIR}/package-lock.json`)) !== null) files.push({ path: "package-lock.json", content: "(present)" });
-  const listing = await sandbox.exec("ls -A", { cwd: REPO_DIR });
+  const lock = await sh(sandbox, `${AS_AGENT} test -f ${REPO_DIR}/package-lock.json`, { cwd: REPO_DIR });
+  if (lock.exitCode === 0) files.push({ path: "package-lock.json", content: "(present)" });
+  const listing = await sh(sandbox, `${AS_AGENT} ls -A`, { cwd: REPO_DIR });
   if (listing.exitCode === 0) files.push({ path: LISTING, content: listing.stdout });
   return files;
 }

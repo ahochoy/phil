@@ -68,6 +68,7 @@ function makeCtx(overrides: Partial<OutboundCtx> = {}) {
     registries: ["registry.npmjs.org"],
     roundToken: ROUND,
     pushBranch: "phil/run-1",
+    pushSha: "a".repeat(40),
     budgetLeftUsd: async () => 1,
     recordAgentCall: async (u) => {
       recorded.push(u);
@@ -171,9 +172,12 @@ async function push(body: string | ReadableStream<Uint8Array>, ctxOverrides: Par
 
 describe("handleOutbound: git push", () => {
   test("creating refs/heads/<pushBranch> is forwarded with the full body and the token", async () => {
-    for (const command of [`${Z40} ${A40} refs/heads/phil/run-1`, `${Z64} ${A64} refs/heads/phil/run-1`]) {
+    for (const [command, pushSha] of [
+      [`${Z40} ${A40} refs/heads/phil/run-1`, A40],
+      [`${Z64} ${A64} refs/heads/phil/run-1`, A64],
+    ]) {
       const body = pushBody([command]);
-      const { response, forwarded } = await push(body);
+      const { response, forwarded } = await push(body, { pushSha });
       expect(response.status, command).toBe(200);
       expect(forwarded).toHaveLength(1);
       expect(forwarded[0].body).toBe(body);
@@ -234,6 +238,28 @@ describe("handleOutbound: git push", () => {
       expect(forwarded, name).toHaveLength(0);
       await expectNoSecrets(response);
     }
+  });
+
+  test("only the pinned commit may be pushed", async () => {
+    const pinned = await push(pushBody([`${Z40} ${A40} refs/heads/phil/run-1`]), { pushSha: A40 });
+    expect(pinned.response.status).toBe(200);
+    expect(pinned.forwarded).toHaveLength(1);
+
+    const other = await push(pushBody([`${Z40} ${B40} refs/heads/phil/run-1`]), { pushSha: A40 });
+    expect(other.response.status).toBe(403);
+    expect(other.forwarded).toHaveLength(0);
+
+    const unpinned = await push(pushBody([`${Z40} ${A40} refs/heads/phil/run-1`]), { pushSha: null });
+    expect(unpinned.response.status).toBe(403);
+    expect(unpinned.forwarded).toHaveLength(0);
+    const adv = makeFetch();
+    const info = await handleOutbound(
+      new Request("https://github.com/acme/widgets.git/info/refs?service=git-receive-pack"),
+      makeCtx({ pushSha: null }).ctx,
+      fakeEnv(),
+      adv.impl,
+    );
+    expect(info.status).toBe(403);
   });
 
   test("push when pushBranch is null is refused on both endpoints", async () => {

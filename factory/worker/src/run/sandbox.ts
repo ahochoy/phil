@@ -1,6 +1,7 @@
 import { Files, SandboxFileError } from "@cloudflare/sandbox";
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../env";
+import { REPO_DIR, ROOT_PATH } from "./commands";
 import type { SandboxOutbound } from "./sandbox-outbound";
 
 /**
@@ -16,7 +17,7 @@ export interface SandboxClient {
   writeFile(path: string, content: string): Promise<void>;
   /** null when the file doesn't exist. */
   readFile(path: string): Promise<string | null>;
-  /** Saves the repo and /root/.pi to the sandbox's Durable Object storage. */
+  /** Saves the repo, Phil's bare repo and /home/agent/.pi to the sandbox's Durable Object storage. */
   snapshot(): Promise<void>;
   /** Puts the last snapshot back; false when there is none. */
   restore(): Promise<boolean>;
@@ -24,7 +25,11 @@ export interface SandboxClient {
   destroy(): Promise<void>;
 }
 
-export type ExecOptions = { cwd?: string; timeoutS?: number };
+/**
+ * login: false runs the command with `bash -c` (no profile or rc file is read) and a fixed PATH and
+ * HOME: for root's own commands, which must not run anything the sandbox's code could have planted.
+ */
+export type ExecOptions = { cwd?: string; timeoutS?: number; login?: boolean };
 export type ExecResult = { exitCode: number; stdout: string; stderr: string; timedOut: boolean };
 
 /** The sandbox of one run: the CodeSandbox Durable Object named by the run's ID. */
@@ -41,11 +46,14 @@ export function sandboxFor(env: Env, runId: string): SandboxClient {
   };
 }
 
-export const REPO_DIR = "/workspace/repo";
+export { REPO_DIR };
 const INACTIVITY_MS = 30 * 60 * 1_000;
 const DEFAULT_TIMEOUT_S = 120;
 const SNAPSHOT_TIMEOUT_S = 300;
-const SNAPSHOT_PATH = "/tmp/snapshot.tgz";
+// In root's /workspace, not /tmp, which the agent can write to.
+const SNAPSHOT_PATH = "/workspace/.snapshot.tgz";
+// The agent's tree and Phil's bare repo and index; Pi's sessions (/home/agent/.pi) when there are any.
+const SNAPSHOT_PATHS = "workspace/repo workspace/base.git workspace/base.index";
 // Durable Object storage caps one key plus value at a few MB; a repo tarball can be larger, so it is
 // stored in 1 MiB chunks (`snapshot:0`, `snapshot:1`, ...) described by `snapshot-meta`.
 const SNAPSHOT_CHUNK_BYTES = 1024 * 1024;
@@ -89,7 +97,11 @@ export class CodeSandbox extends DurableObject<Env> implements SandboxClient {
   async exec(command: string, opts: ExecOptions = {}): Promise<ExecResult> {
     await this.#ensure();
     const timeoutS = opts.timeoutS ?? DEFAULT_TIMEOUT_S;
-    const process = await this.#container.exec(["/bin/bash", "-lc", command], { cwd: opts.cwd ?? REPO_DIR, env: TRUST_ENV });
+    const login = opts.login !== false;
+    const process = await this.#container.exec(["/bin/bash", login ? "-lc" : "-c", command], {
+      cwd: opts.cwd ?? REPO_DIR,
+      env: login ? TRUST_ENV : { ...TRUST_ENV, PATH: ROOT_PATH, HOME: "/root" },
+    });
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
@@ -122,9 +134,10 @@ export class CodeSandbox extends DurableObject<Env> implements SandboxClient {
   }
 
   async snapshot(): Promise<void> {
-    const tar = await this.exec(`tar czf ${SNAPSHOT_PATH} -C / workspace/repo $(test -d /root/.pi && echo root/.pi)`, {
+    const tar = await this.exec(`tar czf ${SNAPSHOT_PATH} -C / ${SNAPSHOT_PATHS} $(test -d /home/agent/.pi && echo home/agent/.pi)`, {
       cwd: "/",
       timeoutS: SNAPSHOT_TIMEOUT_S,
+      login: false,
     });
     if (tar.exitCode !== 0) throw new Error(`snapshot failed (exit ${tar.exitCode}): ${tar.stderr.slice(0, 500)}`);
     const bytes = new Uint8Array(await (await this.#files.readFile(SNAPSHOT_PATH)).arrayBuffer());
@@ -151,7 +164,11 @@ export class CodeSandbox extends DurableObject<Env> implements SandboxClient {
     }
     await this.#ensure();
     await this.#files.writeFile(SNAPSHOT_PATH, bytes);
-    const untar = await this.exec(`rm -rf /workspace/repo /root/.pi && tar xzf ${SNAPSHOT_PATH} -C /`, { cwd: "/", timeoutS: SNAPSHOT_TIMEOUT_S });
+    const untar = await this.exec(`rm -rf /workspace/repo /workspace/base.git /workspace/base.index /home/agent/.pi && tar xzf ${SNAPSHOT_PATH} -C /`, {
+      cwd: "/",
+      timeoutS: SNAPSHOT_TIMEOUT_S,
+      login: false,
+    });
     if (untar.exitCode !== 0) throw new Error(`restore failed (exit ${untar.exitCode}): ${untar.stderr.slice(0, 500)}`);
     return true;
   }

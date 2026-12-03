@@ -9,7 +9,7 @@ type Scripted = Partial<ExecResult> | ((command: string, opts: ExecOptions, sand
  */
 export class FakeSandbox implements SandboxClient {
   readonly files = new Map<string, string>();
-  readonly execs: { command: string; cwd?: string; timeoutS?: number }[] = [];
+  readonly execs: { command: string; cwd?: string; timeoutS?: number; login?: boolean }[] = [];
   startCount = 1;
   destroyed = false;
   private readonly scripts: { prefix: string; result: Scripted }[] = [];
@@ -37,7 +37,7 @@ export class FakeSandbox implements SandboxClient {
   }
 
   async exec(command: string, opts: ExecOptions = {}): Promise<ExecResult> {
-    this.execs.push({ command, cwd: opts.cwd, timeoutS: opts.timeoutS });
+    this.execs.push({ command, cwd: opts.cwd, timeoutS: opts.timeoutS, login: opts.login });
     const match = this.scripts.find((s) => command.startsWith(s.prefix));
     if (!match) return { exitCode: 127, stdout: "", stderr: `FakeSandbox: no script for "${command}"`, timedOut: false };
     const partial = typeof match.result === "function" ? match.result(command, opts, this) : match.result;

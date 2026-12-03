@@ -20,6 +20,8 @@ export type OutboundCtx = {
   roundToken: string | null;
   // The one branch the sandbox may create by push (`refs/heads/<pushBranch>`); null forbids pushing.
   pushBranch: string | null;
+  // The one commit that branch may be created at (the reviewed commit); null forbids pushing.
+  pushSha: string | null;
   budgetLeftUsd: () => Promise<number>;
   recordAgentCall: (u: AgentCallUsage) => Promise<void>;
   waitUntil: (p: Promise<unknown>) => void;
@@ -79,7 +81,7 @@ async function gitCall(request: Request, url: URL, ctx: OutboundCtx, env: Env, f
   let body: ReadableStream<Uint8Array> | null = request.body;
   const pushing = endpoint === "git-receive-pack" || (endpoint === "info/refs" && url.searchParams.get("service") === "git-receive-pack");
   if (pushing) {
-    if (!ctx.pushBranch) return text("push is not allowed in this run\n", 403);
+    if (!ctx.pushBranch || !ctx.pushSha) return text("push is not allowed in this run\n", 403);
     if (endpoint === "git-receive-pack") {
       if (request.method !== "POST" || !body) return text("push refused\n", 403);
       const encoding = (headers.get("content-encoding") ?? "identity").toLowerCase();
@@ -89,14 +91,14 @@ async function gitCall(request: Request, url: URL, ctx: OutboundCtx, env: Env, f
       headers.delete("content-length");
       let checked: ReadableStream<Uint8Array> | null;
       try {
-        checked = await checkPush(body, ctx.pushBranch);
+        checked = await checkPush(body, ctx.pushBranch, ctx.pushSha);
       } catch (cause) {
         console.log({ event: "sandbox.git.push_unreadable", run: ctx.runId, error: errorName(cause) });
         return text("push body could not be read\n", 400);
       }
       if (!checked) {
         console.log({ event: "sandbox.git.push_denied", run: ctx.runId });
-        return text(`push refused: only creating refs/heads/${ctx.pushBranch} is allowed\n`, 403);
+        return text(`push refused: only creating refs/heads/${ctx.pushBranch} at the reviewed commit is allowed\n`, 403);
       }
       body = checked;
     }
@@ -145,11 +147,11 @@ const ZERO_OID = /^0+$/;
 
 /**
  * Reads the receive-pack command list (pkt-lines up to the first flush-pkt) and allows exactly one
- * command: creating `refs/heads/<branch>` (old oid all zeros, new oid not). `shallow <oid>` lines
+ * command: creating `refs/heads/<branch>` at `sha` (old oid all zeros, new oid `sha`). `shallow <oid>` lines
  * before it (pushes from a shallow clone) are allowed. Returns the body to forward (the buffered
  * prefix, then the rest of the stream unchanged), or null to refuse.
  */
-async function checkPush(body: ReadableStream<Uint8Array>, branch: string): Promise<ReadableStream<Uint8Array> | null> {
+async function checkPush(body: ReadableStream<Uint8Array>, branch: string, sha: string): Promise<ReadableStream<Uint8Array> | null> {
   const reader = body.getReader();
   let buffer = new Uint8Array(0);
   let lines: string[] | null = null;
@@ -168,7 +170,7 @@ async function checkPush(body: ReadableStream<Uint8Array>, branch: string): Prom
     next.set(value, buffer.byteLength);
     buffer = next;
   }
-  if (!lines || !allowedCommands(lines, branch)) {
+  if (!lines || !allowedCommands(lines, branch, sha)) {
     await reader.cancel().catch(() => {});
     return null;
   }
@@ -209,7 +211,7 @@ function parsePktLines(buffer: Uint8Array): string[] | "more" | "bad" {
   }
 }
 
-function allowedCommands(lines: string[], branch: string): boolean {
+function allowedCommands(lines: string[], branch: string, sha: string): boolean {
   const cleaned = lines.map((line) => line.replace(/\n$/, ""));
   let i = 0;
   while (i < cleaned.length && /^shallow [0-9a-f]{40,64}$/.test(cleaned[i])) i++;
@@ -226,6 +228,7 @@ function allowedCommands(lines: string[], branch: string): boolean {
     oldOid.length === newOid.length &&
     ZERO_OID.test(oldOid) &&
     !ZERO_OID.test(newOid) &&
+    newOid === sha.toLowerCase() &&
     ref === `refs/heads/${branch}`
   );
 }

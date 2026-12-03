@@ -20,6 +20,7 @@ const STATE: RunOutboundState = {
   registries: ["registry.npmjs.org"],
   roundToken: "round-1",
   pushBranch: "phil/item-1",
+  pushSha: "c".repeat(40),
   budgetLeftUsd: 4,
 };
 
@@ -54,7 +55,7 @@ describe("SandboxOutbound context", () => {
     const waited: Promise<unknown>[] = [];
     const ctx = await outboundContextFor("run-1", agent, (p) => waited.push(p));
 
-    expect(ctx).toMatchObject({ runId: "run-1", repo: "acme/widgets", registries: ["registry.npmjs.org"], roundToken: "round-1", pushBranch: "phil/item-1" });
+    expect(ctx).toMatchObject({ runId: "run-1", repo: "acme/widgets", registries: ["registry.npmjs.org"], roundToken: "round-1", pushBranch: "phil/item-1", pushSha: "c".repeat(40) });
     expect(await ctx.budgetLeftUsd()).toBe(4);
     agent.setBudget(1.5);
     expect(await ctx.budgetLeftUsd()).toBe(1.5);
@@ -132,12 +133,14 @@ describe("RunAgent outbound state", () => {
         registries: ["registry.npmjs.org", "pypi.org", "files.pythonhosted.org"],
         roundToken: null,
         pushBranch: null,
+        pushSha: null,
         budgetLeftUsd: 5,
       });
       state.storage.kv.put("roundToken", "round-xyz");
       state.storage.kv.put("pushBranch", "phil/one");
+      state.storage.kv.put("pushSha", "c".repeat(40));
       await agent.recordAgentCall({ ...USAGE, costUsd: 1.25 });
-      expect(await agent.outboundContext()).toMatchObject({ roundToken: "round-xyz", pushBranch: "phil/one", budgetLeftUsd: 3.75 });
+      expect(await agent.outboundContext()).toMatchObject({ roundToken: "round-xyz", pushBranch: "phil/one", pushSha: "c".repeat(40), budgetLeftUsd: 3.75 });
       expect(await agent.budgetLeftUsd()).toBe(3.75);
     });
 
