@@ -5,7 +5,19 @@ import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import type { ProjectContext } from "../src/context";
 import type { Project, Step } from "../src/db/repo";
 import { d1Sql } from "../src/db/sql";
-import { JudgeError, classifyMention, matchTicket, readiness, ticketText, triage, type JudgeDeps } from "../src/judge/judge";
+import {
+  BudgetReachedError,
+  JudgeError,
+  classifyMention,
+  matchTicket,
+  plan,
+  readiness,
+  review,
+  ticketText,
+  triage,
+  type JudgeDeps,
+} from "../src/judge/judge";
+import type { Plan } from "../src/judge/schemas";
 import type { Env } from "../src/env";
 import type { Ticket } from "../src/tickets/types";
 import readinessPrompt from "../src/judge/prompts/readiness.md";
@@ -273,6 +285,82 @@ describe("readiness", () => {
 
   test("the readiness prompt asks for a summary only when ready", () => {
     expect(readinessPrompt).toContain("`summary`");
+  });
+});
+
+const planReply = {
+  task: "Add a gift-wrap checkbox to checkout.",
+  acceptanceCriteria: ["The checkout page shows a gift-wrap checkbox."],
+  installCommand: "npm ci",
+  checkCommand: "npm test",
+  question: null,
+};
+const builtPlan: Plan = planReply;
+const noCheck = { ran: true, exitCode: 0, output: "all green" };
+
+function runDeps(script: Scripted[], budgetLeft = 5) {
+  const made = fakeDeps(script);
+  const runId = crypto.randomUUID();
+  const budgetLeftUsd = vi.fn(async () => budgetLeft);
+  return { ...made, runId, budgetLeftUsd, deps: { ...made.deps, runId, budgetLeftUsd } };
+}
+
+describe("plan and review", () => {
+  test("plan records a model call with runId and step plan", async () => {
+    const { deps, model, steps, itemId, runId } = runDeps([{ args: planReply }]);
+    const result = await plan(deps, makeTicket(), "Gift wrap at checkout.", ["Use the existing Checkbox."]);
+    expect(result).toEqual(planReply);
+    expect(steps).toEqual(["plan"]);
+    const rows = await db.all<{ step: string; run_id: string }>("SELECT step, run_id FROM model_calls WHERE item_id = ?", [itemId]);
+    expect(rows).toEqual([{ step: "plan", run_id: runId }]);
+    const human = text(model.prompts[0][1]);
+    expect(human).toContain("Add a gift-wrap option at checkout");
+    expect(human).toContain("Gift wrap at checkout.");
+    expect(human).toContain("<notes>");
+    expect(human).toContain("Use the existing Checkbox.");
+  });
+
+  test("review strong uses review_strong model", async () => {
+    const reply = { verdict: "approve", feedback: "Looks right.", concerns: [], question: null };
+    const { deps, steps, itemId } = runDeps([{ args: reply }, { args: reply }]);
+    const input = { plan: builtPlan, diff: "diff --git a b", check: noCheck, round: 1, maxRounds: 3, notes: [] };
+    expect(await review(deps, { ...input, strong: true })).toEqual(reply);
+    await review(deps, { ...input, strong: false });
+    expect(steps).toEqual(["review_strong", "review"]);
+    const rows = await db.all<{ step: string; model: string }>("SELECT step, model FROM model_calls WHERE item_id = ? ORDER BY at", [itemId]);
+    expect(rows.map((r) => r.step)).toEqual(["review_strong", "review"]);
+    expect(rows[0].model).toBe("anthropic/claude-opus-5.5");
+    expect(rows[1].model).toBe("anthropic/claude-sonnet-5.5");
+  });
+
+  test("budget exhausted throws BudgetReachedError without a model call", async () => {
+    const { deps, steps, itemId } = runDeps([{ args: planReply }], 0);
+    await expect(plan(deps, makeTicket(), null, [])).rejects.toBeInstanceOf(BudgetReachedError);
+    await expect(
+      review(deps, { plan: builtPlan, diff: "d", check: noCheck, round: 1, maxRounds: 3, strong: false, notes: [] }),
+    ).rejects.toBeInstanceOf(BudgetReachedError);
+    expect(steps).toEqual([]);
+    expect(await modelCalls(itemId)).toEqual([]);
+  });
+
+  test("diff over 60,000 chars is truncated with marker", async () => {
+    const reply = { verdict: "revise", feedback: "Fix it.", concerns: ["big"], question: null };
+    const { deps, model } = runDeps([{ args: reply }]);
+    await review(deps, {
+      plan: builtPlan,
+      diff: "x".repeat(60_001),
+      check: { ran: false, exitCode: null, output: "" },
+      round: 1,
+      maxRounds: 3,
+      strong: false,
+      notes: ["Nudge: keep it small."],
+    });
+    const human = text(model.prompts[0][1]);
+    expect(human).toContain("[diff truncated]");
+    expect(human).not.toContain("x".repeat(60_001));
+    expect(human).toContain("x".repeat(60_000));
+    expect(human).toContain("<notes>");
+    expect(human).toContain("Nudge: keep it small.");
   });
 });
 

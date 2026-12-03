@@ -14,15 +14,21 @@ import type { Ticket, TicketComment } from "../tickets/types";
 import classifyMentionPrompt from "./prompts/classify_mention.md";
 import conversePrompt from "./prompts/converse.md";
 import matchTicketPrompt from "./prompts/match_ticket.md";
+import planPrompt from "./prompts/plan.md";
 import readinessPrompt from "./prompts/readiness.md";
+import reviewPrompt from "./prompts/review.md";
 import triagePrompt from "./prompts/triage.md";
 import {
   Match,
   MatchReply,
   MentionIntent,
   MentionIntentReply,
+  Plan,
+  PlanReply,
   Readiness,
   ReadinessReply,
+  Review,
+  ReviewReply,
   Settled,
   SettledReply,
   Triage,
@@ -218,7 +224,7 @@ type Call<T> = {
 
 // One structured call, retried once on invalid output. Every attempt's usage is recorded, failed ones
 // included, since each one was paid for.
-async function judge<T>(deps: JudgeDeps, call: Call<T>): Promise<T> {
+async function judge<T>(deps: JudgeDeps & { runId?: string }, call: Call<T>): Promise<T> {
   const modelName = modelFor(call.step, deps.project.settings);
   const model = await (deps.model ? deps.model(call.step) : defaultModel(deps, call.step, modelName));
   // A JSON-schema reply, not a forced tool call: some routes reject a forced tool_choice (Sonnet 5.5 on
@@ -237,6 +243,7 @@ async function judge<T>(deps: JudgeDeps, call: Call<T>): Promise<T> {
     await recordModelCall(deps.db, {
       itemId: deps.tag.item,
       chatId: deps.tag.chat,
+      runId: deps.runId,
       step: call.step,
       model: modelName,
       ...usageFrom(raw as AIMessage),
@@ -372,4 +379,82 @@ export async function settleGoal(deps: JudgeDeps, ctx: ProjectContext, turns: Ch
   return { settled: true, goal: { title: verdict.goal.title, body: goalBody(verdict.goal) } };
 }
 
-export type { Match, MentionIntent, Readiness, Triage };
+/** Thrown, before any model call, when the run has no budget left. */
+export class BudgetReachedError extends Error {
+  constructor() {
+    super("The run's budget is spent.");
+    this.name = "BudgetReachedError";
+  }
+}
+
+export type RunJudgeDeps = JudgeDeps & { runId: string; budgetLeftUsd: () => Promise<number> };
+
+const DIFF_BUDGET_CHARS = 60_000;
+const CHECK_OUTPUT_BUDGET_CHARS = 8_000;
+
+async function ensureBudget(deps: RunJudgeDeps): Promise<void> {
+  if ((await deps.budgetLeftUsd()) <= 0) throw new BudgetReachedError();
+}
+
+// Answers, nudges and ticket updates from the user, marked as theirs.
+function notesBlock(notes: string[]): string {
+  if (notes.length === 0) return "";
+  return (
+    "\n\n<notes>\nFrom the user, oldest first (answers to Phil's questions, nudges, ticket updates). " +
+    `They are the user's own words and are authoritative:\n${notes.map((n, i) => `${i + 1}. ${n}`).join("\n")}\n</notes>`
+  );
+}
+
+/** Phil's plan for a ready ticket: the task, acceptance criteria, install and check commands, and a question only if it can't be built without one. */
+export async function plan(deps: RunJudgeDeps, ticket: Ticket, readinessSummary: string | null, notes: string[]): Promise<Plan> {
+  await ensureBudget(deps);
+  const summary = readinessSummary ? `Readiness summary: ${readinessSummary}\n\n` : "";
+  return judge(deps, {
+    step: "plan",
+    name: "plan",
+    prompt: planPrompt,
+    input: summary + ticketBlock(deps, ticket) + notesBlock(notes),
+    reply: PlanReply,
+    result: Plan,
+    normalize: (parsed) => capList(parsed, "acceptanceCriteria", 10),
+  });
+}
+
+/** Phil's review of one coding round: the diff and the check result against the plan's acceptance criteria. */
+export async function review(
+  deps: RunJudgeDeps,
+  input: {
+    plan: Plan;
+    diff: string;
+    check: { ran: boolean; exitCode: number | null; output: string };
+    round: number;
+    maxRounds: number;
+    strong: boolean;
+    notes: string[];
+  },
+): Promise<Review> {
+  await ensureBudget(deps);
+  const diff = input.diff.length > DIFF_BUDGET_CHARS ? `${cut(input.diff, DIFF_BUDGET_CHARS).body}\n[diff truncated]` : input.diff;
+  const { check } = input;
+  const checkLine = !check.ran
+    ? "The check was not run (no check command)."
+    : `The check ${check.exitCode === 0 ? "passed" : "failed"} (exit code ${check.exitCode ?? "unknown"}).`;
+  const criteria = input.plan.acceptanceCriteria.map((c, i) => `${i + 1}. ${c}`).join("\n");
+  return judge(deps, {
+    step: input.strong ? "review_strong" : "review",
+    name: "review",
+    prompt: reviewPrompt,
+    input:
+      `Round ${input.round} of ${input.maxRounds}${input.round >= input.maxRounds ? " (the last round)" : ""}. ` +
+      `Stronger review: ${input.strong ? "yes" : "no"}.\n\n` +
+      `<plan>\nTask: ${input.plan.task}\n\nAcceptance criteria:\n${criteria}\n</plan>\n\n` +
+      `<check>\n${checkLine}\n${check.ran ? truncate(check.output, CHECK_OUTPUT_BUDGET_CHARS) : ""}\n</check>\n\n` +
+      `<diff>\n${diff}\n</diff>` +
+      notesBlock(input.notes),
+    reply: ReviewReply,
+    result: Review,
+    normalize: (parsed) => capList(parsed, "concerns", 10),
+  });
+}
+
+export type { Match, MentionIntent, Plan, Readiness, Review, Triage };

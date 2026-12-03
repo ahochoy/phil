@@ -37,6 +37,46 @@ export const Match = z.object({
 });
 export type Match = z.infer<typeof Match>;
 
+// Phil's plan for a build: what to do, how to know it is done, and how to install and check the repo.
+// A command is null when the manifest files don't say; `question` is set only when the ticket can't be
+// built without the user's answer.
+export const Plan = z.object({
+  task: z.string(),
+  acceptanceCriteria: z.array(z.string()).min(1).max(10),
+  installCommand: z.string().nullable(),
+  checkCommand: z.string().nullable(),
+  question: z.string().nullable(),
+});
+export type Plan = z.infer<typeof Plan>;
+
+// Phil's review of one coding round's diff and check result.
+export const Review = z.object({
+  verdict: z.enum(["approve", "revise", "ask"]),
+  feedback: z.string(),
+  concerns: z.array(z.string()).max(10),
+  question: z.string().nullable(),
+});
+export type Review = z.infer<typeof Review>;
+
+export const PlanReply = z
+  .object({
+    task: z.string().describe("The work for the coding agent, in a few sentences, in the ticket's terms."),
+    acceptanceCriteria: z.array(z.string()).describe("1 to 10 observable, testable criteria, most important first."),
+    installCommand: z.string().nullable().describe("The command that installs dependencies, from the repo's manifest files; null when unknown."),
+    checkCommand: z.string().nullable().describe("The command that runs the repo's tests or checks, from its manifest files; null when unknown."),
+    question: z.string().nullable().describe("One question for the user, only when the ticket can't be built without the answer; otherwise null."),
+  })
+  .describe("The plan for building the ticket.");
+
+export const ReviewReply = z
+  .object({
+    verdict: z.enum(["approve", "revise", "ask"]).describe("approve, revise or ask, as defined in the instructions."),
+    feedback: z.string().describe("Concrete feedback for the coding agent when revising; a short summary otherwise."),
+    concerns: z.array(z.string()).describe("Up to 10 short concerns, most important first. Empty when none."),
+    question: z.string().nullable().describe("One question for the user when the verdict is ask; otherwise null."),
+  })
+  .describe("The review of the coding agent's latest round.");
+
 // What the model is asked for. Same fields, described for the model, but without the list caps:
 // a fourth question or a sixth reason is cut off (the model is told to rank them) instead of
 // failing the whole answer and paying for a retry.
