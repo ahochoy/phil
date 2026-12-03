@@ -59,9 +59,12 @@ function makeFetch(reply: (f: Forwarded) => Response = () => new Response("upstr
 
 type Recorded = Parameters<OutboundCtx["recordAgentCall"]>[0];
 
+// The run agent's side of a model call, as the handler sees it: each reservation granted (with the
+// estimate it asked for), released, or settled by a recorded call.
 function makeCtx(overrides: Partial<OutboundCtx> = {}) {
   const recorded: Recorded[] = [];
   const pending: Promise<unknown>[] = [];
+  const reservations = { asked: [] as number[], released: [] as string[], recordedWith: [] as string[] };
   const ctx: OutboundCtx = {
     runId: "run-1",
     repo: "acme/widgets",
@@ -69,16 +72,24 @@ function makeCtx(overrides: Partial<OutboundCtx> = {}) {
     roundToken: ROUND,
     pushBranch: "phil/run-1",
     pushSha: "a".repeat(40),
-    budgetLeftUsd: async () => 1,
-    recordAgentCall: async (u) => {
+    buildModel: "m",
+    reserveModelCall: async (usd) => {
+      reservations.asked.push(usd);
+      return { ok: true, id: `r${reservations.asked.length}` };
+    },
+    releaseModelCall: async (id) => {
+      reservations.released.push(id);
+    },
+    recordAgentCall: async (u, reservation) => {
       recorded.push(u);
+      reservations.recordedWith.push(reservation);
     },
     waitUntil: (p) => {
       pending.push(p);
     },
     ...overrides,
   };
-  return { ctx, recorded, settle: () => Promise.all(pending) };
+  return { ctx, recorded, reservations, settle: () => Promise.all(pending) };
 }
 
 const basic = `Basic ${btoa(`x-access-token:${INSTALL_TOKEN}`)}`;
@@ -460,12 +471,91 @@ describe("handleOutbound: model calls", () => {
   });
 
   test("model call over budget 402 and not forwarded", async () => {
-    for (const left of [0, -0.5]) {
+    const { forwarded, impl } = makeFetch();
+    const { ctx, reservations } = makeCtx({ reserveModelCall: async () => ({ ok: false, reason: "budget" }) });
+    const response = await handleOutbound(modelRequest(chatUrl, { model: "m" }), ctx, fakeEnv(), impl);
+    expect(response.status).toBe(402);
+    expect(await response.json()).toEqual({ error: { message: "Budget reached" } });
+    expect(forwarded).toHaveLength(0);
+    expect(reservations.released).toEqual([]);
+  });
+
+  test("a model call while two are already in flight is 429 and not forwarded", async () => {
+    const { forwarded, impl } = makeFetch();
+    const { ctx } = makeCtx({ reserveModelCall: async () => ({ ok: false, reason: "busy" }) });
+    const response = await handleOutbound(modelRequest(chatUrl, { model: "m" }), ctx, fakeEnv(), impl);
+    expect(response.status).toBe(429);
+    expect((await response.json()) as unknown).toEqual({ error: { message: "Too many model calls at once: at most 2. Wait for one to finish." } });
+    expect(forwarded).toHaveLength(0);
+  });
+
+  test("a model other than the run's build model is refused before anything is reserved", async () => {
+    for (const model of ["openai/gpt-x", "M", "m "]) {
       const { forwarded, impl } = makeFetch();
-      const response = await handleOutbound(modelRequest(chatUrl, { model: "m" }), makeCtx({ budgetLeftUsd: async () => left }).ctx, fakeEnv(), impl);
-      expect(response.status).toBe(402);
-      expect(await response.json()).toEqual({ error: { message: "Budget reached" } });
+      const { ctx, reservations } = makeCtx({ buildModel: "m" });
+      const response = await handleOutbound(modelRequest(chatUrl, { model }), ctx, fakeEnv(), impl);
+      expect(response.status, model).toBe(400);
+      expect(await response.text()).toBe("this run's model calls must use model m\n");
       expect(forwarded).toHaveLength(0);
+      expect(reservations.asked).toEqual([]);
+    }
+  });
+
+  test("max_tokens is capped at 32,000 (set when missing) and OpenRouter's provider routing is removed", async () => {
+    const cases: [Record<string, unknown>, Record<string, unknown>][] = [
+      [{ max_tokens: 1_000_000 }, { max_tokens: 32_000 }],
+      [{ max_tokens: 100 }, { max_tokens: 100 }],
+      [{}, { max_tokens: 32_000 }],
+      [{ max_tokens: "lots" }, { max_tokens: 32_000 }],
+      [{ max_tokens: -5 }, { max_tokens: 32_000 }],
+      [{ max_completion_tokens: 900_000 }, { max_completion_tokens: 32_000 }],
+      [{ max_tokens: 64_000, max_completion_tokens: 500 }, { max_tokens: 32_000, max_completion_tokens: 500 }],
+    ];
+    for (const [given, expected] of cases) {
+      const { forwarded, impl } = makeFetch(() => Response.json({ usage: { prompt_tokens: 1, completion_tokens: 1, cost: 0.001 } }));
+      const request = modelRequest(chatUrl, { model: "m", provider: { order: ["cheap-host"], allow_fallbacks: true }, ...given });
+      await (await handleOutbound(request, makeCtx().ctx, fakeEnv(), impl)).text();
+      const sent = JSON.parse(forwarded[0].body) as Record<string, unknown>;
+      expect(sent.provider, JSON.stringify(given)).toBeUndefined();
+      expect({ max_tokens: sent.max_tokens, max_completion_tokens: sent.max_completion_tokens }, JSON.stringify(given)).toEqual({
+        max_tokens: undefined,
+        max_completion_tokens: undefined,
+        ...expected,
+      });
+    }
+  });
+
+  test("each call reserves the model's output price for the max_tokens cap; the reservation is settled by the recorded call", async () => {
+    const { impl } = makeFetch(() => Response.json({ usage: { prompt_tokens: 1, completion_tokens: 1, cost: 0.001 } }));
+    const known = makeCtx({ buildModel: "anthropic/claude-sonnet-5.5" });
+    await (await handleOutbound(modelRequest(chatUrl, { model: "anthropic/claude-sonnet-5.5" }), known.ctx, fakeEnv(), impl)).text();
+    await known.settle();
+    // 32,000 * 1e-5
+    expect(known.reservations.asked[0]).toBeCloseTo(0.32, 9);
+    expect(known.reservations.recordedWith).toEqual(["r1"]);
+    expect(known.reservations.released).toEqual([]);
+
+    // A model with no price: the conservative fallback, 32,000 * 75e-6.
+    const unknown = makeCtx({ buildModel: "someone/new-model" });
+    await (await handleOutbound(modelRequest(chatUrl, { model: "someone/new-model" }), unknown.ctx, fakeEnv(), impl)).text();
+    expect(unknown.reservations.asked[0]).toBeCloseTo(2.4, 9);
+  });
+
+  test("a call that fails or comes back with an error releases its reservation and records nothing", async () => {
+    const replies: (() => Response)[] = [
+      () => Response.json({ error: { message: "rate limited" } }, { status: 429 }),
+      () => {
+        throw new Error("network down");
+      },
+    ];
+    for (const reply of replies) {
+      const { impl } = makeFetch(reply);
+      const { ctx, recorded, reservations, settle } = makeCtx();
+      const response = await handleOutbound(modelRequest(chatUrl, { model: "m" }), ctx, fakeEnv(), impl);
+      expect(response.ok).toBe(false);
+      await settle();
+      expect(recorded).toEqual([]);
+      expect(reservations.released).toEqual(["r1"]);
     }
   });
 
@@ -476,7 +566,7 @@ describe("handleOutbound: model calls", () => {
       { model: "anthropic/claude-x", messages: [] },
       { Authorization: `Bearer ${ROUND}`, "x-api-key": ROUND, "cf-aig-custom-cost": "0", "cf-aig-metadata": "{}" },
     );
-    const response = await handleOutbound(request, makeCtx().ctx, fakeEnv(), impl);
+    const response = await handleOutbound(request, makeCtx({ buildModel: "anthropic/claude-x" }).ctx, fakeEnv(), impl);
     expect(response.status).toBe(200);
     const f = forwarded[0];
     expect(f.url).toBe("https://gateway.ai.cloudflare.com/v1/acct/gw/openrouter/v1/chat/completions");
@@ -485,7 +575,7 @@ describe("handleOutbound: model calls", () => {
     expect(JSON.parse(f.headers.get("cf-aig-metadata")!)).toEqual({ run: "run-1", from: "sandbox" });
     expect(f.headers.get("cf-aig-custom-cost")).toBeNull();
     expect(f.headers.get("x-api-key")).toBeNull();
-    expect(JSON.parse(f.body)).toEqual({ model: "anthropic/claude-x", messages: [], usage: { include: true } });
+    expect(JSON.parse(f.body)).toEqual({ model: "anthropic/claude-x", messages: [], usage: { include: true }, max_tokens: 32_000 });
   });
 
   test("streamed model call records usage from final chunk", async () => {
@@ -508,7 +598,7 @@ describe("handleOutbound: model calls", () => {
           { headers: { "content-type": "text/event-stream" } },
         ),
     );
-    const { ctx, recorded, settle } = makeCtx();
+    const { ctx, recorded, settle } = makeCtx({ buildModel: "openai/gpt-x" });
     const response = await handleOutbound(modelRequest(chatUrl, { model: "openai/gpt-x", stream: true }), ctx, fakeEnv(), impl);
     expect(await response.text()).toBe(sse);
     await settle();
@@ -526,7 +616,7 @@ describe("handleOutbound: model calls", () => {
       "event: message_stop\n" +
       'data: {"type":"message_stop"}\n\n';
     const { impl } = makeFetch(() => new Response(sse, { headers: { "content-type": "text/event-stream" } }));
-    const { ctx, recorded, settle } = makeCtx();
+    const { ctx, recorded, settle } = makeCtx({ buildModel: "anthropic/claude-x" });
     const response = await handleOutbound(modelRequest(messagesUrl, { model: "anthropic/claude-x", stream: true }), ctx, fakeEnv(), impl);
     expect(await response.text()).toBe(sse);
     await settle();
@@ -541,7 +631,7 @@ describe("handleOutbound: model calls", () => {
       usage: { prompt_tokens: 100, completion_tokens: 7, prompt_tokens_details: { cached_tokens: 60, cache_write_tokens: 10 }, cost: 0.0042 },
     };
     const { impl } = makeFetch(() => Response.json(body));
-    const { ctx, recorded, settle } = makeCtx();
+    const { ctx, recorded, settle } = makeCtx({ buildModel: "openai/gpt-x" });
     const response = await handleOutbound(modelRequest(chatUrl, { model: "openai/gpt-x" }), ctx, fakeEnv(), impl);
     expect(await response.json()).toEqual(body);
     await settle();
@@ -552,7 +642,7 @@ describe("handleOutbound: model calls", () => {
     const { impl } = makeFetch(() =>
       Response.json({ usage: { input_tokens: 1000, output_tokens: 100, cache_read_input_tokens: 2000, cache_creation_input_tokens: 400 } }),
     );
-    const { ctx, recorded, settle } = makeCtx();
+    const { ctx, recorded, settle } = makeCtx({ buildModel: "anthropic/claude-sonnet-5.5" });
     await (await handleOutbound(modelRequest(messagesUrl, { model: "anthropic/claude-sonnet-5.5" }), ctx, fakeEnv(), impl)).text();
     await settle();
     expect(recorded).toHaveLength(1);
@@ -566,7 +656,7 @@ describe("handleOutbound: model calls", () => {
     const { impl } = makeFetch(() =>
       Response.json({ usage: { prompt_tokens: 1_000_000, completion_tokens: 1_000_000, prompt_tokens_details: { cached_tokens: 0 } } }),
     );
-    const { ctx, recorded, settle } = makeCtx();
+    const { ctx, recorded, settle } = makeCtx({ buildModel: "someone/new-model" });
     await (await handleOutbound(modelRequest(chatUrl, { model: "someone/new-model" }), ctx, fakeEnv(), impl)).text();
     await settle();
     expect(recorded).toHaveLength(1);
@@ -593,7 +683,7 @@ describe("handleOutbound: model calls", () => {
     ];
     for (const reply of replies) {
       const { impl } = makeFetch(reply);
-      const { ctx, recorded, settle } = makeCtx();
+      const { ctx, recorded, settle } = makeCtx({ buildModel: "openai/gpt-x" });
       const response = await handleOutbound(modelRequest(chatUrl, { model: "openai/gpt-x", stream: true }), ctx, fakeEnv(), impl);
       await response.text().catch(() => {});
       await settle();
@@ -604,7 +694,7 @@ describe("handleOutbound: model calls", () => {
   test("prototype keys as model names are priced with the fallback, not NaN", async () => {
     for (const model of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
       const { impl } = makeFetch(() => Response.json({ usage: { prompt_tokens: 1_000_000, completion_tokens: 0 } }));
-      const { ctx, recorded, settle } = makeCtx();
+      const { ctx, recorded, settle } = makeCtx({ buildModel: model });
       await (await handleOutbound(modelRequest(chatUrl, { model }), ctx, fakeEnv(), impl)).text();
       await settle();
       expect(recorded, model).toHaveLength(1);
@@ -617,7 +707,7 @@ describe("handleOutbound: model calls", () => {
     // Raw JSON so 1e400 parses to Infinity.
     for (const cost of ["-1", '"0.5"', "null", '{"x":1}', '"NaN"', "1e400"]) {
       const { impl } = makeFetch(() => new Response(`{"usage":{"prompt_tokens":1000000,"completion_tokens":0,"cost":${cost}}}`));
-      const { ctx, recorded, settle } = makeCtx();
+      const { ctx, recorded, settle } = makeCtx({ buildModel: "someone/new-model" });
       await (await handleOutbound(modelRequest(chatUrl, { model: "someone/new-model" }), ctx, fakeEnv(), impl)).text();
       await settle();
       expect(recorded, cost).toHaveLength(1);
@@ -628,10 +718,11 @@ describe("handleOutbound: model calls", () => {
   test("OpenRouter routing fields are removed so the billed model is the recorded one", async () => {
     const { forwarded, impl } = makeFetch(() => Response.json({ usage: { prompt_tokens: 1, completion_tokens: 1, cost: 0.001 } }));
     const request = modelRequest(chatUrl, { model: "openai/gpt-x", models: ["anthropic/claude-opus-x"], route: "fallback", provider: { allow_fallbacks: true } });
-    await (await handleOutbound(request, makeCtx().ctx, fakeEnv(), impl)).text();
+    await (await handleOutbound(request, makeCtx({ buildModel: "openai/gpt-x" }).ctx, fakeEnv(), impl)).text();
     const sent = JSON.parse(forwarded[0].body);
     expect(sent.models).toBeUndefined();
     expect(sent.route).toBeUndefined();
+    expect(sent.provider).toBeUndefined();
     expect(sent.model).toBe("openai/gpt-x");
   });
 

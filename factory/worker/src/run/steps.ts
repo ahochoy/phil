@@ -39,6 +39,7 @@
 //   startedComment                    "Started building." was posted
 //   checkSkipped, check, feedback     install failure reason; the last check; review feedback for Pi
 //   roundToken, launchedRound, roundStartedAt, piPgid   the current round
+//   modelCalls                        Pi's model calls in flight and what each holds of the budget (run-agent.ts)
 //   roundBrief, relaunch              the round's notes and feedback; a round to run again (Relaunch)
 //   startCount, afterSetup            the sandbox's start count when last seen; where a re-setup goes
 //   snapshotRound, recovering         the round the snapshot holds; a recovery under way (recovery.ts)
@@ -645,6 +646,9 @@ async function readAsAgent(sandbox: SandboxClient, path: string): Promise<string
  */
 async function endRound(h: RunHost, sandbox: SandboxClient, round: number): Promise<void> {
   h.kv.delete("roundToken");
+  // With the token gone no call of this round settles anything but its own record: the next round
+  // starts with no reservation held.
+  h.kv.delete("modelCalls");
   const pgid = h.kv.get<number>("piPgid");
   if (pgid !== undefined) {
     await sh(sandbox, killGroup(pgid), { cwd: "/", timeoutS: 30 });

@@ -21,26 +21,26 @@ const STATE: RunOutboundState = {
   roundToken: "round-1",
   pushBranch: "phil/item-1",
   pushSha: "c".repeat(40),
+  buildModel: "test/pi-model",
   budgetLeftUsd: 4,
 };
 
 function stubAgent(overrides: Partial<RunAgentPort> = {}) {
-  const calls = { outboundContext: 0, budgetLeftUsd: 0, recorded: [] as AgentCallUsage[] };
-  let budget = 4;
-  const agent: RunAgentPort & { setBudget(n: number): void } = {
+  const calls = { outboundContext: 0, reserved: [] as number[], released: [] as string[], recorded: [] as [AgentCallUsage, string][] };
+  const agent: RunAgentPort = {
     async outboundContext() {
       calls.outboundContext++;
-      return { ...STATE, budgetLeftUsd: budget };
+      return STATE;
     },
-    async budgetLeftUsd() {
-      calls.budgetLeftUsd++;
-      return budget;
+    async reserveModelCall(usd) {
+      calls.reserved.push(usd);
+      return { ok: true, id: "res-1" };
     },
-    async recordAgentCall(u) {
-      calls.recorded.push(u);
+    async releaseModelCall(id) {
+      calls.released.push(id);
     },
-    setBudget(n) {
-      budget = n;
+    async recordAgentCall(u, reservation) {
+      calls.recorded.push([u, reservation]);
     },
     ...overrides,
   };
@@ -50,19 +50,27 @@ function stubAgent(overrides: Partial<RunAgentPort> = {}) {
 const USAGE: AgentCallUsage = { model: "m", inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0.01 };
 
 describe("SandboxOutbound context", () => {
-  test("builds the outbound context from the run agent, reading the budget fresh on every call", async () => {
+  test("builds the outbound context from the run agent, reserving and settling model calls through it", async () => {
     const { agent, calls } = stubAgent();
     const waited: Promise<unknown>[] = [];
     const ctx = await outboundContextFor("run-1", agent, (p) => waited.push(p));
 
-    expect(ctx).toMatchObject({ runId: "run-1", repo: "acme/widgets", registries: ["registry.npmjs.org"], roundToken: "round-1", pushBranch: "phil/item-1", pushSha: "c".repeat(40) });
-    expect(await ctx.budgetLeftUsd()).toBe(4);
-    agent.setBudget(1.5);
-    expect(await ctx.budgetLeftUsd()).toBe(1.5);
-    expect(calls.budgetLeftUsd).toBe(2);
+    expect(ctx).toMatchObject({
+      runId: "run-1",
+      repo: "acme/widgets",
+      registries: ["registry.npmjs.org"],
+      roundToken: "round-1",
+      pushBranch: "phil/item-1",
+      pushSha: "c".repeat(40),
+      buildModel: "test/pi-model",
+    });
+    expect(await ctx.reserveModelCall(0.32)).toEqual({ ok: true, id: "res-1" });
+    expect(calls.reserved).toEqual([0.32]);
+    await ctx.releaseModelCall("res-1");
+    expect(calls.released).toEqual(["res-1"]);
 
-    await ctx.recordAgentCall(USAGE);
-    expect(calls.recorded).toEqual([USAGE]);
+    await ctx.recordAgentCall(USAGE, "res-2");
+    expect(calls.recorded).toEqual([[USAGE, "res-2"]]);
     const p = Promise.resolve();
     ctx.waitUntil(p);
     expect(waited).toEqual([p]);
@@ -134,12 +142,13 @@ describe("RunAgent outbound state", () => {
         roundToken: null,
         pushBranch: null,
         pushSha: null,
+        buildModel: "anthropic/claude-sonnet-5.5",
         budgetLeftUsd: 5,
       });
       state.storage.kv.put("roundToken", "round-xyz");
       state.storage.kv.put("pushBranch", "phil/one");
       state.storage.kv.put("pushSha", "c".repeat(40));
-      await agent.recordAgentCall({ ...USAGE, costUsd: 1.25 });
+      await agent.recordAgentCall({ ...USAGE, costUsd: 1.25 }, "none");
       expect(await agent.outboundContext()).toMatchObject({ roundToken: "round-xyz", pushBranch: "phil/one", pushSha: "c".repeat(40), budgetLeftUsd: 3.75 });
       expect(await agent.budgetLeftUsd()).toBe(3.75);
 
@@ -152,6 +161,85 @@ describe("RunAgent outbound state", () => {
     const calls = await listModelCalls(db, item.id);
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({ step: "build", model: "m", costUsd: 1.25 });
+  });
+
+  // A started run agent with `budgetUsd`, its clock at `clock.t`.
+  async function startedAgent(budgetUsd: number) {
+    const project = await createProject(db, {
+      name: "Widgets",
+      sourceKind: "github",
+      sourceRef: `acme/${crypto.randomUUID()}`,
+      repo: "acme/widgets",
+      status: "active",
+      specMd: "",
+      contextMd: "",
+      policyMd: "",
+      settings: {},
+    });
+    const { item } = await upsertItem(db, project.id, {
+      kind: "github",
+      externalId: "1",
+      externalKey: "#1",
+      externalUrl: "https://github.com/acme/widgets/issues/1",
+      title: "One",
+    });
+    const run = await createRun(db, item, { attempt: 1, budgetUsd, branch: "phil/one" });
+    const stub = env.RUN_AGENT.getByName(run.id);
+    const clock = { t: Date.now() + 365 * 24 * 3600_000 };
+    await runInDurableObject(stub, (agent: RunAgent) => {
+      agent.hooks = { now: () => clock.t };
+    });
+    await stub.start(run.id);
+    return { stub, clock, run };
+  }
+
+  test("at most two model calls are in flight; a third is refused as busy until one settles", async () => {
+    const { stub } = await startedAgent(5);
+    await runInDurableObject(stub, async (agent: RunAgent) => {
+      const first = await agent.reserveModelCall(0.1);
+      const second = await agent.reserveModelCall(0.1);
+      expect(first.ok && second.ok).toBe(true);
+      expect(await agent.reserveModelCall(0.1)).toEqual({ ok: false, reason: "busy" });
+      // Settled by the call's recorded spend: room for one more.
+      await agent.recordAgentCall({ ...USAGE, costUsd: 0.05 }, (first as { id: string }).id);
+      const third = await agent.reserveModelCall(0.1);
+      expect(third.ok).toBe(true);
+      expect(await agent.reserveModelCall(0.1)).toEqual({ ok: false, reason: "busy" });
+      // Released by a call that failed.
+      await agent.releaseModelCall((second as { id: string }).id);
+      expect((await agent.reserveModelCall(0.1)).ok).toBe(true);
+    });
+  });
+
+  test("a reservation counts against the budget: a call that could take the run past it is refused", async () => {
+    const { stub } = await startedAgent(1);
+    await runInDurableObject(stub, async (agent: RunAgent) => {
+      const first = await agent.reserveModelCall(0.8);
+      expect(first.ok).toBe(true);
+      // $0 spent, $0.80 reserved, $1 budget: room for this one.
+      const second = await agent.reserveModelCall(0.8);
+      expect(second.ok).toBe(true);
+      await agent.releaseModelCall((second as { id: string }).id);
+      // The first call spent $0.50: $0.50 spent + nothing reserved leaves room...
+      await agent.recordAgentCall({ ...USAGE, costUsd: 0.5 }, (first as { id: string }).id);
+      const third = await agent.reserveModelCall(0.8);
+      expect(third.ok).toBe(true);
+      // ...but $0.50 spent + $0.80 reserved reaches the $1 budget: refused, and nothing is held for it.
+      expect(await agent.reserveModelCall(0.01)).toEqual({ ok: false, reason: "budget" });
+      await agent.releaseModelCall((third as { id: string }).id);
+      expect((await agent.reserveModelCall(0.01)).ok).toBe(true);
+    });
+  });
+
+  test("a reservation never settled (its call lost) expires after the call timeout", async () => {
+    const { stub, clock } = await startedAgent(5);
+    await runInDurableObject(stub, async (agent: RunAgent) => {
+      expect((await agent.reserveModelCall(0.1)).ok).toBe(true);
+      expect((await agent.reserveModelCall(0.1)).ok).toBe(true);
+      expect(await agent.reserveModelCall(0.1)).toEqual({ ok: false, reason: "busy" });
+      clock.t += 10 * 60_000 + 1;
+      expect((await agent.reserveModelCall(0.1)).ok).toBe(true);
+    });
   });
 
   test("an agent with no run refuses to build a context", async () => {

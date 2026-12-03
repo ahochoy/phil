@@ -1,13 +1,14 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { Env } from "../env";
-import { type AgentCallUsage, type OutboundCtx, handleOutbound } from "./outbound";
+import { type AgentCallUsage, type ModelCallReservation, type OutboundCtx, handleOutbound } from "./outbound";
 import type { RunOutboundState } from "./run-agent";
 
 /** The run agent as SandboxOutbound uses it (a Durable Object stub in production, a plain object in tests). */
 export type RunAgentPort = {
   outboundContext(): Promise<RunOutboundState>;
-  budgetLeftUsd(): Promise<number>;
-  recordAgentCall(u: AgentCallUsage): Promise<void>;
+  reserveModelCall(estimateUsd: number): Promise<ModelCallReservation>;
+  releaseModelCall(reservation: string): Promise<void>;
+  recordAgentCall(u: AgentCallUsage, reservation: string): Promise<void>;
 };
 
 const UNAVAILABLE = "outbound unavailable\n";
@@ -24,7 +25,7 @@ export class SandboxOutbound extends WorkerEntrypoint<Env, { runId: string }> {
   }
 }
 
-/** The OutboundCtx for one request. The budget is read from the run agent afresh on every check. */
+/** The OutboundCtx for one request. Budget and in-flight checks go to the run agent at the moment of each call. */
 export async function outboundContextFor(runId: string, agent: RunAgentPort, waitUntil: (p: Promise<unknown>) => void): Promise<OutboundCtx> {
   const state = await agent.outboundContext();
   return {
@@ -34,8 +35,10 @@ export async function outboundContextFor(runId: string, agent: RunAgentPort, wai
     roundToken: state.roundToken,
     pushBranch: state.pushBranch,
     pushSha: state.pushSha,
-    budgetLeftUsd: () => agent.budgetLeftUsd(),
-    recordAgentCall: (u) => agent.recordAgentCall(u),
+    buildModel: state.buildModel,
+    reserveModelCall: (usd) => agent.reserveModelCall(usd),
+    releaseModelCall: (id) => agent.releaseModelCall(id),
+    recordAgentCall: (u, reservation) => agent.recordAgentCall(u, reservation),
     waitUntil,
   };
 }

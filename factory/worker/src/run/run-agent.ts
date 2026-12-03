@@ -32,7 +32,8 @@
 // (pr_open if its PR is open) straight away, with no retry.
 //
 // It also answers what the sandbox's outbound handler needs: the repo, the registries, the current round
-// token and push branch, the budget left, and recording a model call Pi made.
+// token and push branch, the build model, holding room in the budget for a model call Pi makes (at most
+// MAX_MODEL_CALLS_IN_FLIGHT at once, kv modelCalls), and recording that call when it ends.
 import { DurableObject } from "cloudflare:workers";
 import {
   type Item,
@@ -51,13 +52,13 @@ import { type SqlDb, d1Sql } from "../db/sql";
 import type { Env } from "../env";
 import * as judgeModule from "../judge/judge";
 import { BudgetReachedError, JudgeError, type Note, type RunJudgeDeps } from "../judge/judge";
-import { describeError } from "../model/client";
+import { describeError, modelFor } from "../model/client";
 import { adapterFor } from "../project-agent";
 import type { TicketAdapter } from "../tickets/types";
 import { SWEEP_COMMAND, killGroup } from "./commands";
 import { ACCEPTED, type RunReply, STOP_OUTCOMES, type StopReason, TERMINAL_STATUSES, refused } from "./contract";
 import { type PrClient, githubPrClient } from "./github-pr";
-import type { AgentCallUsage } from "./outbound";
+import { type AgentCallUsage, MAX_MODEL_CALLS_IN_FLIGHT, type ModelCallReservation } from "./outbound";
 import { recoverLostSandbox } from "./recovery";
 import { type SandboxClient, sandboxFor } from "./sandbox";
 import { type JudgeFns, type Pause, type RunHost, RunFailure, type Step, type StepCtx, STAGE_NAMES, budgetQuestion, comment, ended, feed, runStep } from "./steps";
@@ -83,8 +84,17 @@ export type RunOutboundState = {
   pushBranch: string | null;
   /** The one commit the push may create pushBranch at. */
   pushSha: string | null;
+  /** The only model the sandbox's model calls may name. */
+  buildModel: string;
   budgetLeftUsd: number;
 };
+
+/** A model call the outbound handler let through and hasn't settled: what it may cost, until when it is held. */
+type InFlightCall = { usd: number; expiresAt: number };
+
+// A reservation not settled by then is let go (the call's outbound request was lost): longer than any
+// one model call takes.
+const MODEL_CALL_HOLD_MS = 10 * 60_000;
 
 /** How a run ended, recorded before finish applies it. `item` is the item's state for a stop by the user. */
 type Ending = { status: Run["status"]; outcome: string; endedAt: number; stageTimes?: Run["stageTimes"]; item?: "stopped" };
@@ -279,6 +289,7 @@ export class RunAgent extends DurableObject<Env> {
       roundToken: live ? (this.kv.get<string>("roundToken") ?? null) : null,
       pushBranch: live ? (this.kv.get<string>("pushBranch") ?? null) : null,
       pushSha: live ? (this.kv.get<string>("pushSha") ?? null) : null,
+      buildModel: modelFor("build", project.settings),
       budgetLeftUsd: run.budgetUsd - run.spentUsd,
     };
   }
@@ -289,9 +300,54 @@ export class RunAgent extends DurableObject<Env> {
     return run.budgetUsd - run.spentUsd;
   }
 
-  async recordAgentCall(u: AgentCallUsage): Promise<void> {
+  /**
+   * Holds `estimateUsd` for one of the sandbox's model calls. Refused as busy with
+   * MAX_MODEL_CALLS_IN_FLIGHT already held, and for the budget when what is spent plus what is held
+   * reaches it. The slot is taken before anything is awaited, so concurrent calls can't both see room
+   * for one; a reservation never settled lets go after MODEL_CALL_HOLD_MS.
+   */
+  async reserveModelCall(estimateUsd: number): Promise<ModelCallReservation> {
+    const now = this.now();
+    const held = Object.fromEntries(Object.entries(this.kv.get<Record<string, InFlightCall>>("modelCalls") ?? {}).filter(([, c]) => c.expiresAt > now));
+    if (Object.keys(held).length >= MAX_MODEL_CALLS_IN_FLIGHT) {
+      this.kv.put("modelCalls", held);
+      return { ok: false, reason: "busy" };
+    }
+    const reserved = Object.values(held).reduce((sum, c) => sum + c.usd, 0);
+    const id = crypto.randomUUID();
+    const usd = Number.isFinite(estimateUsd) && estimateUsd >= 0 ? estimateUsd : 0;
+    this.kv.put("modelCalls", { ...held, [id]: { usd, expiresAt: now + MODEL_CALL_HOLD_MS } satisfies InFlightCall });
+    let run: Run;
+    try {
+      run = await this.run();
+    } catch (err) {
+      this.releaseHeld(id);
+      throw err;
+    }
+    if (run.spentUsd + reserved >= run.budgetUsd) {
+      this.releaseHeld(id);
+      return { ok: false, reason: "budget" };
+    }
+    return { ok: true, id };
+  }
+
+  /** Lets go of a model call's reservation (its call failed: nothing to record). */
+  async releaseModelCall(reservation: string): Promise<void> {
+    this.releaseHeld(reservation);
+  }
+
+  /** Records a model call the sandbox made, then lets go of its reservation. */
+  async recordAgentCall(u: AgentCallUsage, reservation: string): Promise<void> {
     const run = await this.run();
     await recordModelCall(this.db, { runId: run.id, itemId: run.itemId, step: "build", ...u });
+    this.releaseHeld(reservation);
+  }
+
+  private releaseHeld(id: string): void {
+    const held = { ...this.kv.get<Record<string, InFlightCall>>("modelCalls") };
+    if (!(id in held)) return;
+    delete held[id];
+    this.kv.put("modelCalls", held);
   }
 
   // ---------- Stepping ----------

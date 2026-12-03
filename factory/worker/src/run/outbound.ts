@@ -9,6 +9,11 @@ import { installationToken } from "../tickets/github";
  * model calls are forwarded with the real key only for the current round's token and only while the
  * run has budget. Everything else is refused. No secret ever goes back to the container, in a header
  * or in an error body.
+ *
+ * Model calls are bounded so the spend can't run far past the budget: only the run's build model,
+ * max_tokens capped (MAX_OUTPUT_TOKENS), no OpenRouter routing, at most MAX_MODEL_CALLS_IN_FLIGHT at
+ * once, and each call reserves its worst-case output cost with the run agent before it goes out, so
+ * spend plus reservations at or over the budget refuses the next call.
  */
 export type OutboundCtx = {
   runId: string;
@@ -22,10 +27,24 @@ export type OutboundCtx = {
   pushBranch: string | null;
   // The one commit that branch may be created at (the reviewed commit); null forbids pushing.
   pushSha: string | null;
-  budgetLeftUsd: () => Promise<number>;
-  recordAgentCall: (u: AgentCallUsage) => Promise<void>;
+  // The run's build model: the only model a call may name.
+  buildModel: string;
+  // Holds `estimateUsd` for one call against the run's budget; refused when too many calls are in
+  // flight or spend plus what is already held reaches the budget.
+  reserveModelCall: (estimateUsd: number) => Promise<ModelCallReservation>;
+  // Lets go of a reservation whose call failed (nothing to record).
+  releaseModelCall: (reservation: string) => Promise<void>;
+  // Records a call's spend and lets go of its reservation.
+  recordAgentCall: (u: AgentCallUsage, reservation: string) => Promise<void>;
   waitUntil: (p: Promise<unknown>) => void;
 };
+
+export type ModelCallReservation = { ok: true; id: string } | { ok: false; reason: "busy" | "budget" };
+
+// A model call's max_tokens (and max_completion_tokens) is clamped to this, and set to it when missing.
+export const MAX_OUTPUT_TOKENS = 32_000;
+// Model calls one run may have in flight at once.
+export const MAX_MODEL_CALLS_IN_FLIGHT = 2;
 
 export type AgentCallUsage = {
   model: string;
@@ -268,9 +287,6 @@ async function modelCall(request: Request, url: URL, ctx: OutboundCtx, env: Env,
     console.log({ event: "sandbox.model.denied", run: ctx.runId, reason: "no round token" });
     return text("no model access outside a round\n", 401);
   }
-  if ((await ctx.budgetLeftUsd()) <= 0) {
-    return Response.json({ error: { message: "Budget reached" } }, { status: 402 });
-  }
 
   let body: Record<string, unknown>;
   try {
@@ -281,11 +297,24 @@ async function modelCall(request: Request, url: URL, ctx: OutboundCtx, env: Env,
     return text("model request body must be a JSON object\n", 400);
   }
   if (typeof body.model !== "string" || body.model === "") return text("model request needs a model\n", 400);
+  // Only the run's build model: another could cost many times more than the budget allows for.
+  if (body.model !== ctx.buildModel) return text(`this run's model calls must use model ${ctx.buildModel}\n`, 400);
   const model = body.model;
-  // OpenRouter routing fields could bill a model other than the one recorded; only `model` is used.
+  // OpenRouter routing fields could bill a model (or a provider) other than the one recorded.
   delete body.models;
   delete body.route;
+  delete body.provider;
   body.usage = { include: true };
+  capOutputTokens(body);
+
+  const reservation = await ctx.reserveModelCall(reservationUsd(model));
+  if (!reservation.ok) {
+    if (reservation.reason === "busy") {
+      return Response.json({ error: { message: `Too many model calls at once: at most ${MAX_MODEL_CALLS_IN_FLIGHT}. Wait for one to finish.` } }, { status: 429 });
+    }
+    return Response.json({ error: { message: "Budget reached" } }, { status: 402 });
+  }
+  const release = () => ctx.releaseModelCall(reservation.id).catch((cause) => console.error({ event: "sandbox.model.release_failed", run: ctx.runId, error: errorName(cause) }));
 
   const headers = withoutCredentials(request.headers);
   // (withoutCredentials also drops cf-*: gateway controls such as cf-aig-custom-cost belong to the Worker alone.)
@@ -302,19 +331,46 @@ async function modelCall(request: Request, url: URL, ctx: OutboundCtx, env: Env,
     response = await fetchImpl(new Request(target, { method: "POST", headers, body: JSON.stringify(body), redirect: "manual" }));
   } catch (cause) {
     console.error({ event: "sandbox.model.failed", run: ctx.runId, error: errorName(cause) });
+    ctx.waitUntil(release());
     return text("model call failed\n", 502);
   }
-  if (!response.ok) return response;
+  if (!response.ok) {
+    ctx.waitUntil(release());
+    return response;
+  }
   if (!response.body) {
-    ctx.waitUntil(record(ctx, model, null));
+    ctx.waitUntil(record(ctx, model, null, reservation.id));
     return response;
   }
 
   // One branch goes to the client untouched; the other is scanned for usage after the fact.
   const [toClient, toScan] = response.body.tee();
   const isStream = (response.headers.get("content-type") ?? "").includes("text/event-stream");
-  ctx.waitUntil((isStream ? usageFromStream(toScan) : usageFromJson(toScan)).then((tally) => record(ctx, model, tally)));
+  ctx.waitUntil((isStream ? usageFromStream(toScan) : usageFromJson(toScan)).then((tally) => record(ctx, model, tally, reservation.id)));
   return new Response(toClient, response);
+}
+
+/** Clamps max_tokens and max_completion_tokens to MAX_OUTPUT_TOKENS; sets max_tokens when neither is a usable number. */
+function capOutputTokens(body: Record<string, unknown>): void {
+  const usable = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 1;
+  let capped = false;
+  for (const field of ["max_tokens", "max_completion_tokens"]) {
+    if (!(field in body)) continue;
+    const value = body[field];
+    if (usable(value)) {
+      body[field] = Math.min(Math.floor(value), MAX_OUTPUT_TOKENS);
+      capped = true;
+    } else {
+      delete body[field];
+    }
+  }
+  if (!capped) body.max_tokens = MAX_OUTPUT_TOKENS;
+}
+
+/** What one call may cost at most in output: the model's output price (or the fallback) times the cap. */
+function reservationUsd(model: string): number {
+  const price = Object.hasOwn(PRICES, model) ? PRICES[model] : FALLBACK_PRICE;
+  return MAX_OUTPUT_TOKENS * price.out;
 }
 
 // Charged for an ok model response that reported no usage at all, so the budget never fails open.
@@ -324,7 +380,7 @@ const FALLBACK_PRICE = { in: 15e-6, out: 75e-6, cacheRead: 1.5e-6, cacheWrite: 1
 
 const validCost = (cost: number): boolean => Number.isFinite(cost) && cost >= 0;
 
-async function record(ctx: OutboundCtx, model: string, tally: Tally | null): Promise<void> {
+async function record(ctx: OutboundCtx, model: string, tally: Tally | null, reservation: string): Promise<void> {
   try {
     const noTokens = { model, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
     const flat = (): AgentCallUsage => {
@@ -347,8 +403,9 @@ async function record(ctx: OutboundCtx, model: string, tally: Tally | null): Pro
       }
       usage = validCost(costUsd) ? { model, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, costUsd } : flat();
     }
-    await ctx.recordAgentCall(usage);
+    await ctx.recordAgentCall(usage, reservation);
   } catch (cause) {
+    // The reservation stays until it expires: the budget errs on the side of refusing.
     console.error({ event: "sandbox.model.usage_failed", run: ctx.runId, error: errorName(cause) });
   }
 }
