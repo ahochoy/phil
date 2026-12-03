@@ -306,7 +306,7 @@ function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { on
       let candidates: Ticket[];
       try {
         const [found, recent] = await Promise.all([
-          adapter.searchTickets(goal.title, { open: true, limit: SEARCH_LIMIT }),
+          adapter.searchTickets(goal.title, { limit: SEARCH_LIMIT }),
           adapter.recentOpenTickets(RECENT_TICKETS),
         ]);
         // Search results first, then the recent tickets they don't already include.

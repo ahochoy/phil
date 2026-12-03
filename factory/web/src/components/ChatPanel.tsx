@@ -9,19 +9,27 @@ type ConfirmCard = {
   draft: { title: string; body: string };
 };
 type Filed = { id: string; externalKey: string; url: string };
-// Mirrors the worker's ChangeRow/ChangesCard (worker/src/chat/changes.ts). Rows carry the ticket key but no URL.
+// Mirrors the worker's ChangeRow/ChangesCard (worker/src/chat/changes.ts). Rows from before the worker
+// kept the ticket's url have none.
 type ChangeRow = {
   id: string;
   externalKey: string;
+  url?: string | null;
   title: string;
   field: string;
   from: string | null;
   to: string;
-  status: "pending" | "applied" | "failed" | "cancelled";
+  status: "pending" | "applying" | "applied" | "failed" | "cancelled";
   error: string | null;
 };
 type ChangesCard = { mode: "pending" | "done"; rows: ChangeRow[] };
-const changeBadgeColours: Record<ChangeRow["status"], string> = { pending: "yellow", applied: "green", failed: "red", cancelled: "gray" };
+const changeBadgeColours: Record<ChangeRow["status"], string> = {
+  pending: "yellow",
+  applying: "blue",
+  applied: "green",
+  failed: "red",
+  cancelled: "gray",
+};
 
 // A done card with nothing on it has nothing to show.
 function visibleChanges(card: ChangesCard | null | undefined): ChangesCard | null {
@@ -289,8 +297,8 @@ export function ChatPanel({ projectId }: { projectId: string }) {
               {changes.rows.map((row) => (
                 <Stack key={row.id} gap={2}>
                   <Group gap="xs">
-                    {/* Rows carry no URL, so TicketLink falls back to the key as plain text. */}
-                    <TicketLink url="" label={row.externalKey} />
+                    {/* A row without a url (an old one) shows the key as plain text. */}
+                    <TicketLink url={row.url ?? ""} label={row.externalKey} />
                     <Text fw={600}>{row.title}</Text>
                     <Badge color={changeBadgeColours[row.status]}>{row.status}</Badge>
                   </Group>

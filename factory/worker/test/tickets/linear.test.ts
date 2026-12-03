@@ -402,7 +402,7 @@ describe("linearAdapter", () => {
 
   test("searchTickets sends searchIssues filtered to the project and open states, with the term as a variable", async () => {
     const { calls, impl } = makeFetch(() => ({ data: { searchIssues: { nodes: [issueNode(1)] } } }));
-    const tickets = await adapterFor(impl).searchTickets('login") { id } evil: issues(', { open: true, limit: 5 });
+    const tickets = await adapterFor(impl).searchTickets('login") { id } evil: issues(', { limit: 5 });
     const call = gqlCalls(calls)[0];
     expect(call.json!.query).toContain("searchIssues");
     expect(call.json!.query).not.toContain("evil");
@@ -594,13 +594,20 @@ describe("linearAdapter", () => {
         },
       },
     }));
-    const tickets = await adapterFor(impl).searchTickets("x", { open: true, limit: 5 });
+    const tickets = await adapterFor(impl).searchTickets("x", { limit: 5 });
     expect(tickets.map((t) => t.author)).toEqual(["Ada Lovelace", "ada", "unknown"]);
+  });
+
+  test("searchTickets with includeClosed drops the closed-state exclusion and keeps the scope", async () => {
+    const { calls, impl } = makeFetch(() => ({ data: { searchIssues: { nodes: [issueNode(1, { state: { name: "Done", type: "completed" } })] } } }));
+    const tickets = await adapterFor(impl).searchTickets("x", { limit: 5, includeClosed: true });
+    expect(gqlCalls(calls)[0].json!.variables.filter).toEqual({ team: { id: { eq: TEAM } }, project: { id: { eq: PROJECT } } });
+    expect(tickets.map((t) => [t.externalKey, t.state])).toEqual([["ENG-1", "closed"]]);
   });
 
   test("searchTickets with only a team omits the project filter", async () => {
     const { calls, impl } = makeFetch(() => ({ data: { searchIssues: { nodes: [] } } }));
-    await adapterFor(impl, { teamId: TEAM }).searchTickets("x", { open: true, limit: 3 });
+    await adapterFor(impl, { teamId: TEAM }).searchTickets("x", { limit: 3 });
     expect(gqlCalls(calls)[0].json!.variables.filter).toEqual({ team: { id: { eq: TEAM } }, state: { type: { nin: ["completed", "canceled"] } } });
   });
 
@@ -613,7 +620,7 @@ describe("linearAdapter", () => {
     ];
     const { impl } = makeFetch((c) => (c.json!.query.includes("searchIssues") ? { data: { searchIssues: { nodes } } } : { data: { issues: { nodes } } }));
     const adapter = adapterFor(impl);
-    expect((await adapter.searchTickets("x", { open: true, limit: 10 })).map((t) => t.externalKey)).toEqual(["ENG-1"]);
+    expect((await adapter.searchTickets("x", { limit: 10 })).map((t) => t.externalKey)).toEqual(["ENG-1"]);
     expect((await adapter.recentOpenTickets(10)).map((t) => t.externalKey)).toEqual(["ENG-1"]);
   });
 

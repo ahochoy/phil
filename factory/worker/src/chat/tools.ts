@@ -102,14 +102,17 @@ function surface(ctx: ToolContext, tickets: Ticket[]): void {
   }
 }
 
-/** `KEY · title · priority High · status Backlog · …`, leaving out the empty fields. */
-function ticketLine(ticket: Ticket): string {
+/**
+ * `KEY · title · priority High · status Backlog · …`, leaving out the empty fields. A closed ticket says
+ * so; an open one says so too with `showOpen`, for lists that mix the two.
+ */
+function ticketLine(ticket: Ticket, showOpen = false): string {
   const p = ticket.planning;
   const parts = [ticket.externalKey, ticket.title];
   if (p.priority) parts.push(`priority ${PRIORITY_LABELS[p.priority]}`);
   if (p.status) parts.push(`status ${p.status}`);
   if (p.estimate !== null) parts.push(`estimate ${p.estimate}`);
-  if (ticket.state === "closed") parts.push("closed");
+  if (ticket.state === "closed" || showOpen) parts.push(ticket.state);
   if (p.project) parts.push(`project ${p.project.name}`);
   if (p.milestone) parts.push(`milestone ${p.milestone.name}`);
   if (p.cycle) parts.push(`cycle ${p.cycle.number}`);
@@ -118,8 +121,8 @@ function ticketLine(ticket: Ticket): string {
   return parts.join(" · ");
 }
 
-function ticketList(tickets: Ticket[], empty: string): string {
-  return tickets.length ? tickets.map(ticketLine).join("\n") : empty;
+function ticketList(tickets: Ticket[], empty: string, showOpen = false): string {
+  return tickets.length ? tickets.map((ticket) => ticketLine(ticket, showOpen)).join("\n") : empty;
 }
 
 const noTicket = (key: string) => `There's no ticket ${key} in this project.`;
@@ -236,7 +239,7 @@ async function updateProposals(ctx: ToolContext, ticket: Ticket, args: UpdateArg
   const add = (field: string, from: string, to: string, changes: TicketChanges) => {
     if (from === to) return;
     out.push({
-      row: { kind: "update", externalId: ticket.externalId, externalKey: ticket.externalKey, title: ticket.title, field, from, to },
+      row: { kind: "update", externalId: ticket.externalId, externalKey: ticket.externalKey, url: ticket.url, title: ticket.title, field, from, to },
       changes,
     });
   };
@@ -354,15 +357,16 @@ export function chatTools(ctx: ToolContext): ChatTool[] {
     description: "Search this project's tickets by text. Returns one line per ticket with its planning fields.",
     schema: z.object({
       query: z.string().min(1),
-      includeClosed: z.boolean().optional().describe("Also search closed tickets"),
+      includeClosed: z.boolean().optional().describe("Also search closed tickets (each line then says open or closed)"),
     }),
     status: (args: { query: string }) => `Searching tickets for "${args.query}"…`,
     async run(args: { query: string; includeClosed?: boolean }) {
-      const tickets = await adapter.searchTickets(args.query, { open: true, limit: SEARCH_LIMIT });
+      const includeClosed = args.includeClosed === true;
+      const tickets = await adapter.searchTickets(args.query, { limit: SEARCH_LIMIT, includeClosed });
+      // Closed ones are surfaced too: update_ticket may change them, and pick_up refuses them itself.
       surface(ctx, tickets);
-      const list = ticketList(tickets, "No matching tickets.");
-      // The adapters search open tickets only, so say so rather than pass these off as everything.
-      return args.includeClosed ? `Only open tickets can be searched; closed ones aren't included.\n${list}` : list;
+      // With closed tickets in the list, every line says open or closed.
+      return ticketList(tickets, "No matching tickets.", includeClosed);
     },
   };
 
@@ -471,6 +475,7 @@ export function chatTools(ctx: ToolContext): ChatTool[] {
             kind: "pick_up",
             externalId: ticket.externalId,
             externalKey: ticket.externalKey,
+            url: ticket.url,
             title: ticket.title,
             field: "pick up",
             from: item?.state ?? "not queued",

@@ -388,7 +388,7 @@ export function githubAdapter(env: Env, repo: string, fetchImpl: typeof fetch = 
     },
 
     async searchTickets(text, opts) {
-      const q = encodeURIComponent(`${sanitizeSearchText(text)} repo:${repo} is:issue is:open`);
+      const q = encodeURIComponent(`${sanitizeSearchText(text)} repo:${repo} is:issue${opts.includeClosed ? "" : " is:open"}`);
       const result = (await (await expectOk(await api(`/search/issues?q=${q}&per_page=${opts.limit}`), "search issues")).json()) as { items: GhIssueFull[] };
       return withoutPullRequests(result.items);
     },

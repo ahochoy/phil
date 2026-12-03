@@ -29,11 +29,18 @@ const row = (n: number, field: string, to: string) => ({
   kind: "update" as const,
   externalId: `issue-${n}`,
   externalKey: `HHA-${n}`,
+  url: `https://linear.app/acme/issue/HHA-${n}`,
   title: `Ticket ${n}`,
   field,
   from: null,
   to,
 });
+
+const STALE_MS = 6 * 60_000;
+const INTERRUPTED = "Interrupted before it finished; tap Apply to retry";
+// Leaves a row as a crash between the claim and the write would: applying, claimed `ago` ms back.
+const markApplying = (id: string, ago: number) =>
+  db.run("UPDATE chat_changes SET status = 'applying', claimed_at = ? WHERE id = ?", [Date.now() - ago, id]);
 
 const pickUp: PickUp = async () => ({ started: true, state: "triaging" });
 
@@ -177,6 +184,97 @@ test("a Cancel that lands before the claim means no write", async () => {
   const after = await applyRows({ db: racing, adapter, pickUp, chatId, projectId: project.id, sourceKind: "linear" }, rows);
   expect(after.map((r) => r.status)).toEqual(["cancelled"]);
   expect(adapter.updates).toEqual([]);
+});
+
+test("a row keeps the ticket's url from when it was proposed", async () => {
+  const chatId = crypto.randomUUID();
+  const [proposed] = await proposeChanges(db, chatId, [row(1, "priority", "Urgent")], [{ priority: 1 }]);
+  expect(proposed.url).toBe("https://linear.app/acme/issue/HHA-1");
+  expect((await changesThisChat(db, chatId)).map((r) => r.url)).toEqual(["https://linear.app/acme/issue/HHA-1"]);
+  expect((await pendingChanges(db, chatId)).map((r) => r.url)).toEqual(["https://linear.app/acme/issue/HHA-1"]);
+});
+
+test("Apply applies 150 waiting rows in one call", async () => {
+  const chatId = crypto.randomUUID();
+  const adapter = new FakeTicketAdapter();
+  const ns = Array.from({ length: 150 }, (_, i) => i + 1);
+  adapter.tickets = ns.map((n) => linearTicket(n));
+  const rows = await proposeChanges(
+    db,
+    chatId,
+    ns.map((n) => row(n, "priority", "Urgent")),
+    ns.map(() => ({ priority: 1 })),
+  );
+  const after = await applyRows({ db, adapter, pickUp, chatId, projectId: project.id, sourceKind: "linear" }, rows);
+  expect(after.map((r) => r.externalKey)).toEqual(ns.map((n) => `HHA-${n}`));
+  expect(after.every((r) => r.status === "applied")).toBe(true);
+  expect(adapter.updates).toHaveLength(150);
+  expect(await pendingChanges(db, chatId)).toEqual([]);
+});
+
+test("the claim marks a row applying until the write is done, then applied", async () => {
+  const chatId = crypto.randomUUID();
+  const adapter = new FakeTicketAdapter();
+  adapter.tickets = [linearTicket(1)];
+  const rows = await proposeChanges(db, chatId, [row(1, "priority", "Urgent")], [{ priority: 1 }]);
+  const during: { status: string; claimed_at: number | null; applied_at: number | null }[] = [];
+  const realUpdate = adapter.updateTicket.bind(adapter);
+  adapter.updateTicket = async (externalId, changes) => {
+    during.push((await db.first("SELECT status, claimed_at, applied_at FROM chat_changes WHERE id = ?", [rows[0].id]))!);
+    return realUpdate(externalId, changes);
+  };
+  await applyRows({ db, adapter, pickUp, chatId, projectId: project.id, sourceKind: "linear" }, rows);
+  expect(during).toEqual([{ status: "applying", claimed_at: expect.any(Number), applied_at: null }]);
+  const after = await db.first<{ status: string; applied_at: number | null }>("SELECT status, applied_at FROM chat_changes WHERE id = ?", [rows[0].id]);
+  expect(after).toEqual({ status: "applied", applied_at: expect.any(Number) });
+});
+
+test("a row claimed moments ago is not claimed again and doesn't wait for Apply", async () => {
+  const chatId = crypto.randomUUID();
+  const adapter = new FakeTicketAdapter();
+  adapter.tickets = [linearTicket(1)];
+  const rows = await proposeChanges(db, chatId, [row(1, "priority", "Urgent")], [{ priority: 1 }]);
+  await markApplying(rows[0].id, 1000);
+
+  const after = await applyRows({ db, adapter, pickUp, chatId, projectId: project.id, sourceKind: "linear" }, rows);
+  expect(after.map((r) => r.status)).toEqual(["applying"]);
+  expect(adapter.updates).toEqual([]);
+  expect(await pendingChanges(db, chatId)).toEqual([]);
+  await cancelRows(db, chatId, [rows[0].id]);
+  expect((await changesThisChat(db, chatId)).map((r) => r.status)).toEqual(["applying"]);
+});
+
+test("a row left applying for 5 minutes waits as interrupted, and Apply claims and applies it", async () => {
+  const chatId = crypto.randomUUID();
+  const adapter = new FakeTicketAdapter();
+  adapter.tickets = [linearTicket(1)];
+  const rows = await proposeChanges(db, chatId, [row(1, "priority", "Urgent")], [{ priority: 1 }]);
+  await markApplying(rows[0].id, STALE_MS);
+
+  const waiting = await pendingChanges(db, chatId);
+  expect(waiting.map((r) => [r.externalKey, r.status, r.error])).toEqual([["HHA-1", "failed", INTERRUPTED]]);
+  const card = await changesCard(db, chatId, []);
+  expect(card.mode).toBe("pending");
+  expect(card.rows.map((r) => [r.status, r.error])).toEqual([["failed", INTERRUPTED]]);
+
+  const after = await applyRows({ db, adapter, pickUp, chatId, projectId: project.id, sourceKind: "linear" }, waiting);
+  expect(after.map((r) => [r.status, r.error])).toEqual([["applied", null]]);
+  expect(adapter.updates).toEqual([{ externalId: "issue-1", changes: { priority: 1 } }]);
+  expect(await pendingChanges(db, chatId)).toEqual([]);
+});
+
+test("an interrupted row can be cancelled or replaced by a new proposal", async () => {
+  const chatId = crypto.randomUUID();
+  const [one, two] = await proposeChanges(db, chatId, [row(1, "priority", "Urgent"), row(2, "priority", "High")], [{ priority: 1 }, { priority: 2 }]);
+  await markApplying(one.id, STALE_MS);
+  await markApplying(two.id, STALE_MS);
+  await cancelRows(db, chatId, [one.id]);
+  await proposeChanges(db, chatId, [row(2, "priority", "Low")], [{ priority: 4 }]);
+  expect((await changesThisChat(db, chatId)).map((r) => [r.externalKey, r.to, r.status])).toEqual([
+    ["HHA-1", "Urgent", "cancelled"],
+    ["HHA-2", "High", "cancelled"],
+    ["HHA-2", "Low", "pending"],
+  ]);
 });
 
 test("rows from another chat are not applied", async () => {

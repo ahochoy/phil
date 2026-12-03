@@ -437,6 +437,12 @@ export function linearAdapter(
     ...extra,
   });
 
+  // The scope without the closed-state exclusion, for a search that asks for closed tickets too.
+  const anyStateFilter = () => {
+    const { state: _open, ...scope } = scopeFilter();
+    return scope;
+  };
+
   /** The token is workspace-wide, so every write first confirms the issue belongs to this team/project. */
   async function assertInScope(externalId: string): Promise<void> {
     const data = await gql<{ issue: GqlIssue | null }>(
@@ -620,7 +626,7 @@ export function linearAdapter(
     async searchTickets(text, opts) {
       const data = await gql<{ searchIssues: { nodes: GqlIssue[] } }>(
         `query($term: String!, $first: Int!, $filter: IssueFilter) { searchIssues(term: $term, first: $first, filter: $filter) { nodes { ${ISSUE_FIELDS} } } }`,
-        { term: text, first: opts.limit, filter: scopeFilter() },
+        { term: text, first: opts.limit, filter: opts.includeClosed ? anyStateFilter() : scopeFilter() },
         "search issues",
       );
       return data.searchIssues.nodes.filter(inScope).map(toTicket);

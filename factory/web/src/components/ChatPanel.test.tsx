@@ -217,6 +217,24 @@ describe("ChatPanel", () => {
     expect(within(done).queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
   });
 
+  it("a change row links its ticket key to the row's url, and a row without one shows the key as text", async () => {
+    const socket = await connect();
+    receive(socket, {
+      type: "changes",
+      mode: "pending",
+      rows: [
+        { ...pendingRow, url: "https://linear.app/acme/issue/HHA-4" },
+        { ...pendingRow, id: "r2", externalKey: "HHA-5", url: null },
+        { ...pendingRow, id: "r3", externalKey: "HHA-6", url: "javascript:alert(1)" },
+      ],
+    });
+    const card = screen.getByTestId("changes-card");
+    expect(within(card).getByRole("link", { name: "HHA-4" })).toHaveAttribute("href", "https://linear.app/acme/issue/HHA-4");
+    expect(within(card).getByText("HHA-5")).toBeInTheDocument();
+    expect(within(card).queryByRole("link", { name: "HHA-5" })).not.toBeInTheDocument();
+    expect(within(card).queryByRole("link", { name: "HHA-6" })).not.toBeInTheDocument();
+  });
+
   it("Cancel sends the cancel action", async () => {
     const socket = await connect();
     receive(socket, { type: "changes", mode: "pending", rows: [pendingRow] });

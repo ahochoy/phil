@@ -59,7 +59,7 @@ function ticket(n: number, overrides: Partial<Ticket> = {}): Ticket {
 class FakeAdapter implements TicketAdapter {
   search: Ticket[] = [];
   recent: Ticket[] = [];
-  readonly searchCalls: { text: string; opts: { open: true; limit: number } }[] = [];
+  readonly searchCalls: { text: string; opts: { limit: number; includeClosed?: boolean } }[] = [];
   readonly recentCalls: number[] = [];
   readonly created: { title: string; body: string; labels: string[] }[] = [];
   readonly posted: { externalId: string; body: string; id: string }[] = [];
@@ -69,7 +69,7 @@ class FakeAdapter implements TicketAdapter {
   failLabels = 0;
   private next = 1;
 
-  async searchTickets(text: string, opts: { open: true; limit: number }): Promise<Ticket[]> {
+  async searchTickets(text: string, opts: { limit: number; includeClosed?: boolean }): Promise<Ticket[]> {
     this.searchCalls.push({ text, opts });
     return structuredClone(this.search);
   }
@@ -328,7 +328,8 @@ describe("chat graph", { timeout: 30_000 }, () => {
     await t.turn(chat.id, { text: "Free gift wrap at checkout, no messages." });
 
     expect(t.adapter.searchCalls).toHaveLength(1);
-    expect(t.adapter.searchCalls[0].opts.open).toBe(true);
+    // Filing matches open tickets only.
+    expect(t.adapter.searchCalls[0].opts.includeClosed).toBeUndefined();
     expect(t.adapter.recentCalls).toEqual([20]);
     expect(seen).toEqual([["id-1", "id-2", "id-3"]]);
   });
@@ -672,6 +673,23 @@ describe("chat graph", { timeout: 30_000 }, () => {
     expect(t.adapter.updates).toHaveLength(1);
   });
 
+  test("a row left applying by an interrupted Apply shows as waiting in history, and Apply retries it", async () => {
+    const t = setup({ converse: [{ calls: [{ name: "update_ticket", args: { key: "#5", priority: "high" } }] }, { text: "Waiting for your tap." }, OPEN] });
+    t.adapter.tickets = [ticket(5)];
+    const chat = await createChat(db, project.id);
+    const shown = (await t.turn(chat.id, { text: "Make #5 high priority." })).out;
+    // The claim landed, then the worker was evicted before the write.
+    await db.run("UPDATE chat_changes SET status = 'applying', claimed_at = ? WHERE chat_id = ?", [Date.now() - 6 * 60_000, chat.id]);
+
+    const history = await chatHistory(t.deps, chat.id);
+    expect(history.changes?.mode).toBe("pending");
+    expect(history.changes?.rows.map((r) => [r.status, r.error])).toEqual([["failed", "Interrupted before it finished; tap Apply to retry"]]);
+
+    const again = await t.turn(chat.id, { changes: "apply", ids: ids(shown) });
+    expect(again.out.changes).toMatchObject({ mode: "done", rows: [{ status: "applied" }] });
+    expect(t.adapter.updates).toHaveLength(1);
+  });
+
   test("cancel clears the pending changes without writing", async () => {
     const t = setup({ converse: [{ calls: [{ name: "update_ticket", args: { key: "#5", priority: "low" } }] }, { text: "Waiting for your tap." }, OPEN] });
     t.adapter.tickets = [ticket(5)];
@@ -808,6 +826,7 @@ describe("chat graph", { timeout: 30_000 }, () => {
       kind: "update" as const,
       externalId: "id-1",
       externalKey: "#1",
+      url: null,
       title: "T",
       field: "priority",
       from: null,

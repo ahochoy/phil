@@ -224,7 +224,38 @@ describe("chat tools", () => {
     const pending = await pendingChanges(db, ctx.chatId);
     expect(pending).toHaveLength(7);
     expect(pending.every((r) => r.status === "pending" && r.kind === "update" && r.externalKey === "HHA-1")).toBe(true);
+    expect(pending.every((r) => r.url === "https://linear.app/acme/issue/HHA-1")).toBe(true);
     expect(ctx.turnChanges.map((r) => r.id)).toEqual(pending.map((r) => r.id));
+  });
+
+  test("a pick-up row carries the ticket's url", async () => {
+    const { run, ctx } = setup({ userText: ["pick up HHA-2"] });
+    await run("pick_up", { key: "HHA-2" });
+    expect((await pendingChanges(db, ctx.chatId)).map((r) => r.url)).toEqual(["https://linear.app/acme/issue/HHA-2"]);
+  });
+
+  test("search_tickets searches open tickets unless asked for closed ones too", async () => {
+    const { run, adapter } = setup();
+    adapter.searched = [linearTicket(2)];
+    await run("search_tickets", { query: "checkout" });
+    await run("search_tickets", { query: "checkout", includeClosed: false });
+    await run("search_tickets", { query: "checkout", includeClosed: true });
+    expect(adapter.searchCalls).toEqual([
+      { text: "checkout", opts: { limit: 20, includeClosed: false } },
+      { text: "checkout", opts: { limit: 20, includeClosed: false } },
+      { text: "checkout", opts: { limit: 20, includeClosed: true } },
+    ]);
+  });
+
+  test("a search with closed tickets shows each ticket's state, and a closed one still can't be picked up", async () => {
+    const { run, adapter, ctx, pickedUp } = setup({ mode: "trusted" });
+    adapter.tickets = [linearTicket(1, { title: "Old checkout bug", state: "closed" }), linearTicket(2, { title: "Slow checkout" })];
+    adapter.searched = adapter.tickets;
+    const result = await run("search_tickets", { query: "checkout", includeClosed: true });
+    expect(result.split("\n")).toEqual(["HHA-1 · Old checkout bug · status Backlog · closed", "HHA-2 · Slow checkout · status Backlog · open"]);
+    expect(ctx.surfaced.map((s) => s.key)).toEqual(["HHA-1", "HHA-2"]);
+    expect(await run("pick_up", { key: "HHA-1" })).toBe("Error: HHA-1 is closed; I only pick up open tickets.");
+    expect(pickedUp).toEqual([]);
   });
 
   test("cycle takes next and none, and an unknown name is refused", async () => {

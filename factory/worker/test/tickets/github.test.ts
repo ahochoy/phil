@@ -326,7 +326,6 @@ describe("githubAdapter", () => {
         : undefined,
     );
     const tickets = await githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl).searchTickets("foo repo:other/x OR is:pr NOT bar AND baz", {
-      open: true,
       limit: 5,
     });
     const q = calls.find((c) => c.url.pathname === "/search/issues")!.url.searchParams.get("q")!;
@@ -357,7 +356,7 @@ describe("githubAdapter", () => {
           : undefined,
     );
     const adapter = githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl);
-    const found = await adapter.searchTickets("crash", { open: true, limit: 5 });
+    const found = await adapter.searchTickets("crash", { limit: 5 });
     const recent = await adapter.recentOpenTickets(10);
     expect(found.map((t) => t.externalId)).toEqual(["7"]);
     expect(recent.map((t) => t.externalId)).toEqual(["8"]);
@@ -391,12 +390,21 @@ describe("githubAdapter", () => {
     expect(tokenCall.body).toEqual({ repositories: ["widgets"] });
   });
 
+  test("searchTickets with includeClosed drops is:open and keeps the repo and issue scope", async () => {
+    const { pkcs8Pem } = await makeKey();
+    const { calls, impl } = makeFetch((c) => (c.url.pathname === "/search/issues" ? { items: [issueJson(7, { state: "closed" })] } : undefined));
+    const tickets = await githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl).searchTickets("login crash", { limit: 5, includeClosed: true });
+    const q = calls.find((c) => c.url.pathname === "/search/issues")!.url.searchParams.get("q");
+    expect(q).toBe("login crash repo:acme/widgets is:issue");
+    expect(tickets.map((t) => [t.externalId, t.state])).toEqual([["7", "closed"]]);
+  });
+
   test("searchTickets queries /search/issues scoped to open issues in the repo", async () => {
     const { pkcs8Pem } = await makeKey();
     const { calls, impl } = makeFetch((c) =>
       c.url.pathname === "/search/issues" ? { items: [issueJson(7), issueJson(8, { pull_request: {} })] } : undefined,
     );
-    const tickets = await githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl).searchTickets("login crash", { open: true, limit: 5 });
+    const tickets = await githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl).searchTickets("login crash", { limit: 5 });
 
     const search = calls.find((c) => c.url.pathname === "/search/issues")!;
     expect(search.url.searchParams.get("q")).toBe("login crash repo:acme/widgets is:issue is:open");

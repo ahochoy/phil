@@ -93,7 +93,8 @@ export type TicketEvent = {
 
 export interface TicketAdapter {
   getTicket(externalId: string): Promise<Ticket>;
-  searchTickets(text: string, opts: { open: true; limit: number }): Promise<Ticket[]>;
+  /** Open tickets matching the text; closed ones too with `includeClosed`. */
+  searchTickets(text: string, opts: { limit: number; includeClosed?: boolean }): Promise<Ticket[]>;
   recentOpenTickets(limit: number): Promise<Ticket[]>;
   createTicket(input: { title: string; body: string; labels: string[] }): Promise<Ticket>;
   postComment(externalId: string, body: string): Promise<{ id: string }>;

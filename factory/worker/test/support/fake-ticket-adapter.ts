@@ -35,6 +35,7 @@ export class FakeTicketAdapter implements TicketAdapter {
   readonly validated: { externalId: string; changes: TicketChanges }[] = [];
   readonly updates: { externalId: string; changes: TicketChanges }[] = [];
   readonly listCalls: TicketFilters[] = [];
+  readonly searchCalls: { text: string; opts: { limit: number; includeClosed?: boolean } }[] = [];
   // Thrown by validateChanges (and so by updateTicket) when set.
   refuse: Error | null = null;
   // How many of the next updateTicket calls fail.
@@ -48,7 +49,8 @@ export class FakeTicketAdapter implements TicketAdapter {
     if (!found) throw new Error("not found");
     return structuredClone(found);
   }
-  async searchTickets(): Promise<Ticket[]> {
+  async searchTickets(text: string, opts: { limit: number; includeClosed?: boolean }): Promise<Ticket[]> {
+    this.searchCalls.push({ text, opts });
     return structuredClone(this.searched);
   }
   async recentOpenTickets(): Promise<Ticket[]> {
