@@ -4,7 +4,7 @@ Follow these steps to deploy your own copy of the factory.
 
 ## What Phil does
 
-Phil takes a ticket from GitHub or Linear and works out whether it is ready to build. Label an issue `phil` (or mention `@phil` in a comment) and Phil reads it, asks questions on the ticket when something is unclear or risky, and marks it ready when the goal is agreed. You watch the queue and chat with Phil in the web app. This is phase 1 (intake): Phil does not write code yet.
+Phil takes a ticket from GitHub or Linear and works out whether it is ready to build. Label an issue `phil` (or mention `@phil` in a comment) and Phil reads it, asks questions on the ticket when something is unclear or risky, and marks it ready when the goal is agreed. You watch the queue and chat with Phil in the web app. Once an item is ready, you can press **Start build**: Phil runs a coding agent in a sandbox container, checks the result and opens a pull request (phase 2, builds to PR). Phil never merges.
 
 Cloudflare resources are declared with Terraform (this directory). The Worker's code is deployed with wrangler. The GitHub App and the Linear OAuth app are created by hand.
 
@@ -36,7 +36,8 @@ GitHub, Settings, Developer settings, GitHub Apps, New GitHub App.
 - Repository permissions:
   - Issues: read and write
   - Metadata: read
-  - Contents: read (chat reads and searches the project's code with it)
+  - Contents: read and write (chat reads the project's code with it; builds push a branch)
+  - Pull requests: read and write (builds open the pull request)
 - Subscribe to events: Issues, Issue comment.
 - Where can this app be installed: only on your account, unless you know you need otherwise.
 
@@ -45,6 +46,8 @@ Then:
 1. Create the app, and note the **App ID** (`GITHUB_APP_ID`) and the **slug** from the app's URL (`GITHUB_APP_SLUG`).
 2. Generate a private key. GitHub downloads a `.pem` file. Its contents become `TF_VAR_github_app_private_key`. Keep the file out of the repo.
 3. Install the app on the repositories Phil should watch (Install App, choose repositories).
+
+**Upgrading an app created for phase 1:** it needs Contents: Read and write, Pull requests: Read and write, and Metadata: Read. Change them in the app's Permissions & events page. GitHub then asks each installation to accept the new permissions (the installation owner gets an email and a banner on the installation page). Until an installation accepts, builds on its repositories cannot push or open pull requests.
 
 ## 3. Create the Linear OAuth app
 
@@ -142,6 +145,8 @@ cd factory/worker
 npx wrangler d1 migrations apply phil-factory --remote
 ```
 
+Migration `0005_runs.sql` (runs, and the new item states) must be applied before the deploy in step 7, so the new Worker never sees the old schema. It rebuilds the `items` table and copies the rows over.
+
 ## 7. Build the web app and deploy
 
 From `factory/`:
@@ -153,6 +158,13 @@ npx wrangler deploy -c worker/wrangler.jsonc
 
 If step 4's apply stopped at the custom domain, run `terraform apply` once more in `factory/infra`.
 
+Deploying now also builds and pushes the sandbox container image (`worker/images/sandbox/Dockerfile`), so **Docker must be running locally**. The first deploy is slower because of the image. The deploy also adds the `RunAgent` and `CodeSandbox` Durable Objects (wrangler migration `v2`).
+
+After the deploy:
+
+- Items that were already `ready` now show **Start build**. Nothing starts on its own.
+- Start a build on a small, low-risk ready item and follow the first live run on the item page (steps, log, cost). Then work through the real-sandbox checks below.
+
 ## 8. Register a first project and verify
 
 1. Open `https://<domain>`. Access asks you to log in with the allowed email.
@@ -160,6 +172,26 @@ If step 4's apply stopped at the custom domain, run `terraform apply` once more 
 3. Register a project in the web app: pick the GitHub repository (or Linear team) Phil should watch.
 4. In that repository, create an issue and label it `phil`. Within a minute or two the item appears in the queue, and Phil comments on the issue or marks it ready.
 5. Try a Linear issue the same way, and a `@phil` comment.
+
+## Real-sandbox checks after the first deploy
+
+The test suite (vitest) cannot run containers, so these were never verified against a real Cloudflare sandbox. Check them on the first runs.
+
+1. **The agent is restricted.** The coding agent runs as the `agent` user. From inside a run it must not be able to write to `/usr/local/bin`, `/etc`, `/root` or `/workspace/base.git` (Phil's own git copy).
+2. **No exec channel for the agent.** Cloudflare's in-container exec channel (`sandbox-shim`, started per operation over `container.exec`) must not be reachable by the agent user: nothing should be listening inside the container.
+3. **The process sweep works.** After a round, the sweep must see and kill every process owned by `agent`, and must not fail on processes the Cloudflare platform itself runs.
+4. **Non-login root execs have a usable environment.** `bash -c` run as root (not a login shell) must get a working `PATH` and `HOME` on Cloudflare.
+5. **Pushing works through the outbound handler.** A shallow clone pushed from Phil's bare copy must reach GitHub through the outbound handler (create-only branch, pinned commit). Pushing the same commit again must be a harmless no-op.
+6. **The "budget reached" pause triggers.** Run a coding agent against a key or gateway that is out of budget. The 402 error text Phil looks for in Pi's log was assumed from the OpenAI SDK format, so confirm it matches.
+7. **Snapshot size.** On a large repo (with `node_modules`), a snapshot between rounds must complete without running out of memory. If it cannot, recovery falls back to a fresh clone.
+8. **Cost data.** AI Gateway and OpenRouter cost data for streamed calls must match what the handler records for the run.
+
+## Known limits
+
+- A repo whose install step creates nested git repositories (for example `composer --prefer-source`, or `pip -e git+...`) fails at review, by design.
+- Agent edits inside existing submodule folders are not included in the pull request.
+- Recovery after a lost sandbox happens between steps only, not in the middle of one.
+- Linear's GitHub integration may move a ticket to Done when the pull request merges, because the branch name contains the ticket key. Phase 3 deals with this.
 
 ## Troubleshooting
 
