@@ -20,6 +20,12 @@ export class FakeSandbox implements SandboxClient {
     return this;
   }
 
+  /** Like script, but ahead of every script added so far (to override one for a single test). */
+  scriptFirst(prefix: string, result: Scripted): this {
+    this.scripts.unshift({ prefix, result });
+    return this;
+  }
+
   /** The container's disk is gone: files empty, and the next start reports a fresh disk. */
   lose(): void {
     this.files.clear();

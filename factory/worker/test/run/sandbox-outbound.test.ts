@@ -121,6 +121,10 @@ describe("RunAgent outbound state", () => {
     const run = await createRun(db, item, { attempt: 1, budgetUsd: 5, branch: "phil/one" });
 
     const stub = env.RUN_AGENT.getByName(run.id);
+    // start() schedules the run's first step at hooks.now(); a year ahead, it never fires in this test.
+    await runInDurableObject(stub, (agent: RunAgent) => {
+      agent.hooks = { now: () => Date.now() + 365 * 24 * 3600_000 };
+    });
     await stub.start(run.id);
     await runInDurableObject(stub, async (agent: RunAgent, state) => {
       expect(await agent.outboundContext()).toEqual({

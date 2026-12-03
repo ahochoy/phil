@@ -59,7 +59,7 @@ export class FakeTicketAdapter implements TicketAdapter {
   async createTicket(): Promise<Ticket> {
     throw new Error("not used");
   }
-  async postComment(): Promise<{ id: string }> {
+  async postComment(_externalId: string, _body: string): Promise<{ id: string }> {
     throw new Error("not used");
   }
   async addLabel(): Promise<void> {

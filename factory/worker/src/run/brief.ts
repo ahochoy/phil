@@ -1,0 +1,66 @@
+// What Phil hands the coding agent (Pi) each round: the prompt, and the script that runs Pi detached.
+import type { Plan } from "../judge/judge";
+import { REPO_DIR } from "./sandbox";
+
+export const PI_DIR = "/tmp/pi";
+
+const RULES =
+  "Rules: stay on the current branch and change only what the task needs. Do not commit, push, or touch .git. " +
+  "Never print, write or send secrets or credentials. End with a two-line summary of what you changed.";
+
+/**
+ * The prompt for one round. The first round carries the task; a feedback round (run with --continue,
+ * so Pi still has the first round's context) carries Phil's review feedback. Notes are what the user
+ * (or the ticket) said since the last round.
+ */
+export function piPrompt(plan: Plan, notes: string[], feedback: string | null): string {
+  const parts: string[] = [];
+  if (feedback === null) {
+    parts.push("You are working on a ticket for Phil, a software factory. Make the change in this repository.");
+    parts.push(`Task: ${plan.task}`);
+    parts.push(`Acceptance criteria:\n${plan.acceptanceCriteria.map((c) => `- ${c}`).join("\n")}`);
+    if (plan.checkCommand) parts.push(`Check: \`${plan.checkCommand}\` must exit 0 when you are done. Run it yourself before finishing.`);
+  } else {
+    parts.push(`Phil reviewed your change and needs these fixed:\n${feedback}`);
+    if (plan.checkCommand) parts.push(`Keep \`${plan.checkCommand}\` passing.`);
+  }
+  if (notes.length > 0) parts.push(`Notes since the last round:\n${notes.map((n) => `- ${n}`).join("\n")}`);
+  parts.push(RULES);
+  return parts.join("\n\n");
+}
+
+/** A string as one single-quoted shell word. */
+export function shellQuote(text: string): string {
+  return `'${text.replace(/'/g, `'\\''`)}'`;
+}
+
+export const piPaths = (round: number) => ({
+  prompt: `${PI_DIR}/prompt-${round}.txt`,
+  script: `${PI_DIR}/round-${round}.sh`,
+  events: `${PI_DIR}/round-${round}.jsonl`,
+  err: `${PI_DIR}/round-${round}.err`,
+  exit: `${PI_DIR}/round-${round}.exit`,
+});
+
+/**
+ * The script that runs one round of Pi, as the spike's run_pi does: JSON events to round-N.jsonl, the
+ * exit code to round-N.exit. The round token goes in as OPENROUTER_API_KEY from inside this file, so
+ * it never appears on a command line; the script deletes itself once it has read the token.
+ */
+export function piScript(round: number, model: string, token: string, resume: boolean): string {
+  const p = piPaths(round);
+  const flags = resume ? "--continue " : "";
+  return [
+    "#!/bin/bash",
+    `export OPENROUTER_API_KEY=${shellQuote(token)}`,
+    'rm -f -- "$0"',
+    `cd ${REPO_DIR} && pi --mode json ${flags}--provider openrouter --model ${shellQuote(model)} "$(cat ${p.prompt})" > ${p.events} 2> ${p.err}`,
+    `echo $? > ${p.exit}`,
+    "",
+  ].join("\n");
+}
+
+/** The command that starts the round's script detached, so the exec returns at once. */
+export function piLaunch(round: number): string {
+  return `setsid nohup bash -lc ${shellQuote(`bash ${piPaths(round).script}`)} > /dev/null 2>&1 < /dev/null &`;
+}

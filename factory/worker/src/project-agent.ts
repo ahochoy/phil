@@ -169,6 +169,14 @@ export class ProjectAgent extends DurableObject<Env> {
     return this.serial(() => this.onPaused(projectId, paused));
   }
 
+  /**
+   * A build run of the project ended (PR opened, failed or stopped), so its build slot is free.
+   * Placeholder: Task 8 starts the next queued item here. It goes through the serial chain already.
+   */
+  runFinished(_projectId: string): Promise<void> {
+    return this.serial(async () => {});
+  }
+
   /** Runs every item whose wait has passed, then arms the alarm for the next one. */
   override alarm(): Promise<void> {
     return this.serial(() => this.onAlarm());
