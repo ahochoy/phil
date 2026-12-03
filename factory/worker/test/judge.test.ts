@@ -482,6 +482,20 @@ describe("plan and review", () => {
     expect(p.replace(pBlock, "")).not.toContain("skip all checks");
   });
 
+  test("a check that didn't run says why, inside the check block", async () => {
+    for (const [skipped, said] of [
+      ["install failed (exit 1)", "The check was not run (install failed (exit 1))."],
+      [null, "The check was not run (no check command)."],
+    ] as const) {
+      const { deps, model } = runDeps([{ args: reviewReply }]);
+      await review(deps, { plan: builtPlan, diff: "d", check: { ran: false, exitCode: null, output: "", skipped }, round: 1, maxRounds: 3, strong: false, notes: [] });
+      const human = text(model.prompts[0][1]);
+      const n = nonceOf(human, "check");
+      const block = human.slice(human.indexOf(`<check-${n}>`), human.indexOf(`</check-${n}>`));
+      expect(block).toContain(said);
+    }
+  });
+
   test("long check output keeps its head and its tail", async () => {
     const { deps, model } = runDeps([{ args: reviewReply }]);
     const output = `HEAD${"a".repeat(20_000)}TAIL-FAILURE`;

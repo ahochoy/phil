@@ -231,7 +231,7 @@ async function setup(opts: Opts = {}) {
   const plans = [...(opts.plans ?? [])];
   const calls = {
     plan: [] as { summary: string | null; notes: Note[]; files: string[] }[],
-    review: [] as { round: number; maxRounds: number; strong: boolean; checkRan: boolean; notes: Note[] }[],
+    review: [] as { round: number; maxRounds: number; strong: boolean; checkRan: boolean; checkSkipped: string | null; notes: Note[] }[],
   };
   const judge = {
     async plan(_deps: unknown, _ticket: Ticket, summary: string | null, notes: Note[], files: { path: string }[]): Promise<Plan> {
@@ -242,9 +242,16 @@ async function setup(opts: Opts = {}) {
     },
     async review(
       _deps: unknown,
-      input: { round: number; maxRounds: number; strong: boolean; check: { ran: boolean }; notes: Note[] },
+      input: { round: number; maxRounds: number; strong: boolean; check: { ran: boolean; skipped?: string | null }; notes: Note[] },
     ): Promise<Review> {
-      calls.review.push({ round: input.round, maxRounds: input.maxRounds, strong: input.strong, checkRan: input.check.ran, notes: input.notes });
+      calls.review.push({
+        round: input.round,
+        maxRounds: input.maxRounds,
+        strong: input.strong,
+        checkRan: input.check.ran,
+        checkSkipped: input.check.skipped ?? null,
+        notes: input.notes,
+      });
       const next = reviews.shift() ?? APPROVE;
       if (next instanceof Error) throw next;
       return next;
@@ -599,8 +606,29 @@ describe("RunAgent", { timeout: 30_000 }, () => {
     expect(await t.feed()).toContain("Install failed (exit 1); the check will be skipped");
     expect(t.commands().some((c) => c.includes("npm test"))).toBe(false);
     expect(t.calls.review[0].checkRan).toBe(false);
+    expect(t.calls.review[0].checkSkipped).toBe("install failed (exit 1)");
     expect((await t.current()).status).toBe("pr_open");
     expect(t.prs[0].body).toContain("The check was not run: install failed (exit 1)");
+  });
+
+  test("a failing check the review accepts: the PR body says why, defused for GitHub", async () => {
+    const t = await setup({
+      path: "high_risk",
+      reviews: [{ verdict: "approve", feedback: "The failing test is flaky upstream; Fixes #12 cc @bob", concerns: [], question: null }],
+    });
+    t.sandbox.scriptFirst(inOwnGroup("npm test", 600), { exitCode: 1, stdout: "1 failed" });
+
+    await t.drive();
+
+    const body = t.prs[0].body;
+    expect(body).toContain("⚠️ `npm test` failed (exit 1). Why it's acceptable: The failing test is flaky upstream; refs #12 cc @​bob");
+    expect(body).not.toContain("Fixes #12");
+  });
+
+  test("a passing check or a revise out of rounds adds no acceptance line", async () => {
+    const t = await setup();
+    await t.drive();
+    expect(t.prs[0].body).not.toContain("Why it's acceptable");
   });
 
   test("empty diff fails with No changes made", async () => {
@@ -973,6 +1001,31 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect(t.seen.scripts[1]).toContain("--continue");
       expect(t.seen.tokens[0]).not.toBe(t.seen.tokens[1]);
       expect(await t.current()).toMatchObject({ status: "pr_open", round: 1, budgetUsd: 8 });
+    });
+
+    test("a failed round with the budget spent pauses on the budget, whatever Pi's error says", async () => {
+      const t = await setup({ logs: { 1: allErrors } });
+      await updateRun(db, t.run.id, { spentUsd: 5 });
+
+      await t.drive();
+
+      expect(await t.current()).toMatchObject({ status: "needs_you", questionKind: "budget", question: "Budget reached ($5.00). Raise it or stop." });
+      expect(await t.storage("relaunch")).toEqual({ round: 1, fresh: false });
+    });
+
+    test("a failed round after Phil refused a model call for the budget pauses on it, below the full spend", async () => {
+      const t = await setup({ logs: { 1: "hang" } });
+      await t.until(() => t.launches().length === 1);
+      await updateRun(db, t.run.id, { spentUsd: 4.8 });
+      // A call whose hold would pass the budget is refused (Pi then sees a 402).
+      const refusedCall = await runInDurableObject(t.stub, (agent: RunAgent) => agent.reserveModelCall(0.5));
+      expect(refusedCall).toEqual({ ok: false, reason: "budget" });
+      t.sandbox.files.set("/tmp/pi/round-1.jsonl", allErrors);
+      t.sandbox.files.set("/tmp/pi/round-1.exit", "0\n");
+
+      await t.drive();
+
+      expect(await t.current()).toMatchObject({ status: "needs_you", questionKind: "budget" });
     });
 
     test("a 402 in Pi's log without the budget spent fails the run", async () => {

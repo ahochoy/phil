@@ -40,6 +40,7 @@
 //   checkSkipped, check, feedback     install failure reason; the last check; review feedback for Pi
 //   roundToken, launchedRound, roundStartedAt, piPgid   the current round
 //   modelCalls                        Pi's model calls in flight and what each holds of the budget (run-agent.ts)
+//   budgetRefused                     a model call of this round was refused for the budget (run-agent.ts)
 //   roundBrief, relaunch              the round's notes and feedback; a round to run again (Relaunch)
 //   startCount, afterSetup            the sandbox's start count when last seen; where a re-setup goes
 //   snapshotRound, recovering         the round the snapshot holds; a recovery under way (recovery.ts)
@@ -342,8 +343,10 @@ async function launch(h: RunHost, { run, project, sandbox }: StepCtx): Promise<v
     commitBrief(h, brief);
     h.kv.delete("relaunch");
     h.kv.delete("piPgid");
-    // Pi's script starts the round's log afresh (a round run again too).
+    // Pi's script starts the round's log afresh (a round run again too), and a model call refused for
+    // the budget counts only for the round it happened in.
     h.kv.delete("piLog");
+    h.kv.delete("budgetRefused");
     h.kv.put("launchedRound", round);
     const started = await sh(sandbox, piLaunch(round), { cwd: REPO_DIR, timeoutS: 30 });
     if (started.exitCode !== 0) throw new RunFailure(`Coding agent didn't start (exit ${started.exitCode})`);
@@ -381,7 +384,7 @@ async function wait(h: RunHost, { run, sandbox }: StepCtx): Promise<void> {
   await keepTranscript(h, run, jsonl);
   const result = parsePiLog(jsonl);
   await feedRest(h, run, jsonl);
-  const budget = result.ok ? null : await budgetRefused(h, run, result.error);
+  const budget = result.ok ? null : await budgetRefused(h, run);
   if (!result.ok && budget === null) throw new RunFailure(`Coding agent failed: ${result.error}`);
   // Between rounds: no agent process left, then what a resumed run needs is saved.
   await stopAgent(h, run, sandbox);
@@ -447,13 +450,15 @@ async function feedRest(h: RunHost, run: Run, jsonl: string): Promise<void> {
 }
 
 /**
- * The run's budget when Pi's round ended on the outbound handler's 402 "Budget reached", else null.
- * Pi's log is the agent's to write, so the spend must show the budget really was reached.
+ * The run's budget when a failed round ran into it, else null: the spend has reached the budget, or
+ * Phil refused one of the round's model calls for it (kv budgetRefused, set by the run agent: a hold
+ * that would pass the budget is refused before the spend reaches it). Pi's error text isn't consulted:
+ * Pi's log is the agent's to write, and its wording may not say 402.
  */
-async function budgetRefused(h: RunHost, run: Run, error: string | null): Promise<number | null> {
-  if (error === null || !/\b402\b/.test(error) || !/budget reached/i.test(error)) return null;
+async function budgetRefused(h: RunHost, run: Run): Promise<number | null> {
   const fresh = await getRun(h.db, run.id);
-  return fresh && fresh.spentUsd >= fresh.budgetUsd ? fresh.budgetUsd : null;
+  if (!fresh) return null;
+  return fresh.spentUsd >= fresh.budgetUsd || h.kv.get<boolean>("budgetRefused") ? fresh.budgetUsd : null;
 }
 
 /**
@@ -480,18 +485,26 @@ async function snapshot(h: RunHost, run: Run, sandbox: SandboxClient): Promise<v
 async function review(h: RunHost, { run, item, project, sandbox }: StepCtx): Promise<void> {
   const thePlan = stored<Plan>(h, "plan");
   const skipped = h.kv.get<string | null>("checkSkipped") ?? null;
-  let check = { ran: false, exitCode: null as number | null, output: "" };
+  // Why the check didn't run goes to the review too: an install that failed isn't a missing command.
+  let check: { ran: boolean; exitCode: number | null; output: string; skipped: string | null } = {
+    ran: false,
+    exitCode: null,
+    output: "",
+    skipped: skipped ?? "no check command",
+  };
   if (skipped === null && thePlan.checkCommand) {
     const result = await sh(sandbox, inOwnGroup(thePlan.checkCommand, CHECK_TIMEOUT_S), { cwd: REPO_DIR, timeoutS: CHECK_TIMEOUT_S + EXEC_SLACK_S });
-    check = { ran: true, exitCode: result.exitCode, output: `${result.stdout}\n${result.stderr}`.trim() };
+    check = { ran: true, exitCode: result.exitCode, output: `${result.stdout}\n${result.stderr}`.trim(), skipped: null };
     await feed(h, run, "phil", `Check: ${thePlan.checkCommand} (exit ${result.exitCode})`);
   }
-  h.kv.put("check", {
+  const prCheck: PrCheck = {
     ran: check.ran,
     command: thePlan.checkCommand,
     exitCode: check.exitCode,
-    skipped: check.ran ? null : (skipped ?? "no check command"),
-  } satisfies PrCheck);
+    skipped: check.ran ? null : check.skipped,
+    accepted: null,
+  };
+  h.kv.put("check", prCheck);
 
   // Before root reads the agent's files: no agent process left to change them under it, and no nested
   // repository for git to run inside.
@@ -538,6 +551,8 @@ async function review(h: RunHost, { run, item, project, sandbox }: StepCtx): Pro
   // Approved, or out of rounds: what's left unresolved goes in the PR, flagged.
   const concerns = verdict.concerns.length > 0 || verdict.verdict === "approve" ? verdict.concerns : [verdict.feedback];
   h.kv.put("concerns", concerns);
+  // A failing check the review approved anyway: its reasons go next to the check in the PR.
+  if (verdict.verdict === "approve" && check.ran && check.exitCode !== 0) h.kv.put("check", { ...prCheck, accepted: verdict.feedback } satisfies PrCheck);
   h.kv.put("treeSha", treeSha);
   await enterStage(h, run, "pr");
   await h.next("pr");

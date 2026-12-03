@@ -329,6 +329,8 @@ export class RunAgent extends DurableObject<Env> {
     }
     if (run.spentUsd >= run.budgetUsd || run.spentUsd + reserved + usd > run.budgetUsd) {
       this.releaseHeld(id);
+      // The round's end reads this: a round that then fails pauses on the budget (steps.ts).
+      this.kv.put("budgetRefused", true);
       return { ok: false, reason: "budget" };
     }
     return { ok: true, id };

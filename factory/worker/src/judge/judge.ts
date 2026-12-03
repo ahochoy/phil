@@ -495,7 +495,8 @@ export async function review(
   input: {
     plan: Plan;
     diff: string;
-    check: { ran: boolean; exitCode: number | null; output: string };
+    // skipped: why a check that didn't run didn't (e.g. "install failed (exit 1)"); null or absent: no check command.
+    check: { ran: boolean; exitCode: number | null; output: string; skipped?: string | null };
     round: number;
     maxRounds: number;
     strong: boolean;
@@ -507,8 +508,9 @@ export async function review(
   const n = nonce();
   const diff = input.diff.length > DIFF_BUDGET_CHARS ? `${cut(input.diff, DIFF_BUDGET_CHARS).body}\n[diff truncated]` : input.diff;
   const { check } = input;
+  // Inside the check block below, with the check's own output: untrusted either way.
   const checkLine = !check.ran
-    ? "The check was not run (no check command)."
+    ? `The check was not run (${check.skipped ?? "no check command"}).`
     : `The check ${check.exitCode === 0 ? "passed" : "failed"} (exit code ${check.exitCode ?? "unknown"}).`;
   const criteria = input.plan.acceptanceCriteria.map((c, i) => `${i + 1}. ${c}`).join("\n");
   return judge(deps, {

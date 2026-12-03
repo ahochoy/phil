@@ -79,6 +79,8 @@ export type PrCheck = {
   exitCode: number | null;
   // Why it didn't run, when it didn't (e.g. "install failed (exit 1)").
   skipped: string | null;
+  // Why the review approved the change although the check failed (model-written); absent or null otherwise.
+  accepted?: string | null;
 };
 
 /**
@@ -101,7 +103,7 @@ export function prBody(input: {
     ? `⚠️ The check was not run: ${safe(check.skipped ?? "no check command")}.`
     : check.exitCode === 0
       ? `${command} passed.`
-      : `⚠️ ${command} failed (exit ${check.exitCode ?? "unknown"}).`;
+      : `⚠️ ${command} failed (exit ${check.exitCode ?? "unknown"}).${check.accepted ? ` Why it's acceptable: ${safe(check.accepted)}` : ""}`;
   const concerns = input.concerns.length > 0 ? input.concerns.map((c) => `- ⚠️ ${safe(c)}`).join("\n") : "None.";
   const rounds = `${input.rounds} ${input.rounds === 1 ? "round" : "rounds"}`;
   return [
