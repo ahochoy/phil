@@ -63,7 +63,7 @@ Install the app in your workspace as the app actor, with the `app:mentionable` s
 https://linear.app/oauth/authorize?client_id=<LINEAR_CLIENT_ID>&redirect_uri=https%3A%2F%2F<domain>%2Foauth%2Flinear%2Fcallback&response_type=code&scope=read,write,app:mentionable&actor=app&prompt=consent
 ```
 
-Then find the app user's ID (`LINEAR_APP_USER_ID`) and display name (`LINEAR_APP_HANDLE`). Phil uses the ID to ignore its own events and the display name to recognise mentions: Linear writes a mention of the app in the comment as `@<display name>`, for example `@philsoftwarefactory`. Two ways:
+Then find the app user's ID (`LINEAR_APP_USER_ID`) and display name (`LINEAR_APP_HANDLE`). Phil uses the ID to ignore its own events and the display name to recognise mentions: Linear writes a mention of the app in the comment as `@<display name>`, for example `@phil` (the app user's handle, shown in brackets after its name on the app's page in Linear). Two ways:
 
 - In the Linear API explorer or with `curl`, request a client-credentials token for the app, then run the GraphQL query `{ viewer { id displayName } }` with that token.
 - Or run `{ users { nodes { id displayName app } } }` and take the node with `app: true`.
