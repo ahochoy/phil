@@ -11,6 +11,10 @@ export const DEFAULT_MODELS: Record<Step, string> = {
   triage: "anthropic/claude-haiku-5.5",
   classify_mention: "anthropic/claude-haiku-5.5",
   match_ticket: "anthropic/claude-haiku-5.5",
+  plan: "anthropic/claude-sonnet-5.5",
+  build: "anthropic/claude-sonnet-5.5",
+  review: "anthropic/claude-sonnet-5.5",
+  review_strong: "anthropic/claude-opus-5.5",
 };
 
 const MODEL_TIMEOUT_MS = 90_000;

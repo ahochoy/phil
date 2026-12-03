@@ -3,9 +3,29 @@
 import type { SqlDb } from "./sql";
 
 export type SourceKind = "linear" | "github";
-export type ItemState = "triaging" | "checking" | "waiting" | "ready" | "dropped";
+export type ItemState =
+  | "triaging"
+  | "checking"
+  | "waiting"
+  | "ready"
+  | "dropped"
+  | "building"
+  | "pr_open"
+  | "failed"
+  | "stopped";
 export type Path = "quick" | "full" | "high_risk";
-export type Step = "converse" | "readiness" | "triage" | "classify_mention" | "match_ticket";
+export type Step =
+  | "converse"
+  | "readiness"
+  | "triage"
+  | "classify_mention"
+  | "match_ticket"
+  | "plan"
+  | "build"
+  | "review"
+  | "review_strong";
+
+export type Registry = "npm" | "pypi" | "crates" | "go" | "rubygems";
 
 export type ProjectSettings = {
   models?: Partial<Record<Step, string>>;
@@ -14,12 +34,34 @@ export type ProjectSettings = {
   // Whether a change Phil proposes in chat waits for the user's tap ("cautious") or is applied at once
   // and reported afterwards ("trusted"). Unset means cautious.
   actionMode?: ActionMode;
+  // The most one build attempt may spend, in USD. Unset means DEFAULT_BUILD_BUDGET_USD.
+  buildBudgetUsd?: number;
+  // The package registries a build's sandbox may reach, besides GitHub and the model endpoints.
+  registries?: Registry[];
 };
 
 export type ActionMode = "cautious" | "trusted";
 
 export function actionMode(project: Project): ActionMode {
   return project.settings.actionMode ?? "cautious";
+}
+
+const DEFAULT_BUILD_BUDGET_USD = 5;
+
+export function buildBudget(project: Project): number {
+  return project.settings.buildBudgetUsd ?? DEFAULT_BUILD_BUDGET_USD;
+}
+
+const REGISTRY_HOSTS: Record<Registry, string[]> = {
+  npm: ["registry.npmjs.org"],
+  pypi: ["pypi.org", "files.pythonhosted.org"],
+  crates: ["crates.io", "static.crates.io", "index.crates.io"],
+  go: ["proxy.golang.org", "sum.golang.org"],
+  rubygems: ["rubygems.org", "index.rubygems.org"],
+};
+
+export function registryHosts(project: Project): string[] {
+  return (project.settings.registries ?? []).flatMap((registry) => REGISTRY_HOSTS[registry]);
 }
 
 export type Project = {
@@ -56,9 +98,12 @@ export type Item = {
   // Milliseconds timestamp of the LAST waking event, reset on every event; null when nothing is
   // pending. The alarm runs the item once now >= pendingSince + COALESCE_MS.
   pendingSince: number | null;
+  // Milliseconds timestamp of when the item was queued to build; null when it isn't queued.
+  buildQueuedAt: number | null;
   // Milliseconds timestamp of the last change to the row (every setItem and upsert refresh): the
   // queue page's "last activity".
   updatedAt: number;
+  createdAt: number;
 };
 
 export type Chat = {
@@ -272,7 +317,9 @@ type ItemRow = {
   thread_id: string;
   cost_usd: number;
   pending_since: number | null;
+  build_queued_at: number | null;
   updated_at: number;
+  created_at: number;
 };
 
 function itemFromRow(row: ItemRow): Item {
@@ -291,7 +338,9 @@ function itemFromRow(row: ItemRow): Item {
     threadId: row.thread_id,
     costUsd: row.cost_usd,
     pendingSince: row.pending_since,
+    buildQueuedAt: row.build_queued_at,
     updatedAt: row.updated_at,
+    createdAt: row.created_at,
   };
 }
 
@@ -361,6 +410,8 @@ const ITEM_COLUMNS: Record<string, { column: string; json?: boolean }> = {
   threadId: { column: "thread_id" },
   costUsd: { column: "cost_usd" },
   pendingSince: { column: "pending_since" },
+  buildQueuedAt: { column: "build_queued_at" },
+  createdAt: { column: "created_at" },
 };
 
 export async function setItem(db: SqlDb, id: string, patch: Partial<Item>): Promise<void> {
@@ -474,6 +525,8 @@ export async function recordModelCall(
   call: {
     itemId?: string;
     chatId?: string;
+    // The build run the call belongs to; its cost also counts against the run's budget.
+    runId?: string;
     step: Step;
     model: string;
     inputTokens: number;
@@ -486,13 +539,14 @@ export async function recordModelCall(
 ): Promise<void> {
   const statements = [
     {
-      sql: `INSERT INTO model_calls (id, item_id, chat_id, step, model, input_tokens, output_tokens,
+      sql: `INSERT INTO model_calls (id, item_id, chat_id, run_id, step, model, input_tokens, output_tokens,
                                      cache_read_tokens, cache_write_tokens, cost_usd, gateway_log_id, at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       params: [
         crypto.randomUUID(),
         call.itemId ?? null,
         call.chatId ?? null,
+        call.runId ?? null,
         call.step,
         call.model,
         call.inputTokens,
@@ -513,6 +567,9 @@ export async function recordModelCall(
             WHERE id = ?`,
       params: [call.costUsd, call.inputTokens, call.outputTokens, call.cacheReadTokens, call.cacheWriteTokens, call.itemId],
     });
+  }
+  if (call.runId) {
+    statements.push({ sql: "UPDATE runs SET spent_usd = spent_usd + ? WHERE id = ?", params: [call.costUsd, call.runId] });
   }
   await db.batch(statements);
 }
@@ -564,6 +621,192 @@ export async function listModelCalls(db: SqlDb, itemId: string): Promise<ModelCa
     gatewayLogId: r.gateway_log_id,
     at: r.at,
   }));
+}
+
+// ---------- Runs ----------
+
+export type RunStatus = "queued" | "running" | "needs_you" | "held" | "stopped" | "failed" | "pr_open";
+export type RunStage = "setup" | "plan" | "build" | "review" | "pr";
+
+// One build attempt of an item. `held` means the project is paused.
+export type Run = {
+  id: string;
+  itemId: string;
+  projectId: string;
+  attempt: number;
+  status: RunStatus;
+  stage: RunStage;
+  round: number;
+  branch: string | null;
+  prNumber: number | null;
+  prUrl: string | null;
+  draft: boolean;
+  budgetUsd: number;
+  spentUsd: number;
+  question: string | null;
+  questionKind: "ask" | "budget" | null;
+  nudges: string[];
+  startedAt: number | null;
+  endedAt: number | null;
+  lastActivityAt: number | null;
+  stageTimes: Partial<Record<RunStage, { start: number; end?: number }>>;
+  outcome: string | null;
+  branchPushed: boolean;
+};
+
+type RunRow = {
+  id: string;
+  item_id: string;
+  project_id: string;
+  attempt: number;
+  status: RunStatus;
+  stage: RunStage;
+  round: number;
+  branch: string | null;
+  pr_number: number | null;
+  pr_url: string | null;
+  draft: number;
+  budget_usd: number;
+  spent_usd: number;
+  question: string | null;
+  question_kind: "ask" | "budget" | null;
+  nudges_json: string;
+  started_at: number | null;
+  ended_at: number | null;
+  last_activity_at: number | null;
+  stage_times_json: string;
+  outcome: string | null;
+  branch_pushed: number;
+};
+
+function runFromRow(row: RunRow): Run {
+  return {
+    id: row.id,
+    itemId: row.item_id,
+    projectId: row.project_id,
+    attempt: row.attempt,
+    status: row.status,
+    stage: row.stage,
+    round: row.round,
+    branch: row.branch,
+    prNumber: row.pr_number,
+    prUrl: row.pr_url,
+    draft: row.draft === 1,
+    budgetUsd: row.budget_usd,
+    spentUsd: row.spent_usd,
+    question: row.question,
+    questionKind: row.question_kind,
+    nudges: JSON.parse(row.nudges_json) as string[],
+    startedAt: row.started_at,
+    endedAt: row.ended_at,
+    lastActivityAt: row.last_activity_at,
+    stageTimes: JSON.parse(row.stage_times_json) as Run["stageTimes"],
+    outcome: row.outcome,
+    branchPushed: row.branch_pushed === 1,
+  };
+}
+
+// A new run is "queued" with no start time; the run agent sets "running" when it starts.
+export async function createRun(
+  db: SqlDb,
+  item: Pick<Item, "id" | "projectId">,
+  input: { attempt: number; budgetUsd: number; branch: string | null },
+): Promise<Run> {
+  const id = crypto.randomUUID();
+  await db.run(
+    "INSERT INTO runs (id, item_id, project_id, attempt, status, stage, branch, budget_usd) VALUES (?, ?, ?, ?, 'queued', 'setup', ?, ?)",
+    [id, item.id, item.projectId, input.attempt, input.branch, input.budgetUsd],
+  );
+  return (await getRun(db, id)) as Run;
+}
+
+export async function getRun(db: SqlDb, id: string): Promise<Run | null> {
+  const row = await db.first<RunRow>("SELECT * FROM runs WHERE id = ?", [id]);
+  return row ? runFromRow(row) : null;
+}
+
+const RUN_COLUMNS: Record<string, { column: string; json?: boolean; bool?: boolean }> = {
+  status: { column: "status" },
+  stage: { column: "stage" },
+  round: { column: "round" },
+  branch: { column: "branch" },
+  prNumber: { column: "pr_number" },
+  prUrl: { column: "pr_url" },
+  draft: { column: "draft", bool: true },
+  budgetUsd: { column: "budget_usd" },
+  spentUsd: { column: "spent_usd" },
+  question: { column: "question" },
+  questionKind: { column: "question_kind" },
+  nudges: { column: "nudges_json", json: true },
+  startedAt: { column: "started_at" },
+  endedAt: { column: "ended_at" },
+  lastActivityAt: { column: "last_activity_at" },
+  stageTimes: { column: "stage_times_json", json: true },
+  outcome: { column: "outcome" },
+  branchPushed: { column: "branch_pushed", bool: true },
+};
+
+export async function updateRun(db: SqlDb, id: string, patch: Partial<Run>): Promise<void> {
+  const sets: string[] = [];
+  const params: unknown[] = [];
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) continue;
+    const spec = RUN_COLUMNS[key];
+    if (!spec) throw new Error(`cannot set run field ${key}`);
+    sets.push(`${spec.column} = ?`);
+    params.push(spec.json ? JSON.stringify(value) : spec.bool ? (value ? 1 : 0) : value);
+  }
+  if (sets.length === 0) return;
+  params.push(id);
+  await db.run(`UPDATE runs SET ${sets.join(", ")} WHERE id = ?`, params);
+}
+
+// The item's newest attempt.
+export async function latestRun(db: SqlDb, itemId: string): Promise<Run | null> {
+  const row = await db.first<RunRow>("SELECT * FROM runs WHERE item_id = ? ORDER BY attempt DESC LIMIT 1", [itemId]);
+  return row ? runFromRow(row) : null;
+}
+
+// The project's run that is building right now (status "running").
+export async function activeRun(db: SqlDb, projectId: string): Promise<Run | null> {
+  const row = await db.first<RunRow>("SELECT * FROM runs WHERE project_id = ? AND status = 'running' LIMIT 1", [projectId]);
+  return row ? runFromRow(row) : null;
+}
+
+export async function listRuns(db: SqlDb, itemId: string): Promise<Run[]> {
+  const rows = await db.all<RunRow>("SELECT * FROM runs WHERE item_id = ? ORDER BY attempt", [itemId]);
+  return rows.map(runFromRow);
+}
+
+// The oldest ready item the user queued to build, by when it was queued.
+export async function nextQueuedItem(db: SqlDb, projectId: string): Promise<Item | null> {
+  const row = await db.first<ItemRow>(
+    "SELECT * FROM items WHERE project_id = ? AND state = 'ready' AND build_queued_at IS NOT NULL ORDER BY build_queued_at, id LIMIT 1",
+    [projectId],
+  );
+  return row ? itemFromRow(row) : null;
+}
+
+// ---------- Run feed ----------
+
+export type RunEvent = { id: number; runId: string; itemId: string; at: number; kind: string; text: string };
+
+// Adds a line to a run's feed and marks the run active at that moment (the stuck check reads it).
+export async function appendRunEvent(db: SqlDb, run: Pick<Run, "id" | "itemId">, kind: string, text: string): Promise<void> {
+  const at = Date.now();
+  await db.batch([
+    { sql: "INSERT INTO run_events (run_id, item_id, at, kind, text) VALUES (?, ?, ?, ?, ?)", params: [run.id, run.itemId, at, kind, text] },
+    { sql: "UPDATE runs SET last_activity_at = ? WHERE id = ?", params: [at, run.id] },
+  ]);
+}
+
+// A run's feed, oldest first; afterId returns only the lines added since that one.
+export async function listRunEvents(db: SqlDb, runId: string, afterId?: number): Promise<RunEvent[]> {
+  const rows = await db.all<{ id: number; run_id: string; item_id: string; at: number; kind: string; text: string }>(
+    "SELECT * FROM run_events WHERE run_id = ? AND id > ? ORDER BY id",
+    [runId, afterId ?? 0],
+  );
+  return rows.map((r) => ({ id: r.id, runId: r.run_id, itemId: r.item_id, at: r.at, kind: r.kind, text: r.text }));
 }
 
 // ---------- Deliveries and chats ----------

@@ -74,6 +74,14 @@ export function statusComment(item: Item, attention: NeedsAttention = null): str
       return item.path ? `Queued (${PATH_LABELS[item.path]}). It's ready to build.` : "Queued. It's ready to build.";
     case "dropped":
       return "I'm not tracking this ticket. Add the `phil` label to pick it up again.";
+    case "building":
+      return "I'm building this now.";
+    case "pr_open":
+      return "I've opened a pull request for this.";
+    case "failed":
+      return "My last build of this didn't finish.";
+    case "stopped":
+      return "I stopped building this.";
   }
 }
 

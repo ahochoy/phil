@@ -4,21 +4,32 @@ import { beforeAll, expect, test } from "vitest";
 import { d1Sql } from "../src/db/sql";
 import {
   SourceOverlapError,
+  activeRun,
   appendEvent,
+  appendRunEvent,
+  buildBudget,
   createChat,
   createProject,
+  createRun,
   findProjectBySource,
   getChat,
   getItem,
   getProject,
+  getRun,
+  latestRun,
   listEvents,
   listModelCalls,
+  listRunEvents,
+  listRuns,
+  nextQueuedItem,
   philCommentIds,
   recordDelivery,
   recordModelCall,
+  registryHosts,
   setChat,
   setItem,
   updateProject,
+  updateRun,
   upsertItem,
   type Project,
 } from "../src/db/repo";
@@ -198,6 +209,81 @@ test("philCommentIds returns ids from comment_posted events", async () => {
   await appendEvent(db, item.id, "comment_posted", { commentId: "c-2" });
   expect(await philCommentIds(db, item.id)).toEqual(new Set(["c-1", "c-2"]));
   expect((await listEvents(db, item.id)).map((e) => e.kind)).toEqual(["comment_posted", "triaged", "comment_posted"]);
+});
+
+test("createRun and appendRunEvent set last activity", async () => {
+  const project = await createProject(db, projectInput({ sourceRef: "acme/runs", repo: "acme/runs" }));
+  const { item } = await upsertItem(db, project.id, ticket("20"));
+  const run = await createRun(db, item, { attempt: 1, budgetUsd: 5, branch: "phil/#20" });
+  expect(run).toMatchObject({
+    itemId: item.id, projectId: project.id, attempt: 1, status: "queued", stage: "setup", round: 0, branch: "phil/#20",
+    prNumber: null, prUrl: null, draft: false, budgetUsd: 5, spentUsd: 0, question: null, questionKind: null, nudges: [],
+    startedAt: null, endedAt: null, lastActivityAt: null, stageTimes: {}, outcome: null, branchPushed: false,
+  });
+
+  await appendRunEvent(db, run, "stage", "Planning");
+  await appendRunEvent(db, run, "stage", "Building");
+  const events = await listRunEvents(db, run.id);
+  expect(events.map((e) => [e.kind, e.text, e.runId, e.itemId])).toEqual([
+    ["stage", "Planning", run.id, item.id],
+    ["stage", "Building", run.id, item.id],
+  ]);
+  expect((await getRun(db, run.id))?.lastActivityAt).toBe(events[1]?.at);
+  expect(await listRunEvents(db, run.id, events[0]?.id)).toEqual([events[1]]);
+});
+
+test("updateRun patches whitelisted fields, latestRun, activeRun and listRuns read them back", async () => {
+  const project = await createProject(db, projectInput({ sourceRef: "acme/runs2", repo: "acme/runs2" }));
+  const { item } = await upsertItem(db, project.id, ticket("21"));
+  const first = await createRun(db, item, { attempt: 1, budgetUsd: 5, branch: "phil/#21" });
+  expect(await activeRun(db, project.id)).toBeNull();
+  await updateRun(db, first.id, { status: "running", startedAt: 1, nudges: ["use pnpm"], stageTimes: { setup: { start: 1 } }, draft: true, branchPushed: true });
+  expect(await getRun(db, first.id)).toMatchObject({ status: "running", startedAt: 1, nudges: ["use pnpm"], stageTimes: { setup: { start: 1 } }, draft: true, branchPushed: true });
+  expect((await activeRun(db, project.id))?.id).toBe(first.id);
+  await expect(updateRun(db, first.id, { itemId: "x" })).rejects.toThrow();
+  await updateRun(db, first.id, { status: "failed" });
+  const second = await createRun(db, item, { attempt: 2, budgetUsd: 5, branch: "phil/#21-2" });
+  expect((await latestRun(db, item.id))?.id).toBe(second.id);
+  expect((await listRuns(db, item.id)).map((r) => r.attempt)).toEqual([1, 2]);
+  expect(await activeRun(db, project.id)).toBeNull();
+});
+
+test("recordModelCall with runId adds to run spend", async () => {
+  const project = await createProject(db, projectInput({ sourceRef: "acme/runspend", repo: "acme/runspend" }));
+  const { item } = await upsertItem(db, project.id, ticket("22"));
+  const run = await createRun(db, item, { attempt: 1, budgetUsd: 5, branch: "phil/#22" });
+  const call = { itemId: item.id, runId: run.id, step: "build" as const, model: "m", inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0.1 };
+  await recordModelCall(db, call);
+  await recordModelCall(db, call);
+  expect((await getRun(db, run.id))?.spentUsd).toBeCloseTo(0.2, 10);
+  expect((await getItem(db, item.id))?.costUsd).toBeCloseTo(0.2, 10);
+});
+
+test("nextQueuedItem is oldest queued ready item", async () => {
+  const project = await createProject(db, projectInput({ sourceRef: "acme/queue", repo: "acme/queue" }));
+  expect(await nextQueuedItem(db, project.id)).toBeNull();
+  const make = async (id: string, patch: Parameters<typeof setItem>[2]) => {
+    const { item } = await upsertItem(db, project.id, ticket(id));
+    await setItem(db, item.id, patch);
+    return item;
+  };
+  await make("30", { state: "ready" }); // not queued
+  await make("31", { state: "waiting", buildQueuedAt: 1 }); // queued but not ready
+  const later = await make("32", { state: "ready", buildQueuedAt: 300 });
+  const oldest = await make("33", { state: "ready", buildQueuedAt: 200 });
+  expect((await nextQueuedItem(db, project.id))?.id).toBe(oldest.id);
+  await setItem(db, oldest.id, { state: "building" });
+  expect((await nextQueuedItem(db, project.id))?.id).toBe(later.id);
+  expect((await getItem(db, later.id))?.buildQueuedAt).toBe(300);
+  expect((await getItem(db, later.id))?.createdAt).toEqual(expect.any(Number));
+});
+
+test("registryHosts maps npm and pypi", () => {
+  const project = { ...projectInput({ settings: { registries: ["npm", "pypi"] } }), id: "p" };
+  expect(registryHosts(project)).toEqual(["registry.npmjs.org", "pypi.org", "files.pythonhosted.org"]);
+  expect(registryHosts({ ...project, settings: {} })).toEqual([]);
+  expect(buildBudget(project)).toBe(5);
+  expect(buildBudget({ ...project, settings: { buildBudgetUsd: 12 } })).toBe(12);
 });
 
 test("chats can be created, read and updated", async () => {

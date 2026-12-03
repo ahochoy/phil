@@ -61,7 +61,9 @@ export function item(over: Partial<Item>): Item {
     threadId: "t1",
     costUsd: 0.0123,
     pendingSince: null,
+    buildQueuedAt: null,
     updatedAt: Date.parse("2026-12-02T10:00:00Z"),
+    createdAt: Date.parse("2026-12-02T09:00:00Z"),
     needsAttention: null,
     ...over,
   };

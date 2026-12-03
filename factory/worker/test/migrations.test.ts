@@ -2,6 +2,7 @@ import { applyD1Migrations, type D1Migration } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeAll, expect, test } from "vitest";
 import { d1Sql } from "../src/db/sql";
+import { getItem, setItem } from "../src/db/repo";
 
 const db = d1Sql(env.DB);
 let migrations: D1Migration[];
@@ -19,6 +20,38 @@ const migration = (prefix: string) => {
 const run = async (m: D1Migration) => {
   for (const query of m.queries) await env.DB.prepare(query).run();
 };
+
+test("0005 keeps items and allows the run states", async () => {
+  // Back to items as 0002 made it (0004 never touched it), with a row, then 0005 again. The model_calls
+  // column 0005 adds is already there and can't be added twice, so that statement is skipped.
+  await env.DB.prepare("DROP TABLE run_events").run();
+  await env.DB.prepare("DROP TABLE runs").run();
+  await env.DB.prepare("DROP TABLE items").run();
+  for (const query of migration("0002").queries) {
+    if (/CREATE TABLE items\b|CREATE INDEX items_by_project/.test(query)) await env.DB.prepare(query).run();
+  }
+  await db.run(
+    `INSERT INTO projects (id, name, source_kind, source_ref, repo, status, created_at, updated_at)
+     VALUES ('proj-m5', 'p', 'github', 'acme/m5', 'acme/m5', 'active', 1, 1)`,
+    [],
+  );
+  await db.run(
+    `INSERT INTO items (id, project_id, source_kind, external_id, external_key, external_url, title, state, thread_id, cost_usd, created_at, updated_at)
+     VALUES ('item-1', 'proj-m5', 'github', '7', '#7', 'https://github.com/acme/app/issues/7', 'A ticket', 'ready', 'item:item-1', 0.5, 10, 20)`,
+    [],
+  );
+  for (const query of migration("0005").queries) {
+    if (!/ALTER TABLE model_calls/.test(query)) await env.DB.prepare(query).run();
+  }
+
+  const row = await db.first<Record<string, unknown>>("SELECT * FROM items WHERE id = 'item-1'", []);
+  expect(row).toMatchObject({ title: "A ticket", state: "ready", cost_usd: 0.5, created_at: 10, updated_at: 20, build_queued_at: null });
+  await setItem(db, "item-1", { state: "pr_open" });
+  expect((await getItem(db, "item-1"))?.state).toBe("pr_open");
+  await expect(db.run("UPDATE items SET state = 'unknown' WHERE id = 'item-1'", [])).rejects.toThrow();
+  const index = await db.first<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'items_by_project'", []);
+  expect(index?.name).toBe("items_by_project");
+});
 
 test("0004 keeps the chat_changes rows 0003 made, and adds applying, url and claimed_at", async () => {
   // Back to the table as 0003 left it, with rows in every status, then 0004 again.

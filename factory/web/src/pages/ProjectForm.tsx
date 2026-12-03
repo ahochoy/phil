@@ -17,7 +17,17 @@ type Values = {
   actionMode: "cautious" | "trusted";
 };
 
-const emptyModels = (): Record<Step, string> => ({ converse: "", readiness: "", triage: "", classify_mention: "", match_ticket: "" });
+const emptyModels = (): Record<Step, string> => ({
+  converse: "",
+  readiness: "",
+  triage: "",
+  classify_mention: "",
+  match_ticket: "",
+  plan: "",
+  build: "",
+  review: "",
+  review_strong: "",
+});
 const blank: Values = {
   name: "",
   sourceKind: "github",

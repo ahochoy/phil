@@ -154,6 +154,17 @@ describe("projects", () => {
     expect(bad.status).toBe(400);
   });
 
+  test("settings accept buildBudgetUsd and registries, reject unknown registry", async () => {
+    const project = await seedProject();
+    const ok = await api(`/api/projects/${project.id}`, { method: "PATCH", json: { settings: { buildBudgetUsd: 8, registries: ["npm", "pypi"] } } });
+    expect(ok.status).toBe(200);
+    expect((await getProject(db, project.id))?.settings).toEqual({ buildBudgetUsd: 8, registries: ["npm", "pypi"] });
+    const bad = await api(`/api/projects/${project.id}`, { method: "PATCH", json: { settings: { registries: ["maven"] } } });
+    expect(bad.status).toBe(400);
+    const tooBig = await api(`/api/projects/${project.id}`, { method: "PATCH", json: { settings: { buildBudgetUsd: 5000 } } });
+    expect(tooBig.status).toBe(400);
+  });
+
   test("PATCH other fields go through updateProject, not the agent", async () => {
     const project = await seedProject();
     const res = await api(`/api/projects/${project.id}`, { method: "PATCH", json: { name: "Renamed", contextMd: "Use pnpm." } });

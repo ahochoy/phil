@@ -2,10 +2,18 @@
 // same-origin relative URL; the browser adds the Access cookie, Origin and Sec-Fetch-Site itself.
 
 export type SourceKind = "github" | "linear";
-export type Step = "converse" | "readiness" | "triage" | "classify_mention" | "match_ticket";
-export const STEPS: Step[] = ["converse", "readiness", "triage", "classify_mention", "match_ticket"];
+export type Step = "converse" | "readiness" | "triage" | "classify_mention" | "match_ticket" | "plan" | "build" | "review" | "review_strong";
+export const STEPS: Step[] = ["converse", "readiness", "triage", "classify_mention", "match_ticket", "plan", "build", "review", "review_strong"];
 
-export type ProjectSettings = { models?: Partial<Record<Step, string>>; trace?: boolean; logPayloads?: boolean; actionMode?: "cautious" | "trusted" };
+export type Registry = "npm" | "pypi" | "crates" | "go" | "rubygems";
+export type ProjectSettings = {
+  models?: Partial<Record<Step, string>>;
+  trace?: boolean;
+  logPayloads?: boolean;
+  actionMode?: "cautious" | "trusted";
+  buildBudgetUsd?: number;
+  registries?: Registry[];
+};
 export type Project = {
   id: string;
   name: string;
@@ -21,7 +29,7 @@ export type Project = {
 };
 export type ProjectInput = Omit<Project, "id" | "sourceParentRef"> & { sourceParentRef?: string | null };
 
-export type ItemState = "triaging" | "checking" | "waiting" | "ready" | "dropped";
+export type ItemState = "triaging" | "checking" | "waiting" | "ready" | "dropped" | "building" | "pr_open" | "failed" | "stopped";
 /** Why an item is stuck with nothing scheduled (worker/src/db/repo.ts, NeedsAttention). */
 export type NeedsAttention = "check_failed" | "parked" | null;
 export type Item = {
@@ -39,9 +47,38 @@ export type Item = {
   threadId: string;
   costUsd: number;
   pendingSince: number | null;
+  buildQueuedAt: number | null;
   updatedAt: number;
+  createdAt: number;
   needsAttention: NeedsAttention;
 };
+export type RunStatus = "queued" | "running" | "needs_you" | "held" | "stopped" | "failed" | "pr_open";
+export type RunStage = "setup" | "plan" | "build" | "review" | "pr";
+export type Run = {
+  id: string;
+  itemId: string;
+  projectId: string;
+  attempt: number;
+  status: RunStatus;
+  stage: RunStage;
+  round: number;
+  branch: string | null;
+  prNumber: number | null;
+  prUrl: string | null;
+  draft: boolean;
+  budgetUsd: number;
+  spentUsd: number;
+  question: string | null;
+  questionKind: "ask" | "budget" | null;
+  nudges: string[];
+  startedAt: number | null;
+  endedAt: number | null;
+  lastActivityAt: number | null;
+  stageTimes: Partial<Record<RunStage, { start: number; end?: number }>>;
+  outcome: string | null;
+  branchPushed: boolean;
+};
+export type RunEvent = { id: number; runId: string; itemId: string; at: number; kind: string; text: string };
 export type ItemEvent = { id: string; itemId: string | null; at: number; kind: string; detail: Record<string, unknown> };
 export type ModelCall = {
   id: string;
