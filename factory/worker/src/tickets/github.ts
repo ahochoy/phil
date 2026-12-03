@@ -2,11 +2,15 @@ import type { Env } from "../env";
 import { isMention } from "./mention";
 import {
   BadSignatureError,
+  ChangeRefusedError,
+  changeLabels,
   listLimit,
   MissingDeliveryError,
+  refuseLocally,
   UnsupportedError,
   type Ticket,
   type TicketAdapter,
+  type TicketChanges,
   type TicketComment,
   type TicketEvent,
   type TicketFilters,
@@ -195,6 +199,8 @@ type GhIssueFull = GhIssue & {
 
 // Filters GitHub issues have no counterpart for, in the order they are checked.
 const UNSUPPORTED_FILTERS = ["priority", "status", "projectId", "cycleId", "dueBefore"] as const satisfies ReadonlyArray<keyof TicketFilters>;
+// Changes GitHub issues have no field for; milestone and labels are the ones it carries.
+const UNSUPPORTED_CHANGES = ["priority", "projectId", "cycleId", "dueDate"] as const satisfies ReadonlyArray<keyof TicketChanges>;
 // `#12`, `12`, or `owner/repo#12`.
 const ISSUE_KEY = /^(?:([\w.-]+\/[\w.-]+))?#?(\d+)$/;
 
@@ -286,12 +292,65 @@ export function githubAdapter(env: Env, repo: string, fetchImpl: typeof fetch = 
   const withoutPullRequests = (issues: GhIssueFull[]) =>
     issues.filter((i) => !i.pull_request && i.repository_url?.toLowerCase().endsWith(`/repos/${repo}`.toLowerCase())).map((i) => toTicket(i));
 
+  async function fetchTicket(externalId: string): Promise<Ticket> {
+    const issue = (await (await expectOk(await api(`/repos/${repo}/issues/${externalId}`), "get issue")).json()) as GhIssueFull;
+    const comments = (await (await expectOk(await api(`/repos/${repo}/issues/${externalId}/comments?per_page=100`), "list comments")).json()) as GhComment[];
+    return toTicket(issue, comments.map(toComment));
+  }
+
+  async function addLabels(externalId: string, labels: string[]): Promise<void> {
+    await expectOk(await api(`/repos/${repo}/issues/${externalId}/labels`, { method: "POST", body: { labels } }), "add label");
+  }
+
+  async function removeLabel(externalId: string, label: string): Promise<void> {
+    const response = await api(`/repos/${repo}/issues/${externalId}/labels/${encodeURIComponent(label)}`, { method: "DELETE" });
+    if (response.status === 404) return; // already gone
+    await expectOk(response, "remove label");
+  }
+
+  /**
+   * Proves the issue is this repo's and every milestone and label the changes name exists in it, with no
+   * writes. Returns the labels by their repo names, since adding a label GitHub doesn't know creates it.
+   */
+  async function resolveChanges(id: string, changes: TicketChanges): Promise<{ externalId: string; addLabels: string[]; removeLabels: string[] }> {
+    const externalId = issueNumber(id);
+    for (const name of UNSUPPORTED_CHANGES) {
+      if (changes[name] !== undefined) throw new UnsupportedError(`${name} isn't available on GitHub`);
+    }
+    refuseLocally(changes);
+
+    const response = await api(`/repos/${repo}/issues/${externalId}`);
+    if (response.status === 404 || response.status === 410) throw new ChangeRefusedError("That ticket isn't in this project.");
+    const issue = (await (await expectOk(response, "get issue")).json()) as GhIssueFull;
+    if (issue.pull_request || !issue.repository_url?.toLowerCase().endsWith(`/repos/${repo}`.toLowerCase())) {
+      throw new ChangeRefusedError("That ticket isn't in this project.");
+    }
+
+    if (changes.milestoneId !== undefined && changes.milestoneId !== null) {
+      const refused = new ChangeRefusedError("That milestone isn't in this repo.");
+      if (!/^\d+$/.test(changes.milestoneId)) throw refused;
+      const found = await api(`/repos/${repo}/milestones/${changes.milestoneId}`);
+      if (found.status === 404 || found.status === 410) throw refused;
+      const milestone = (await (await expectOk(found, "get milestone")).json()) as { number: number; state: string };
+      if (milestone.state !== "open" || String(milestone.number) !== changes.milestoneId) throw refused;
+    }
+
+    // GitHub matches label names without regard to case; the answer carries the repo's own spelling.
+    const repoLabels = async (names: string[] | undefined) => {
+      const out: string[] = [];
+      for (const name of changeLabels(names)) {
+        const found = await api(`/repos/${repo}/labels/${encodeURIComponent(name)}`);
+        if (found.status === 404) throw new ChangeRefusedError(`There's no label named ${name}.`);
+        out.push(((await (await expectOk(found, "get label")).json()) as { name: string }).name);
+      }
+      return out;
+    };
+    return { externalId, addLabels: await repoLabels(changes.addLabels), removeLabels: await repoLabels(changes.removeLabels) };
+  }
+
   return {
     async getTicket(id) {
-      const externalId = issueNumber(id);
-      const issue = (await (await expectOk(await api(`/repos/${repo}/issues/${externalId}`), "get issue")).json()) as GhIssueFull;
-      const comments = (await (await expectOk(await api(`/repos/${repo}/issues/${externalId}/comments?per_page=100`), "list comments")).json()) as GhComment[];
-      return toTicket(issue, comments.map(toComment));
+      return fetchTicket(issueNumber(id));
     },
 
     async searchTickets(text, opts) {
@@ -321,15 +380,11 @@ export function githubAdapter(env: Env, repo: string, fetchImpl: typeof fetch = 
     },
 
     async addLabel(id, label) {
-      const externalId = issueNumber(id);
-      await expectOk(await api(`/repos/${repo}/issues/${externalId}/labels`, { method: "POST", body: { labels: [label] } }), "add label");
+      await addLabels(issueNumber(id), [label]);
     },
 
     async removeLabel(id, label) {
-      const externalId = issueNumber(id);
-      const response = await api(`/repos/${repo}/issues/${externalId}/labels/${encodeURIComponent(label)}`, { method: "DELETE" });
-      if (response.status === 404) return; // already gone
-      await expectOk(response, "remove label");
+      await removeLabel(issueNumber(id), label);
     },
 
     async findTicket(key) {
@@ -372,6 +427,22 @@ export function githubAdapter(env: Env, repo: string, fetchImpl: typeof fetch = 
         milestones: milestones.map((m) => ({ id: String(m.number), name: m.title })),
         labels: labels.map((l) => l.name),
       };
+    },
+
+    async validateChanges(id, changes) {
+      await resolveChanges(id, changes);
+    },
+
+    async updateTicket(id, changes) {
+      const resolved = await resolveChanges(id, changes);
+      const { externalId } = resolved;
+      if (changes.milestoneId !== undefined) {
+        const milestone = changes.milestoneId === null ? null : Number(changes.milestoneId);
+        await expectOk(await api(`/repos/${repo}/issues/${externalId}`, { method: "PATCH", body: { milestone } }), "set milestone");
+      }
+      if (resolved.addLabels.length) await addLabels(externalId, resolved.addLabels);
+      for (const label of resolved.removeLabels) await removeLabel(externalId, label);
+      return fetchTicket(externalId);
     },
   };
 }

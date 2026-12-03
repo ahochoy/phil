@@ -2,11 +2,15 @@ import type { Env } from "../env";
 import { isMention } from "./mention";
 import {
   BadSignatureError,
+  ChangeRefusedError,
+  changeLabels,
   listLimit,
+  refuseLocally,
   type PlanningOptions,
   type Priority,
   type Ticket,
   type TicketAdapter,
+  type TicketChanges,
   type TicketComment,
   type TicketEvent,
   type TicketFilters,
@@ -514,6 +518,91 @@ export function linearAdapter(
     return created.issueLabelCreate.issueLabel.id;
   }
 
+  /**
+   * Looks up one object a change names. Null when Linear has no such object ("Entity not found"), so the
+   * caller refuses the change; any other failure throws.
+   */
+  async function lookup<T>(query: string, variables: Record<string, unknown>, what: string): Promise<T | null> {
+    const result = await gqlResult<T>(query, variables, what);
+    if (result.data && !result.errors?.length) return result.data;
+    const notFound = !result.errors?.length || result.errors.every((e) => /not found/i.test(e.message ?? ""));
+    if (notFound) return null;
+    throw new Error(`Linear ${what} failed: graphql error`);
+  }
+
+  type ProjectTeams = { id: string; teams: { nodes: Array<{ id: string }> } };
+  // Asks only whether this team is among the project's teams, so a project shared by many teams still answers.
+  const PROJECT_TEAMS = `teams(filter: { id: { eq: $teamId } }) { nodes { id } }`;
+  const projectInTeam = (project: ProjectTeams | null | undefined) => project?.teams.nodes.some((t) => t.id === teamId) === true;
+
+  /**
+   * Proves the issue and every project, cycle, milestone and label the changes name belong to this team
+   * (and project, when scoped), and maps the changes to an IssueUpdateInput. It only reads: the token is
+   * workspace-wide, and in trusted mode nothing else stands between the model and the write.
+   */
+  async function resolveChanges(id: string, changes: TicketChanges): Promise<Record<string, unknown>> {
+    const externalId = issueId(id);
+    refuseLocally(changes);
+    const priority = changes.priority;
+    if (priority !== undefined && asPriority(priority) === null) throw new ChangeRefusedError("Priority must be 0 (none) to 4 (low).");
+    if (changes.projectId !== undefined && projectId !== undefined) throw new ChangeRefusedError("This project can't move tickets to another project.");
+
+    const found = await lookup<{ issue: GqlIssue | null }>(`query($id: String!) { issue(id: $id) { team { id } project { id } } }`, { id: externalId }, "scope check");
+    if (!found?.issue || !inScope(found.issue)) throw new ChangeRefusedError("That ticket isn't in this project.");
+
+    const input: Record<string, unknown> = {};
+    if (priority !== undefined) input.priority = priority;
+
+    if (changes.projectId !== undefined && changes.projectId !== null) {
+      const data = UUID.test(changes.projectId)
+        ? await lookup<{ project: ProjectTeams | null }>(`query($id: String!, $teamId: ID) { project(id: $id) { id ${PROJECT_TEAMS} } }`, { id: changes.projectId, teamId }, "project lookup")
+        : null;
+      if (data?.project?.id !== changes.projectId || !projectInTeam(data.project)) throw new ChangeRefusedError("Project isn't in this team.");
+    }
+    if (changes.projectId !== undefined) input.projectId = changes.projectId;
+
+    if (changes.cycleId !== undefined && changes.cycleId !== null) {
+      const data = UUID.test(changes.cycleId)
+        ? await lookup<{ cycle: { id: string; team?: { id: string } | null } | null }>(`query($id: String!) { cycle(id: $id) { id team { id } } }`, { id: changes.cycleId }, "cycle lookup")
+        : null;
+      if (data?.cycle?.id !== changes.cycleId || data.cycle.team?.id !== teamId) throw new ChangeRefusedError("Cycle isn't in this team.");
+    }
+    if (changes.cycleId !== undefined) input.cycleId = changes.cycleId;
+
+    if (changes.milestoneId !== undefined && changes.milestoneId !== null) {
+      type Milestone = { id: string; project?: ProjectTeams | null };
+      const data = UUID.test(changes.milestoneId)
+        ? await lookup<{ projectMilestone: Milestone | null }>(
+            `query($id: String!, $teamId: ID) { projectMilestone(id: $id) { id project { id ${PROJECT_TEAMS} } } }`,
+            { id: changes.milestoneId, teamId },
+            "milestone lookup",
+          )
+        : null;
+      const milestone = data?.projectMilestone;
+      if (milestone?.id !== changes.milestoneId || !projectInTeam(milestone.project)) throw new ChangeRefusedError("Milestone isn't in this team.");
+      // The project the ticket will be in once the change lands: the one it names, else its current one.
+      const resultingProject = changes.projectId !== undefined ? changes.projectId : (found.issue.project?.id ?? null);
+      if (resultingProject === null || milestone.project?.id !== resultingProject) throw new ChangeRefusedError("That milestone belongs to another project.");
+    }
+    if (changes.milestoneId !== undefined) input.projectMilestoneId = changes.milestoneId;
+
+    if (changes.dueDate !== undefined) input.dueDate = changes.dueDate;
+
+    // Labels are the team's existing ones; a change never creates a label.
+    const labelIds = async (names: string[] | undefined) => {
+      const ids: string[] = [];
+      for (const name of changeLabels(names)) {
+        const lid = await labelId(name, false);
+        if (!lid) throw new ChangeRefusedError(`There's no label named ${name}.`);
+        ids.push(lid);
+      }
+      return ids;
+    };
+    if (changes.addLabels !== undefined) input.addedLabelIds = await labelIds(changes.addLabels);
+    if (changes.removeLabels !== undefined) input.removedLabelIds = await labelIds(changes.removeLabels);
+    return input;
+  }
+
   return {
     async getTicket(id) {
       const externalId = issueId(id);
@@ -656,6 +745,24 @@ export function linearAdapter(
         milestones: [],
         labels: [...new Set(data.team.labels.nodes.map((l) => l.name))],
       };
+    },
+
+    async validateChanges(id, changes) {
+      await resolveChanges(id, changes);
+    },
+
+    async updateTicket(id, changes) {
+      const input = await resolveChanges(id, changes);
+      const data = await gql<{ issueUpdate: { success: boolean; issue: GqlIssue | null } }>(
+        `mutation($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success issue { ${ISSUE_FIELDS} ${COMMENT_FIELDS} } } }`,
+        { id: issueId(id), input },
+        "update issue",
+      );
+      const issue = data.issueUpdate.issue;
+      if (!data.issueUpdate.success || !issue) throw new Error("Linear update issue failed: not applied");
+      // Checked again on the result: a ticket moved out of scope meanwhile is not handed back as ours.
+      if (!inScope(issue)) throw new Error("issue out of scope");
+      return toTicket(issue);
     },
   };
 }

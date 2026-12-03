@@ -79,6 +79,12 @@ class FakeAdapter implements TicketAdapter {
   async listPlanning(): Promise<PlanningOptions> {
     throw new Error("not used");
   }
+  async validateChanges(): Promise<void> {
+    throw new Error("not used");
+  }
+  async updateTicket(): Promise<Ticket> {
+    throw new Error("not used");
+  }
 }
 
 type TriageStep = Triage | JudgeError;

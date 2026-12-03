@@ -9,7 +9,7 @@ import {
   linearIssueRef,
   parseLinearWebhook,
 } from "../../src/tickets/linear";
-import { BadSignatureError } from "../../src/tickets/types";
+import { BadSignatureError, ChangeRefusedError } from "../../src/tickets/types";
 import commentByApp from "../fixtures/linear/comment_by_app.json";
 import commentMention from "../fixtures/linear/comment_mention.json";
 import commentMentionById from "../fixtures/linear/comment_mention_by_id.json";
@@ -725,6 +725,171 @@ describe("linearAdapter", () => {
       await expect(adapter.removeLabel(ISSUE, "phil")).rejects.toThrow("issue out of scope");
       expect(gqlCalls(calls).filter((c) => c.json!.query.startsWith("mutation"))).toHaveLength(0);
     }
+  });
+
+  describe("ticket changes", () => {
+    const CYCLE = "66666666-6666-4666-8666-666666666666";
+    const MILESTONE = "77777777-7777-4777-8777-777777777777";
+    const OTHER_PROJECT = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    const LABELS: Record<string, string> = { bug: "label-bug", "needs info": "label-ni" };
+
+    type Lookups = { issue?: unknown; cycleTeam?: string; projectTeams?: string[]; milestoneProject?: string; milestoneTeams?: string[] };
+    // Answers each lookup the way Linear would for an in-scope ticket, unless a lookup is overridden.
+    function changeFetch(over: Lookups = {}) {
+      return makeFetch((c) => {
+        const q = c.json!.query;
+        const v = c.json!.variables;
+        if (q.includes(SCOPE_QUERY_MARK)) return over.issue ?? IN_SCOPE;
+        if (q.includes("cycle(id:")) return { data: { cycle: { id: v.id, team: { id: over.cycleTeam ?? TEAM } } } };
+        if (q.includes("projectMilestone(id:")) {
+          const teams = (over.milestoneTeams ?? [TEAM]).map((id) => ({ id }));
+          return { data: { projectMilestone: { id: v.id, project: { id: over.milestoneProject ?? PROJECT, teams: { nodes: teams } } } } };
+        }
+        if (q.includes("project(id:")) return { data: { project: { id: v.id, teams: { nodes: (over.projectTeams ?? [TEAM]).map((id) => ({ id })) } } } };
+        if (q.includes("labels(filter")) {
+          const id = LABELS[String(v.name).toLowerCase()];
+          return { data: { team: { labels: { nodes: id ? [{ id, name: v.name }] : [] } } } };
+        }
+        if (q.includes("issueUpdate")) return { data: { issueUpdate: { success: true, issue: issueNode(1, { priority: 1 }) } } };
+        return undefined;
+      });
+    }
+    const mutations = (calls: Call[]) => gqlCalls(calls).filter((c) => c.json!.query.startsWith("mutation"));
+
+    test("linear updateTicket sends one issueUpdate with mapped input", async () => {
+      const { calls, impl } = changeFetch();
+      const ticket = await adapterFor(impl).updateTicket(ISSUE, {
+        priority: 1,
+        cycleId: CYCLE,
+        milestoneId: MILESTONE,
+        dueDate: "2026-12-20",
+        addLabels: ["Bug"],
+        removeLabels: ["needs info"],
+      });
+      const sent = mutations(calls);
+      expect(sent).toHaveLength(1);
+      expect(sent[0].json!.query).toContain("issueUpdate(id: $id, input: $input)");
+      expect(sent[0].json!.variables).toEqual({
+        id: ISSUE,
+        input: { priority: 1, cycleId: CYCLE, projectMilestoneId: MILESTONE, dueDate: "2026-12-20", addedLabelIds: ["label-bug"], removedLabelIds: ["label-ni"] },
+      });
+      // The scope check runs before the write, and every id travels as a variable.
+      const all = gqlCalls(calls);
+      expect(all.findIndex((c) => c.json!.query.includes(SCOPE_QUERY_MARK))).toBeLessThan(all.indexOf(sent[0]));
+      for (const call of all) for (const value of [ISSUE, CYCLE, MILESTONE, "2026-12-20"]) expect(call.json!.query).not.toContain(value);
+      expect(ticket.externalKey).toBe("ENG-1");
+      expect(ticket.planning.priority).toBe(1);
+    });
+
+    test("null clears a field, and validateChanges makes no writes", async () => {
+      const { calls, impl } = changeFetch();
+      const adapter = adapterFor(impl);
+      await adapter.validateChanges(ISSUE, { priority: 2, cycleId: CYCLE, milestoneId: MILESTONE, dueDate: "2026-12-20", addLabels: ["bug"] });
+      expect(mutations(calls)).toHaveLength(0);
+      await adapter.updateTicket(ISSUE, { cycleId: null, milestoneId: null, dueDate: null });
+      expect(mutations(calls)[0].json!.variables.input).toEqual({ cycleId: null, projectMilestoneId: null, dueDate: null });
+    });
+
+    test("refuses a cycle from another team", async () => {
+      const { calls, impl } = changeFetch({ cycleTeam: OTHER_TEAM });
+      const adapter = adapterFor(impl);
+      for (const call of [() => adapter.validateChanges(ISSUE, { cycleId: CYCLE }), () => adapter.updateTicket(ISSUE, { cycleId: CYCLE })]) {
+        const error = await call().catch((e: Error) => e);
+        expect(error).toBeInstanceOf(ChangeRefusedError);
+        expect((error as Error).message).toBe("Cycle isn't in this team.");
+      }
+      expect(mutations(calls)).toHaveLength(0);
+      // An id that isn't a UUID, or one Linear can't find, is refused the same way.
+      await expect(adapter.updateTicket(ISSUE, { cycleId: "ENG°12" })).rejects.toThrow("Cycle isn't in this team.");
+      const missing = makeFetch((c) => (c.json!.query.includes(SCOPE_QUERY_MARK) ? IN_SCOPE : { errors: [{ message: "Entity not found: Cycle" }] }));
+      await expect(adapterFor(missing.impl).updateTicket(ISSUE, { cycleId: CYCLE })).rejects.toThrow("Cycle isn't in this team.");
+      expect(mutations(missing.calls)).toHaveLength(0);
+    });
+
+    test("refuses the phil label", async () => {
+      const { calls, impl } = changeFetch();
+      const adapter = adapterFor(impl);
+      for (const changes of [{ addLabels: ["phil"] }, { removeLabels: ["PHIL"] }, { addLabels: ["bug", " Phil "] }]) {
+        const error = await adapter.updateTicket(ISSUE, changes).catch((e: Error) => e);
+        expect(error).toBeInstanceOf(ChangeRefusedError);
+        expect((error as Error).message).toBe("The phil label is changed by picking up, not directly.");
+      }
+      expect(mutations(calls)).toHaveLength(0);
+    });
+
+    test("refuses an unknown label, and never creates one", async () => {
+      const { calls, impl } = changeFetch();
+      const adapter = adapterFor(impl);
+      await expect(adapter.updateTicket(ISSUE, { addLabels: ["bug", "nope"] })).rejects.toThrow(new ChangeRefusedError("There's no label named nope."));
+      await expect(adapter.updateTicket(ISSUE, { removeLabels: ["gone"] })).rejects.toThrow("There's no label named gone.");
+      expect(mutations(calls)).toHaveLength(0);
+      for (const call of gqlCalls(calls)) expect(call.json!.query).not.toContain("issueLabelCreate");
+    });
+
+    test("project-scoped project can't change projectId", async () => {
+      const { calls, impl } = changeFetch();
+      const adapter = adapterFor(impl);
+      for (const projectId of [OTHER_PROJECT, null, PROJECT]) {
+        await expect(adapter.updateTicket(ISSUE, { projectId })).rejects.toThrow(new ChangeRefusedError("This project can't move tickets to another project."));
+      }
+      expect(mutations(calls)).toHaveLength(0);
+    });
+
+    test("a team-scoped project moves tickets only between the team's projects", async () => {
+      const teamIssue = { data: { issue: { team: { id: TEAM }, project: null } } };
+      const ok = changeFetch({ issue: teamIssue });
+      await adapterFor(ok.impl, { teamId: TEAM }).updateTicket(ISSUE, { projectId: OTHER_PROJECT });
+      expect(mutations(ok.calls)[0].json!.variables.input).toEqual({ projectId: OTHER_PROJECT });
+      const project = gqlCalls(ok.calls).find((c) => c.json!.query.includes("project(id:"))!;
+      expect(project.json!.variables).toEqual({ id: OTHER_PROJECT, teamId: TEAM });
+
+      const foreign = changeFetch({ issue: teamIssue, projectTeams: [OTHER_TEAM] });
+      await expect(adapterFor(foreign.impl, { teamId: TEAM }).updateTicket(ISSUE, { projectId: OTHER_PROJECT })).rejects.toThrow(
+        new ChangeRefusedError("Project isn't in this team."),
+      );
+      expect(mutations(foreign.calls)).toHaveLength(0);
+    });
+
+    test("a milestone must be in the team and in the ticket's resulting project", async () => {
+      const otherProject = changeFetch({ milestoneProject: OTHER_PROJECT });
+      await expect(adapterFor(otherProject.impl).updateTicket(ISSUE, { milestoneId: MILESTONE })).rejects.toThrow(
+        new ChangeRefusedError("That milestone belongs to another project."),
+      );
+      const otherTeam = changeFetch({ milestoneTeams: [OTHER_TEAM] });
+      await expect(adapterFor(otherTeam.impl).updateTicket(ISSUE, { milestoneId: MILESTONE })).rejects.toThrow(new ChangeRefusedError("Milestone isn't in this team."));
+
+      // Team-scoped: the resulting project is the one the change names, and no project means no milestone.
+      const teamIssue = { data: { issue: { team: { id: TEAM }, project: { id: PROJECT } } } };
+      const moving = changeFetch({ issue: teamIssue, milestoneProject: OTHER_PROJECT });
+      await adapterFor(moving.impl, { teamId: TEAM }).updateTicket(ISSUE, { projectId: OTHER_PROJECT, milestoneId: MILESTONE });
+      expect(mutations(moving.calls)[0].json!.variables.input).toEqual({ projectId: OTHER_PROJECT, projectMilestoneId: MILESTONE });
+      const leaving = changeFetch({ issue: teamIssue });
+      await expect(adapterFor(leaving.impl, { teamId: TEAM }).updateTicket(ISSUE, { projectId: null, milestoneId: MILESTONE })).rejects.toThrow(
+        "That milestone belongs to another project.",
+      );
+      for (const f of [otherProject, otherTeam, leaving]) expect(mutations(f.calls)).toHaveLength(0);
+    });
+
+    test("refuses a ticket out of scope", async () => {
+      const wrongTeam = { data: { issue: { team: { id: OTHER_TEAM }, project: { id: PROJECT } } } };
+      const wrongProject = { data: { issue: { team: { id: TEAM }, project: { id: OTHER_PROJECT } } } };
+      const notFound = { errors: [{ message: "Entity not found: Issue" }] };
+      for (const issue of [wrongTeam, wrongProject, notFound]) {
+        const { calls, impl } = changeFetch({ issue });
+        await expect(adapterFor(impl).updateTicket(ISSUE, { priority: 2 })).rejects.toThrow(new ChangeRefusedError("That ticket isn't in this project."));
+        expect(mutations(calls)).toHaveLength(0);
+      }
+    });
+
+    test("refuses a bad due date or priority before any request", async () => {
+      const { calls, impl } = changeFetch();
+      const adapter = adapterFor(impl);
+      for (const dueDate of ["2026-13-01", "12/20/2026", "2026-02-30", "2026-12-20T00:00:00Z", ""]) {
+        await expect(adapter.updateTicket(ISSUE, { dueDate })).rejects.toThrow(new ChangeRefusedError("Due date must be YYYY-MM-DD."));
+      }
+      await expect(adapter.updateTicket(ISSUE, { priority: 7 as never })).rejects.toThrow(ChangeRefusedError);
+      expect(calls).toHaveLength(0);
+    });
   });
 
   test("the scope check passes ids as variables", async () => {

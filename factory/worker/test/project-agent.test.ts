@@ -90,6 +90,12 @@ class FakeAdapter implements TicketAdapter {
   async listPlanning(): Promise<PlanningOptions> {
     throw new Error("not used");
   }
+  async validateChanges(): Promise<void> {
+    throw new Error("not used");
+  }
+  async updateTicket(): Promise<Ticket> {
+    throw new Error("not used");
+  }
 }
 
 const READY: Readiness = { ready: true, questions: [], missing: [], summary: "Gift wrap at checkout." };

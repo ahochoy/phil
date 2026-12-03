@@ -65,6 +65,18 @@ export type PlanningOptions = {
   labels: string[];
 };
 
+// A change to a ticket's plan. Undefined leaves a field as it is; null clears it. Labels are names,
+// matched case-insensitively among the ones that already exist (never created).
+export type TicketChanges = {
+  priority?: Priority;
+  projectId?: string | null;
+  cycleId?: string | null;
+  milestoneId?: string | null;
+  dueDate?: string | null; // YYYY-MM-DD
+  addLabels?: string[];
+  removeLabels?: string[];
+};
+
 export type TicketEvent = {
   deliveryId: string;
   kind: "mention" | "labeled" | "unlabeled" | "commented" | "edited" | "closed" | "reopened";
@@ -92,6 +104,13 @@ export interface TicketAdapter {
   /** Open tickets only. `limit` defaults to 20 and is capped at 50. */
   listTickets(filters: TicketFilters): Promise<Ticket[]>;
   listPlanning(): Promise<PlanningOptions>;
+  /**
+   * Proves the ticket and everything the changes name are in this project's scope, with no writes.
+   * Throws ChangeRefusedError (or UnsupportedError for a field the system lacks).
+   */
+  validateChanges(externalId: string, changes: TicketChanges): Promise<void>;
+  /** Validates as validateChanges does, then applies the changes and returns the updated ticket. */
+  updateTicket(externalId: string, changes: TicketChanges): Promise<Ticket>;
 }
 
 export const DEFAULT_LIST_LIMIT = 20;
@@ -108,6 +127,51 @@ export class UnsupportedError extends Error {
     super(message);
     this.name = "UnsupportedError";
   }
+}
+
+/**
+ * Thrown when a ticket change is refused: the ticket or something it names is out of scope, or a value
+ * is malformed. The message is shown to the model and the user, so it says what was wrong in plain words.
+ */
+export class ChangeRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ChangeRefusedError";
+  }
+}
+
+/** Labels a change names, trimmed and without repeats (case-insensitive). */
+export function changeLabels(names: string[] | undefined): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of names ?? []) {
+    const name = raw.trim();
+    if (seen.has(name.toLowerCase())) continue;
+    seen.add(name.toLowerCase());
+    out.push(name);
+  }
+  return out;
+}
+
+/**
+ * The checks that need no lookup, shared by both adapters: the phil label is changed only by picking a
+ * ticket up (it starts and stops work), and a due date must be a real calendar date.
+ */
+export function refuseLocally(changes: TicketChanges): void {
+  for (const name of [...changeLabels(changes.addLabels), ...changeLabels(changes.removeLabels)]) {
+    if (name.toLowerCase() === "phil") throw new ChangeRefusedError("The phil label is changed by picking up, not directly.");
+  }
+  if (changes.dueDate !== undefined && changes.dueDate !== null && !isCalendarDate(changes.dueDate)) {
+    throw new ChangeRefusedError("Due date must be YYYY-MM-DD.");
+  }
+}
+
+function isCalendarDate(value: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return false;
+  const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
 }
 
 /** Thrown when a signed webhook has no delivery ID: dedup keys on it, so it can't be accepted. */

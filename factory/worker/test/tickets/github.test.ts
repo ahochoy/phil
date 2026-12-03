@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, test } from "vitest";
 import type { Env } from "../../src/env";
 import { clearInstallationTokenCache, githubAdapter, parseGithubWebhook } from "../../src/tickets/github";
-import { BadSignatureError, MissingDeliveryError, UnsupportedError } from "../../src/tickets/types";
+import { BadSignatureError, ChangeRefusedError, MissingDeliveryError, UnsupportedError } from "../../src/tickets/types";
 import issueCommentMention from "../fixtures/github/issue_comment_mention.json";
 import issueCommentOnPr from "../fixtures/github/issue_comment_on_pr.json";
 import issueCommentOtherBot from "../fixtures/github/issue_comment_other_bot.json";
@@ -575,6 +575,103 @@ describe("githubAdapter", () => {
     const { pkcs8Pem } = await makeKey();
     const { impl } = makeFetch((c) => (c.method === "DELETE" ? new Response("{}", { status: 404 }) : undefined));
     await expect(githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl).removeLabel("5", "phil")).resolves.toBeUndefined();
+  });
+
+  describe("ticket changes", () => {
+    // Issue 5 is in the repo; milestone 3 is open, 4 closed; labels "bug" and "Needs Info" exist.
+    function changeFetch(issue: unknown = issueJson(5)) {
+      return makeFetch((c) => {
+        const path = c.url.pathname;
+        if (c.method === "GET" && path === "/repos/acme/widgets/issues/5") return issue;
+        if (c.method === "GET" && path === "/repos/acme/widgets/issues/5/comments") return [];
+        if (c.method === "GET" && path === "/repos/acme/widgets/milestones/3") return { number: 3, title: "v1.2", state: "open" };
+        if (c.method === "GET" && path === "/repos/acme/widgets/milestones/4") return { number: 4, title: "v1.1", state: "closed" };
+        if (c.method === "GET" && path.startsWith("/repos/acme/widgets/milestones/")) return new Response("{}", { status: 404 });
+        if (c.method === "GET" && path.startsWith("/repos/acme/widgets/labels/")) {
+          const name = decodeURIComponent(path.slice("/repos/acme/widgets/labels/".length)).toLowerCase();
+          const found = { bug: "bug", "needs info": "Needs Info" }[name];
+          return found ? { name: found } : new Response("{}", { status: 404 });
+        }
+        if (c.method === "PATCH" && path === "/repos/acme/widgets/issues/5") return issueJson(5, { milestone: { number: 3, title: "v1.2" } });
+        if (path.startsWith("/repos/acme/widgets/issues/5/labels")) return [];
+        return undefined;
+      });
+    }
+    const writes = (calls: Call[]) => apiCalls(calls).filter((c) => c.method !== "GET");
+
+    test("github updateTicket sets milestone and labels; refuses priority", async () => {
+      const { pkcs8Pem } = await makeKey();
+      const { calls, impl } = changeFetch();
+      const adapter = githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl);
+      const ticket = await adapter.updateTicket("5", { milestoneId: "3", addLabels: ["BUG"], removeLabels: ["needs info"] });
+      const [patch, add, remove] = writes(calls);
+      expect(patch.method).toBe("PATCH");
+      expect(patch.url.pathname).toBe("/repos/acme/widgets/issues/5");
+      expect(patch.body).toEqual({ milestone: 3 });
+      expect(add.method).toBe("POST");
+      expect(add.url.pathname).toBe("/repos/acme/widgets/issues/5/labels");
+      expect(add.body).toEqual({ labels: ["bug"] });
+      expect(remove.method).toBe("DELETE");
+      expect(remove.url.pathname).toBe("/repos/acme/widgets/issues/5/labels/Needs%20Info");
+      expect(writes(calls)).toHaveLength(3);
+      // The issue is checked against the repo before any write.
+      const all = apiCalls(calls);
+      expect(all.findIndex((c) => c.method === "GET" && c.url.pathname === "/repos/acme/widgets/issues/5")).toBeLessThan(all.indexOf(patch));
+      expect(ticket.externalKey).toBe("acme/widgets#5");
+
+      for (const changes of [{ priority: 1 }, { projectId: "p" }, { cycleId: "c" }, { dueDate: "2026-12-20" }, { cycleId: null }] as const) {
+        await expect(adapter.updateTicket("5", changes)).rejects.toThrow(UnsupportedError);
+        await expect(adapter.validateChanges("5", changes)).rejects.toThrow(`${Object.keys(changes)[0]} isn't available on GitHub`);
+      }
+      expect(writes(calls)).toHaveLength(3);
+    });
+
+    test("github null clears the milestone, and validateChanges makes no writes", async () => {
+      const { pkcs8Pem } = await makeKey();
+      const { calls, impl } = changeFetch();
+      const adapter = githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl);
+      await adapter.validateChanges("5", { milestoneId: "3", addLabels: ["bug"] });
+      expect(writes(calls)).toHaveLength(0);
+      await adapter.updateTicket("5", { milestoneId: null });
+      expect(writes(calls).map((c) => [c.method, c.body])).toEqual([["PATCH", { milestone: null }]]);
+    });
+
+    test("github refuses a milestone that isn't an open one of the repo", async () => {
+      const { pkcs8Pem } = await makeKey();
+      const { calls, impl } = changeFetch();
+      const adapter = githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl);
+      for (const milestoneId of ["4", "99", "3&state=closed", "../3", ""]) {
+        await expect(adapter.updateTicket("5", { milestoneId })).rejects.toThrow(new ChangeRefusedError("That milestone isn't in this repo."));
+      }
+      expect(writes(calls)).toHaveLength(0);
+      for (const c of apiCalls(calls)) expect(c.url.pathname).not.toContain("..");
+    });
+
+    test("github refuses the phil label and unknown labels, and never creates one", async () => {
+      const { pkcs8Pem } = await makeKey();
+      const { calls, impl } = changeFetch();
+      const adapter = githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl);
+      for (const changes of [{ addLabels: ["Phil"] }, { removeLabels: ["phil"] }]) {
+        await expect(adapter.updateTicket("5", changes)).rejects.toThrow(new ChangeRefusedError("The phil label is changed by picking up, not directly."));
+      }
+      await expect(adapter.updateTicket("5", { addLabels: ["bug", "nope"] })).rejects.toThrow(new ChangeRefusedError("There's no label named nope."));
+      expect(writes(calls)).toHaveLength(0);
+    });
+
+    test("github refuses an issue outside the repo, a pull request or a missing issue", async () => {
+      const { pkcs8Pem } = await makeKey();
+      for (const issue of [
+        issueJson(5, { repository_url: "https://api.github.com/repos/other/repo" }),
+        issueJson(5, { pull_request: {} }),
+        new Response("{}", { status: 404 }),
+      ]) {
+        const { calls, impl } = changeFetch(issue);
+        await expect(githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl).updateTicket("5", { addLabels: ["bug"] })).rejects.toThrow(
+          new ChangeRefusedError("That ticket isn't in this project."),
+        );
+        expect(writes(calls)).toHaveLength(0);
+      }
+    });
   });
 
   test("a failed API call throws with the status", async () => {
