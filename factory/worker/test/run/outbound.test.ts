@@ -525,15 +525,15 @@ describe("handleOutbound: model calls", () => {
     }
   });
 
-  test("each call reserves its input (body bytes / 4 at the input price) and the max_tokens cap at the output price; the recorded call settles it", async () => {
+  test("each call reserves its input (body bytes / 2 at the input price) and the max_tokens cap at the output price; the recorded call settles it", async () => {
     const { impl } = makeFetch(() => Response.json({ usage: { prompt_tokens: 1, completion_tokens: 1, cost: 0.001 } }));
     const known = makeCtx({ buildModel: "anthropic/claude-sonnet-5.5" });
     const messages = [{ role: "user", content: "x".repeat(400_000) }];
     await (await handleOutbound(modelRequest(chatUrl, { model: "anthropic/claude-sonnet-5.5", messages }), known.ctx, fakeEnv(), impl)).text();
     await known.settle();
     const bytes = JSON.stringify({ model: "anthropic/claude-sonnet-5.5", messages }).length;
-    // bytes / 4 * 2e-6 + 32,000 * 1e-5
-    expect(known.reservations.asked[0]).toBeCloseTo((bytes / 4) * 2e-6 + 0.32, 9);
+    // bytes / 2 * 2e-6 + 32,000 * 1e-5
+    expect(known.reservations.asked[0]).toBeCloseTo((bytes / 2) * 2e-6 + 0.32, 9);
     expect(known.reservations.recordedWith).toEqual(["r1"]);
     expect(known.reservations.released).toEqual([]);
 
@@ -541,7 +541,81 @@ describe("handleOutbound: model calls", () => {
     const unknown = makeCtx({ buildModel: "someone/new-model" });
     await (await handleOutbound(modelRequest(chatUrl, { model: "someone/new-model" }), unknown.ctx, fakeEnv(), impl)).text();
     const small = JSON.stringify({ model: "someone/new-model" }).length;
-    expect(unknown.reservations.asked[0]).toBeCloseTo(2.4 + (small / 4) * 15e-6, 9);
+    expect(unknown.reservations.asked[0]).toBeCloseTo(2.4 + (small / 2) * 15e-6, 9);
+  });
+
+  test("message parts other than text and tool calls or results (images, files, audio, URLs) are refused", async () => {
+    const bad = [
+      { role: "user", content: [{ type: "image_url", image_url: { url: "https://example.com/huge.png" } }] },
+      { role: "user", content: [{ type: "text", text: "see" }, { type: "file", file: { file_data: "https://example.com/a.pdf" } }] },
+      { role: "user", content: [{ type: "input_audio", input_audio: { data: "x" } }] },
+      { role: "user", content: [{ type: "image", source: { type: "url", url: "https://example.com/a.png" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: [{ type: "image", source: { type: "url", url: "https://e.com/x" } }] }] },
+      { role: "user", content: [{ text: "no type" }] },
+      { role: "user", content: [{ type: "document", source: { type: "url", url: "https://example.com/a.pdf" } }] },
+    ];
+    for (const message of bad) {
+      const { forwarded, impl } = makeFetch();
+      const { ctx, reservations } = makeCtx();
+      const response = await handleOutbound(modelRequest(chatUrl, { model: "m", messages: [message] }), ctx, fakeEnv(), impl);
+      expect(response.status, JSON.stringify(message)).toBe(400);
+      expect(forwarded).toHaveLength(0);
+      expect(reservations.asked).toEqual([]);
+    }
+    const system = [{ type: "image", source: { type: "url", url: "https://e.com/x" } }];
+    const { forwarded, impl } = makeFetch();
+    expect((await handleOutbound(modelRequest(messagesUrl, { model: "m", system, messages: [] }), makeCtx().ctx, fakeEnv(), impl)).status).toBe(400);
+    expect(forwarded).toHaveLength(0);
+  });
+
+  test("text, tool calls and tool results pass, in both the chat-completions and messages shapes", async () => {
+    const messages = [
+      { role: "system", content: "rules" },
+      { role: "user", content: [{ type: "text", text: "fix it", cache_control: { type: "ephemeral" } }] },
+      { role: "assistant", content: "ok", tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "c1", content: "file text" },
+      { role: "assistant", content: [{ type: "thinking", thinking: "hm", signature: "s" }, { type: "tool_use", id: "t1", name: "read", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: [{ type: "text", text: "a" }] }] },
+    ];
+    const { forwarded, impl } = makeFetch(() => Response.json({ usage: { prompt_tokens: 1, completion_tokens: 1, cost: 0.001 } }));
+    const response = await handleOutbound(modelRequest(chatUrl, { model: "m", messages, system: [{ type: "text", text: "s" }] }), makeCtx().ctx, fakeEnv(), impl);
+    expect(response.status).toBe(200);
+    expect(JSON.parse(forwarded[0].body).messages).toEqual(messages);
+  });
+
+  test("only function and custom tools pass; server tools and their tool_choice are refused", async () => {
+    const good = [
+      { tools: [{ type: "function", function: { name: "read", parameters: {} } }], tool_choice: "auto" },
+      { tools: [{ type: "function", function: { name: "read" } }], tool_choice: { type: "function", function: { name: "read" } } },
+      { tools: [{ name: "read", input_schema: { type: "object" } }], tool_choice: { type: "auto" } },
+      { tools: [{ type: "custom", name: "read", input_schema: { type: "object" } }], tool_choice: { type: "tool", name: "read" } },
+      { tools: [], tool_choice: "none" },
+    ];
+    for (const fields of good) {
+      const { forwarded, impl } = makeFetch(() => Response.json({ usage: { prompt_tokens: 1, completion_tokens: 1, cost: 0.001 } }));
+      const response = await handleOutbound(modelRequest(chatUrl, { model: "m", ...fields }), makeCtx().ctx, fakeEnv(), impl);
+      expect(response.status, JSON.stringify(fields)).toBe(200);
+      expect(JSON.parse(forwarded[0].body)).toMatchObject(fields);
+    }
+    const bad = [
+      { tools: [{ type: "web_search_20250305", name: "web_search" }] },
+      { tools: [{ type: "openrouter:web_search" }] },
+      { tools: [{ type: "function", function: { name: "read" } }, { type: "code_interpreter" }] },
+      { tools: [{ type: "function" }] },
+      { tools: [{ name: "read" }] },
+      { tools: "web" },
+      { tool_choice: { type: "web_search" } },
+      { tool_choice: "openrouter:web" },
+      { tool_choice: { type: "tool" } },
+    ];
+    for (const fields of bad) {
+      const { forwarded, impl } = makeFetch();
+      const { ctx, reservations } = makeCtx();
+      const response = await handleOutbound(modelRequest(chatUrl, { model: "m", ...fields }), ctx, fakeEnv(), impl);
+      expect(response.status, JSON.stringify(fields)).toBe(400);
+      expect(forwarded).toHaveLength(0);
+      expect(reservations.asked).toEqual([]);
+    }
   });
 
   test("a request body over 4 MiB is refused with 413 before anything is reserved", async () => {

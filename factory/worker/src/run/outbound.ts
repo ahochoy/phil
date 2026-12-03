@@ -47,8 +47,9 @@ export const MAX_OUTPUT_TOKENS = 32_000;
 export const MAX_MODEL_CALLS_IN_FLIGHT = 2;
 // A model request body larger than this is refused (413): it bounds the input a call can be billed for.
 export const MAX_MODEL_BODY_BYTES = 4 * 1024 * 1024;
-// For the reservation: a request body's bytes per input token (a rough, high-side count of tokens).
-const BYTES_PER_INPUT_TOKEN = 4;
+// For the reservation: a request body's bytes per input token. Low on purpose (text runs about 4), so
+// the count of tokens errs high.
+const BYTES_PER_INPUT_TOKEN = 2;
 
 export type AgentCallUsage = {
   model: string;
@@ -314,6 +315,10 @@ async function modelCall(request: Request, url: URL, ctx: OutboundCtx, env: Env,
   // Only fields known to be safe go out: anything else (OpenRouter routing, plugins, n, ...) could bill
   // more, or another model or provider, than the one recorded.
   const body = allowedFields(sent, ctx.runId);
+  // Text and tools only: a part pointing elsewhere (an image, a file) costs more than its bytes, and a
+  // server tool (web search) bills on its own.
+  const unsupported = unsupportedContent(body) ?? unsupportedTools(body);
+  if (unsupported !== null) return text(`model request refused: ${unsupported}\n`, 400);
   body.usage = { include: true };
   capOutputTokens(body);
 
@@ -378,7 +383,7 @@ function capOutputTokens(body: Record<string, unknown>): void {
 }
 
 /**
- * What one call is held at: its input (about 4 bytes of request body per token, all uncached) at the
+ * What one call is held at: its input (BYTES_PER_INPUT_TOKEN bytes of request body per token, all uncached) at the
  * model's input price, plus the max_tokens cap at its output price (the fallback price for an unknown model).
  */
 function reservationUsd(model: string, bodyBytes: number): number {
@@ -431,6 +436,68 @@ function allowedFields(sent: Record<string, unknown>, runId: string): Record<str
   }
   if (dropped.length > 0) console.log({ event: "sandbox.model.fields_dropped", run: runId, fields: dropped.slice(0, 20) });
   return body;
+}
+
+// Message content parts a coding agent's text-and-tools conversation uses: text, tool calls and
+// results (both shapes), and Anthropic's thinking blocks (inline text, passed back between turns).
+const CONTENT_PART_TYPES = new Set(["text", "tool_use", "tool_result", "tool_call", "thinking", "redacted_thinking"]);
+
+/** Why the messages or system prompt hold a part other than CONTENT_PART_TYPES (checked in tool results too), or null. */
+function unsupportedContent(body: Record<string, unknown>): string | null {
+  const parts = (content: unknown): string | null => {
+    if (content === undefined || content === null || typeof content === "string") return null;
+    if (!Array.isArray(content)) return "message content must be text or a list of parts";
+    for (const part of content) {
+      if (!isPlainObject(part) || typeof part.type !== "string" || !CONTENT_PART_TYPES.has(part.type)) {
+        return `only text and tool parts are allowed (got ${isPlainObject(part) && typeof part.type === "string" ? part.type.slice(0, 40) : "a part with no type"})`;
+      }
+      if (part.type === "tool_result") {
+        const inner = parts(part.content);
+        if (inner !== null) return inner;
+      }
+    }
+    return null;
+  };
+  const system = parts(body.system);
+  if (system !== null) return system;
+  if (body.messages === undefined) return null;
+  if (!Array.isArray(body.messages)) return "messages must be a list";
+  for (const message of body.messages) {
+    if (!isPlainObject(message)) return "each message must be an object";
+    const problem = parts(message.content);
+    if (problem !== null) return problem;
+  }
+  return null;
+}
+
+/**
+ * Why tools or tool_choice name anything but the agent's own tools, or null. Allowed: OpenAI function
+ * tools `{type: "function", function: {name}}` and Anthropic custom tools `{name, input_schema}` (no
+ * type, or type "custom"). Server tools (web search, code execution, "openrouter:" tools) are refused.
+ */
+function unsupportedTools(body: Record<string, unknown>): string | null {
+  const named = (value: unknown) => typeof value === "string" && value !== "";
+  if (body.tools !== undefined) {
+    if (!Array.isArray(body.tools)) return "tools must be a list";
+    for (const tool of body.tools) {
+      const ok =
+        isPlainObject(tool) &&
+        ((tool.type === "function" && isPlainObject(tool.function) && named(tool.function.name)) ||
+          ((tool.type === undefined || tool.type === "custom") && named(tool.name) && isPlainObject(tool.input_schema)));
+      if (!ok) return `only function tools are allowed (got ${isPlainObject(tool) && typeof tool.type === "string" ? tool.type.slice(0, 40) : "an unknown tool"})`;
+    }
+  }
+  const choice = body.tool_choice;
+  if (choice !== undefined) {
+    const ok =
+      (typeof choice === "string" && ["auto", "none", "required", "any"].includes(choice)) ||
+      (isPlainObject(choice) &&
+        ((choice.type === "function" && isPlainObject(choice.function) && named(choice.function.name)) ||
+          (typeof choice.type === "string" && ["auto", "any", "none"].includes(choice.type)) ||
+          (choice.type === "tool" && named(choice.name))));
+    if (!ok) return "tool_choice must be auto, none, required, any or one of the request's own tools";
+  }
+  return null;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
