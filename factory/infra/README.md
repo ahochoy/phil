@@ -6,6 +6,8 @@ Follow these steps to deploy your own copy of the factory.
 
 Phil takes a ticket from GitHub or Linear and works out whether it is ready to build. Label an issue `phil` (or mention `@phil` in a comment) and Phil reads it, asks questions on the ticket when something is unclear or risky, and marks it ready when the goal is agreed. You watch the queue and chat with Phil in the web app. Once an item is ready, you can press **Start build**: Phil runs a coding agent in a sandbox container, checks the result and opens a pull request (phase 2, builds to PR). Phil never merges.
 
+If you are upgrading from phase 1: items that were already `ready` before this deploy don't start on their own. Open each one and press **Start build**.
+
 Cloudflare resources are declared with Terraform (this directory). The Worker's code is deployed with wrangler. The GitHub App and the Linear OAuth app are created by hand.
 
 Mentions on public GitHub repos only count from owners, members and collaborators. Anyone else can comment, but Phil ignores them.
@@ -140,6 +142,17 @@ None of these are secret, so committing them is fine. The secret names in `secre
 
 ## 6. Run the D1 migrations
 
+If you are upgrading an existing database, take a restore point first. Migration `0005_runs.sql` rebuilds the `items` table, so you'll want a way back if it goes wrong. D1 Time Travel keeps 30 days of history. Note the current bookmark before you migrate:
+
+```sh
+cd factory/worker
+npx wrangler d1 time-travel info phil-factory
+```
+
+Keep the bookmark it prints. To go back, run `npx wrangler d1 time-travel restore phil-factory --bookmark=<bookmark>`. Alternatively, `npx wrangler d1 export phil-factory --remote --output=backup.sql` takes a full copy.
+
+Then apply the migrations:
+
 ```sh
 cd factory/worker
 npx wrangler d1 migrations apply phil-factory --remote
@@ -177,13 +190,13 @@ After the deploy:
 
 The test suite (vitest) cannot run containers, so these were never verified against a real Cloudflare sandbox. Check them on the first runs.
 
-1. **The agent is restricted.** The coding agent runs as the `agent` user. From inside a run it must not be able to write to `/usr/local/bin`, `/etc`, `/root` or `/workspace/base.git` (Phil's own git copy).
+1. **The agent is restricted.** The coding agent runs as the `agent` user. From inside a run it must not be able to write to `/usr/local/bin`, `/etc`, `/root`, `/opt/phil` (where Phil writes each round's prompt and script) or `/workspace/base.git` (Phil's own git copy).
 2. **No exec channel for the agent.** Cloudflare's in-container exec channel (`sandbox-shim`, started per operation over `container.exec`) must not be reachable by the agent user: nothing should be listening inside the container.
 3. **The process sweep works.** After a round, the sweep must see and kill every process owned by `agent`, and must not fail on processes the Cloudflare platform itself runs.
 4. **Non-login root execs have a usable environment.** `bash -c` run as root (not a login shell) must get a working `PATH` and `HOME` on Cloudflare.
 5. **Pushing works through the outbound handler.** A shallow clone pushed from Phil's bare copy must reach GitHub through the outbound handler (create-only branch, pinned commit). Pushing the same commit again must be a harmless no-op.
-6. **The "budget reached" pause triggers.** Run a coding agent against a key or gateway that is out of budget. The 402 error text Phil looks for in Pi's log was assumed from the OpenAI SDK format, so confirm it matches.
-7. **Snapshot size.** On a large repo (with `node_modules`), a snapshot between rounds must complete without running out of memory. If it cannot, recovery falls back to a fresh clone.
+6. **The "budget reached" pause triggers.** Give a run a small budget and let it run out mid-round. The run must pause and ask for more budget, not fail. Phil decides this from the run's recorded spend and from the model calls it refused, not from Pi's error text.
+7. **Snapshot size.** On a large repo (with `node_modules`), a snapshot between rounds must complete without running out of memory. Archives over 48 MB are skipped: the feed says "Snapshot skipped (repo too large)", and a lost sandbox then restarts its round from a fresh clone.
 8. **Cost data.** AI Gateway and OpenRouter cost data for streamed calls must match what the handler records for the run.
 
 ## Known limits
@@ -192,6 +205,15 @@ The test suite (vitest) cannot run containers, so these were never verified agai
 - Agent edits inside existing submodule folders are not included in the pull request.
 - Recovery after a lost sandbox happens between steps only, not in the middle of one.
 - Linear's GitHub integration may move a ticket to Done when the pull request merges, because the branch name contains the ticket key. Phase 3 deals with this.
+- A change that touches `.github/workflows/*` can't be pushed. GitHub rejects it unless the GitHub App has the **Workflows** permission, which this guide doesn't grant, so such a run fails at the push.
+- Limits on what a build sends out through the outbound handler:
+  - Its model calls must use the run's build model.
+  - Output is capped at 32,000 tokens a call, and a request body at 4 MiB.
+  - Only text and tool content passes. Only function tools pass: no server-side tools such as web search, and no `openrouter:` tools.
+  - At most two calls run at once.
+  - Each call holds an estimate of its cost against the run's budget until its real cost is recorded. A call that would take the run past its budget is refused (402), and the run pauses on its budget.
+- Each poll of a running build reads at most 256 KiB of the coding agent's log for the live feed. Past 1 MiB of log, the feed's lines wait until the round ends. Feed lines over 2,000 characters are cut.
+- When a step hits a passing error (the sandbox or the database), it is retried every 30 seconds, up to 20 times in a row. The feed says "Hit a problem, trying again (n/20)". After that the run fails.
 
 ## Troubleshooting
 
