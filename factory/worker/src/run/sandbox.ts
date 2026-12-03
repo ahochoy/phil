@@ -21,9 +21,10 @@ export interface SandboxClient {
    * Saves the agent's tree, Phil's bare repo and its index, and Pi's sessions (/home/agent/.pi) to the
    * sandbox's Durable Object storage, ownership and modes kept. It first kills every agent process (so
    * nothing changes a file under root while root reads the tree): call it only between rounds, never
-   * while Pi, an install or the check is running.
+   * while Pi, an install or the check is running. An archive over SNAPSHOT_MAX_BYTES isn't saved
+   * (`saved: false`) and any earlier snapshot is forgotten, so a restore can't bring back an older round.
    */
-  snapshot(): Promise<void>;
+  snapshot(): Promise<SnapshotResult>;
   /** Puts the last snapshot back (owners and modes as saved); false when there is none. */
   restore(): Promise<boolean>;
   /** Forgets the snapshot (after a failed one: the one left is from an older round). */
@@ -38,6 +39,11 @@ export interface SandboxClient {
  */
 export type ExecOptions = { cwd?: string; timeoutS?: number; login?: boolean };
 export type ExecResult = { exitCode: number; stdout: string; stderr: string; timedOut: boolean };
+export type SnapshotResult = { saved: true } | { saved: false; bytes: number };
+
+// The largest snapshot archive kept: it is read whole into the Durable Object's memory (128 MB) to be
+// stored, so a JavaScript repo with its node_modules could otherwise exhaust it.
+export const SNAPSHOT_MAX_BYTES = 48 * 1024 * 1024;
 
 /** The sandbox of one run: the CodeSandbox Durable Object named by the run's ID. */
 export function sandboxFor(env: Env, runId: string): SandboxClient {
@@ -141,14 +147,22 @@ export class CodeSandbox extends DurableObject<Env> implements SandboxClient {
     }
   }
 
-  async snapshot(): Promise<void> {
-    // Root reads the agent's files: only once no agent process is left to swap one under it.
-    const tar = await this.exec(`(${SWEEP_COMMAND}) && tar czf ${SNAPSHOT_PATH} -C / ${SNAPSHOT_PATHS} $(test -d /home/agent/.pi && echo home/agent/.pi)`, {
-      cwd: "/",
-      timeoutS: SNAPSHOT_TIMEOUT_S,
-      login: false,
-    });
+  async snapshot(): Promise<SnapshotResult> {
+    // Root reads the agent's files: only once no agent process is left to swap one under it. The
+    // archive's size comes from root's own stat of root's own file, before anything is read.
+    const tar = await this.exec(
+      `(${SWEEP_COMMAND}) && tar czf ${SNAPSHOT_PATH} -C / ${SNAPSHOT_PATHS} $(test -d /home/agent/.pi && echo home/agent/.pi) && stat -c %s ${SNAPSHOT_PATH}`,
+      { cwd: "/", timeoutS: SNAPSHOT_TIMEOUT_S, login: false },
+    );
     if (tar.exitCode !== 0) throw new Error(`snapshot failed (exit ${tar.exitCode}): ${tar.stderr.slice(0, 500)}`);
+    const size = Number(tar.stdout.trim().split("\n").at(-1));
+    if (!Number.isSafeInteger(size) || size > SNAPSHOT_MAX_BYTES) {
+      await this.discardSnapshot();
+      await this.exec(`rm -f ${SNAPSHOT_PATH}`, { cwd: "/", login: false });
+      return { saved: false, bytes: Number.isSafeInteger(size) ? size : -1 };
+    }
+    // A view of the file's own buffer (no copy). The chunks below are copies on purpose: storing a view
+    // would serialize the whole buffer under every key.
     const bytes = new Uint8Array(await (await this.#files.readFile(SNAPSHOT_PATH)).arrayBuffer());
     const kv = this.ctx.storage.kv;
     // One transaction: a crash mid-write leaves the previous snapshot whole.
@@ -159,6 +173,7 @@ export class CodeSandbox extends DurableObject<Env> implements SandboxClient {
       for (let i = 0; i < chunks; i++) kv.put(`snapshot:${i}`, bytes.slice(i * SNAPSHOT_CHUNK_BYTES, (i + 1) * SNAPSHOT_CHUNK_BYTES));
       kv.put("snapshot-meta", { chunks, bytes: bytes.length, at: Date.now() } satisfies SnapshotMeta);
     });
+    return { saved: true };
   }
 
   async restore(): Promise<boolean> {

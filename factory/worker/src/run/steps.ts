@@ -468,9 +468,11 @@ async function budgetRefused(h: RunHost, run: Run): Promise<number | null> {
  */
 async function snapshot(h: RunHost, run: Run, sandbox: SandboxClient): Promise<void> {
   h.kv.delete("snapshotRound");
+  let tooLarge = false;
   try {
-    await sandbox.snapshot();
-    h.kv.put("snapshotRound", run.round);
+    const result = await sandbox.snapshot();
+    if (result.saved) h.kv.put("snapshotRound", run.round);
+    else tooLarge = true;
   } catch (err) {
     // For Phil's developers: a sandbox lost before the next snapshot restarts its round from a fresh clone.
     console.error("run.snapshot_failed", { runId: run.id, error: describeError(err) });
@@ -480,6 +482,8 @@ async function snapshot(h: RunHost, run: Run, sandbox: SandboxClient): Promise<v
       console.error("run.snapshot_discard_failed", { runId: run.id, error: describeError(discardErr) });
     }
   }
+  // Too large to keep (the sandbox dropped any older one too): recovery then starts from a fresh clone.
+  if (tooLarge) await feed(h, run, "phil", "Snapshot skipped (repo too large); a lost sandbox will restart this round from a fresh clone");
 }
 
 async function review(h: RunHost, { run, item, project, sandbox }: StepCtx): Promise<void> {

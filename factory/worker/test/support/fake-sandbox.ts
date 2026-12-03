@@ -1,4 +1,4 @@
-import type { ExecOptions, ExecResult, SandboxClient } from "../../src/run/sandbox";
+import { type ExecOptions, type ExecResult, SNAPSHOT_MAX_BYTES, type SandboxClient, type SnapshotResult } from "../../src/run/sandbox";
 
 type Scripted = Partial<ExecResult> | ((command: string, opts: ExecOptions, sandbox: FakeSandbox) => Partial<ExecResult>);
 
@@ -59,10 +59,18 @@ export class FakeSandbox implements SandboxClient {
     return this.files.get(path) ?? null;
   }
 
-  async snapshot(): Promise<void> {
+  /** The size the next snapshots' archive comes to; over SNAPSHOT_MAX_BYTES, as CodeSandbox does, nothing is kept. */
+  snapshotBytes = 1024;
+
+  async snapshot(): Promise<SnapshotResult> {
     this.hooks.snapshot?.();
+    if (this.snapshotBytes > SNAPSHOT_MAX_BYTES) {
+      this.saved = null;
+      return { saved: false, bytes: this.snapshotBytes };
+    }
     this.snapshots++;
     this.saved = new Map(this.files);
+    return { saved: true };
   }
 
   async discardSnapshot(): Promise<void> {

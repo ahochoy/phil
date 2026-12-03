@@ -1341,6 +1341,27 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect(await t.current()).toMatchObject({ status: "pr_open", round: 2 });
     });
 
+    test("a snapshot over the size cap is skipped, says so, and drops the older one: a lost sandbox starts from a fresh clone", async () => {
+      const logs: Record<number, string> = { 2: "hang" };
+      const t = await setup({ reviews: [revise(1)], logs });
+      t.sandbox.snapshotBytes = 49 * 1024 * 1024;
+      await t.until(() => t.launches().length === 2);
+      await t.alarm();
+
+      expect(await t.feed()).toContain("Snapshot skipped (repo too large); a lost sandbox will restart this round from a fresh clone");
+      expect(await t.storage("snapshotRound")).toBeUndefined();
+      expect(t.sandbox.snapshots).toBe(0);
+
+      t.sandbox.lose();
+      t.sandbox.files.set("/workspace/repo/package.json", '{"name":"r"}');
+      delete logs[2];
+      await t.drive();
+
+      expect(await t.feed()).toContain("Sandbox restarted; starting round 2 again");
+      expect(t.commands().filter((c) => c.includes("clone -q --bare"))).toHaveLength(2);
+      expect(await t.current()).toMatchObject({ status: "pr_open", round: 2 });
+    });
+
     test("lost in round 1 with no snapshot: a fresh clone and round 1 again", async () => {
       const logs: Record<number, string> = { 1: "hang" };
       const t = await setup({ logs });
