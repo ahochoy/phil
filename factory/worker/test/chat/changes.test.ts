@@ -1,0 +1,106 @@
+import { applyD1Migrations, type D1Migration } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { beforeAll, expect, test } from "vitest";
+import { applyRows, cancelPending, changesThisChat, pendingChanges, proposeChanges, type PickUp } from "../../src/chat/changes";
+import { createProject, type Project } from "../../src/db/repo";
+import { d1Sql } from "../../src/db/sql";
+import { FakeTicketAdapter, linearTicket } from "../support/fake-ticket-adapter";
+
+const db = d1Sql(env.DB);
+let project: Project;
+
+beforeAll(async () => {
+  const { TEST_MIGRATIONS } = env as unknown as { TEST_MIGRATIONS: D1Migration[] };
+  await applyD1Migrations(env.DB, TEST_MIGRATIONS);
+  project = await createProject(db, {
+    name: "Changes",
+    sourceKind: "linear",
+    sourceRef: "team-changes",
+    repo: "acme/changes",
+    status: "active",
+    specMd: "",
+    contextMd: "",
+    policyMd: "",
+    settings: {},
+  });
+});
+
+const row = (n: number, field: string, to: string) => ({
+  kind: "update" as const,
+  externalId: `issue-${n}`,
+  externalKey: `HHA-${n}`,
+  title: `Ticket ${n}`,
+  field,
+  from: null,
+  to,
+});
+
+const pickUp: PickUp = async () => ({ started: true, state: "triaging" });
+
+test("a second apply skips applied rows and retries failed ones", async () => {
+  const chatId = crypto.randomUUID();
+  const adapter = new FakeTicketAdapter();
+  adapter.tickets = [linearTicket(1), linearTicket(2)];
+  const rows = await proposeChanges(db, chatId, [row(1, "priority", "Urgent"), row(2, "priority", "High")], [{ priority: 1 }, { priority: 2 }]);
+  const deps = { db, adapter, pickUp, chatId, projectId: project.id, sourceKind: "linear" as const };
+
+  // The first call succeeds and the second fails.
+  const realUpdate = adapter.updateTicket.bind(adapter);
+  let calls = 0;
+  adapter.updateTicket = async (externalId, changes) => {
+    calls++;
+    if (calls === 2) throw new Error("ticket system is down");
+    return realUpdate(externalId, changes);
+  };
+  const first = await applyRows(deps, rows);
+  expect(first.map((r) => [r.externalKey, r.status, r.error])).toEqual([
+    ["HHA-1", "applied", null],
+    ["HHA-2", "failed", "ticket system is down"],
+  ]);
+
+  const second = await applyRows(deps, rows);
+  expect(second.map((r) => [r.externalKey, r.status, r.error])).toEqual([
+    ["HHA-1", "applied", null],
+    ["HHA-2", "applied", null],
+  ]);
+  expect(adapter.updates).toEqual([
+    { externalId: "issue-1", changes: { priority: 1 } },
+    { externalId: "issue-2", changes: { priority: 2 } },
+  ]);
+});
+
+test("cancelPending cancels only pending rows", async () => {
+  const chatId = crypto.randomUUID();
+  const adapter = new FakeTicketAdapter();
+  adapter.tickets = [linearTicket(1), linearTicket(2)];
+  const [applied] = await proposeChanges(db, chatId, [row(1, "priority", "Urgent")], [{ priority: 1 }]);
+  await applyRows({ db, adapter, pickUp, chatId, projectId: project.id, sourceKind: "linear" }, [applied]);
+  await proposeChanges(db, chatId, [row(2, "priority", "High")], [{ priority: 2 }]);
+
+  await cancelPending(db, chatId);
+  expect(await pendingChanges(db, chatId)).toEqual([]);
+  expect((await changesThisChat(db, chatId)).map((r) => [r.externalKey, r.status])).toEqual([
+    ["HHA-1", "applied"],
+    ["HHA-2", "cancelled"],
+  ]);
+});
+
+test("a cancelled row is not applied", async () => {
+  const chatId = crypto.randomUUID();
+  const adapter = new FakeTicketAdapter();
+  adapter.tickets = [linearTicket(1)];
+  const rows = await proposeChanges(db, chatId, [row(1, "priority", "Urgent")], [{ priority: 1 }]);
+  await cancelPending(db, chatId);
+  const after = await applyRows({ db, adapter, pickUp, chatId, projectId: project.id, sourceKind: "linear" }, rows);
+  expect(after.map((r) => r.status)).toEqual(["cancelled"]);
+  expect(adapter.updates).toEqual([]);
+});
+
+test("rows from another chat are not applied", async () => {
+  const adapter = new FakeTicketAdapter();
+  adapter.tickets = [linearTicket(1)];
+  const rows = await proposeChanges(db, crypto.randomUUID(), [row(1, "priority", "Urgent")], [{ priority: 1 }]);
+  const after = await applyRows({ db, adapter, pickUp, chatId: crypto.randomUUID(), projectId: project.id, sourceKind: "linear" }, rows);
+  expect(after).toEqual([]);
+  expect(adapter.updates).toEqual([]);
+});
