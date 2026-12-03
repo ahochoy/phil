@@ -33,7 +33,7 @@ import { DurableObject } from "cloudflare:workers";
 import { z } from "zod";
 import * as builds from "./builds";
 import { type ChangesCard, closedRefusal } from "./chat/changes";
-import { otherComment, statusComment, untrackedComment } from "./comments";
+import { otherComment, retryComment, statusComment, untrackedComment } from "./comments";
 import {
   type Item,
   type ItemState,
@@ -77,6 +77,8 @@ const PUMP_RETRY_MS = 60_000;
 const PUMP_RETRY_MAX_MS = 30 * 60_000;
 const PHIL_LABEL = "phil";
 const ACTIVE_STATES: ReadonlySet<Item["state"]> = new Set(["triaging", "checking", "waiting"]);
+// A build ran and ended: only Retry, on the item page, starts another (not a mention, nor a chat).
+const BUILD_ENDED: ReadonlySet<Item["state"]> = new Set(["pr_open", "failed", "stopped"]);
 const ERROR_CHARS = 500;
 
 /** The ticket adapter for a project's source. Linear fetches (or reuses) the app-actor token. */
@@ -467,6 +469,8 @@ export class ProjectAgent extends DurableObject<Env> {
    * - pick_up: a ready or building item gets its status (no second "Queued")
    * - recheck: a ready item goes back to `checking` and gets a new pass (the ticket may have changed);
    *   on a building item the comment is a nudge for its run, from the ticket
+   * - pick_up / recheck on a build that ended (pr_open, failed, stopped): a reply saying to use Retry
+   *   on the item page; nothing is woken
    * - pick_up / recheck: a live item is un-parked and woken; an untracked ticket gets a new item
    * A status reply on an item that needs attention (parked, or its last pass check_failed) says to
    * try `@phil recheck`.
@@ -521,6 +525,8 @@ export class ProjectAgent extends DurableObject<Env> {
       if (news !== null) await builds.nudgeFromTicket(this.builds(), item, news);
       return;
     }
+    // A build that ended isn't started over from the ticket: Retry, on the item page, does that.
+    if (BUILD_ENDED.has(item.state)) return this.reply(project, item, item.externalId, retryComment(item));
     if (item.state === "ready") {
       await setItem(db, item.id, { state: "checking" });
       await appendEvent(db, item.id, "recheck_requested", { from: "ready" });
@@ -566,7 +572,7 @@ export class ProjectAgent extends DurableObject<Env> {
         adapter,
         model: this.hooks.model,
         judge: this.hooks.judge,
-        handOff: (item, created) => this.handOffFromChat(item, created, paused),
+        handOff: (item, created, goal) => this.handOffFromChat(item, created, goal, paused),
         pickUp: (ticket) => this.pickUpFromChat(project, adapter, ticket, paused),
       };
       const input: ChatInput =
@@ -596,8 +602,18 @@ export class ProjectAgent extends DurableObject<Env> {
 
   // A filed chat's item enters intake like any other: a new item through start(), a known one through
   // revive() (un-parked first, since the chat is an explicit request). While paused nothing is scheduled,
-  // and `received_while_paused` is what unpausing looks for.
-  private async handOffFromChat(item: Item, created: boolean, paused: boolean): Promise<void> {
+  // and `received_while_paused` is what unpausing looks for. An item already past intake isn't sent
+  // back: a building item's run gets the agreed goal as the user's nudge, and an ended build waits for
+  // Retry. What the chat should say about it comes back (null: nothing to add).
+  private async handOffFromChat(item: Item, created: boolean, goal: { title: string; body: string }, paused: boolean): Promise<string | null> {
+    if (!created && item.state === "building") {
+      // Already on the serial chain (a chat turn): the build call runs here, not through onBuilds.
+      const result = await builds.nudgeRun(this.builds(), item.projectId, item.id, `Agreed in chat: ${goal.title}\n\n${goal.body}`);
+      return result.ok
+        ? "This is being built now, so I passed what we agreed to the build. The coding agent gets it at its next round."
+        : "This is being built now, but I couldn't pass what we agreed to the build. Send it as a nudge on the item's page.";
+    }
+    if (!created && BUILD_ENDED.has(item.state)) return retryComment(item);
     if (created) {
       await this.start(item, "chat", paused);
     } else {
@@ -605,6 +621,7 @@ export class ProjectAgent extends DurableObject<Env> {
       await this.revive(item, "chat", paused);
     }
     if (paused) await appendEvent(this.db, item.id, "received_while_paused", { kind: "chat" });
+    return null;
   }
 
   // The chat's pick_up: an existing ticket is queued as the phil label would queue it. The label goes

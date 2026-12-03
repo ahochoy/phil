@@ -1,7 +1,7 @@
 import { applyD1Migrations, runDurableObjectAlarm, runInDurableObject, type D1Migration } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, test } from "vitest";
-import { otherComment, statusComment, untrackedComment } from "../src/comments";
+import { otherComment, retryComment, statusComment, untrackedComment } from "../src/comments";
 import type { RunAgentStub } from "../src/builds";
 import {
   type Item,
@@ -609,6 +609,24 @@ describe("ProjectAgent", { timeout: 30_000 }, () => {
     // Found ready again after the recheck, it is queued and built.
     expect((await t.item(item.externalId))?.state).toBe("building");
     expect(t.adapter.posted.map((p) => p.body)).toEqual(["Queued (quick path): Gift wrap at checkout."]);
+  });
+
+  test.each([
+    ["failed", "pick_up"],
+    ["failed", "recheck"],
+    ["stopped", "pick_up"],
+    ["pr_open", "recheck"],
+  ] as const)("mention with %s on a %s item replies that Retry is on the item page, and wakes nothing", async (state, intent) => {
+    const t = await setup();
+    const item = await t.existing(state, { path: "full" });
+    t.script.intents.push(intent);
+
+    await t.send(t.mention(item.externalId, `@phil ${intent}`));
+
+    expect(t.adapter.posted.map((p) => p.body)).toEqual([retryComment(item)]);
+    expect(retryComment(item)).toMatch(/use Retry on the item's page in Phil\.$/);
+    expect(await t.item(item.externalId)).toMatchObject({ state, pendingSince: null });
+    expect(await t.alarmAt()).toBeNull();
   });
 
   test("an untrusted recheck on a ready item does nothing", async () => {

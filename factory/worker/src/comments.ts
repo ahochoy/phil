@@ -85,6 +85,21 @@ export function statusComment(item: Item, attention: NeedsAttention = null): str
   }
 }
 
+/**
+ * A pick_up or recheck (on the ticket, or a goal agreed in chat) for an item whose build ended: Phil
+ * doesn't start over on its own. Plain text, no markdown, so the chat can show it as it is.
+ */
+export function retryComment(item: Pick<Item, "state">): string {
+  switch (item.state) {
+    case "pr_open":
+      return "I've already opened a pull request for this. To build it again, close that pull request without merging, then use Retry on the item's page in Phil.";
+    case "failed":
+      return "My last build of this didn't finish. To build it again, use Retry on the item's page in Phil.";
+    default:
+      return "I stopped building this. To build it again, use Retry on the item's page in Phil.";
+  }
+}
+
 /** The answer to `@phil status` on a ticket Phil has no item for. `@phil` sits in inline code, so it's no mention. */
 export function untrackedComment(): string {
   return "I'm not tracking this ticket. Add the `phil` label, or say `@phil pick this up`, and I'll check it's ready to build.";

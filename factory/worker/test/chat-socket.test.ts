@@ -1,7 +1,8 @@
 import { applyD1Migrations, runDurableObjectAlarm, runInDurableObject, type D1Migration } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, test } from "vitest";
-import { createChat, createProject, getItemByExternal, listEvents, setItem, upsertItem } from "../src/db/repo";
+import { retryComment } from "../src/comments";
+import { createChat, createProject, createRun, getItemByExternal, listEvents, setItem, updateRun, upsertItem } from "../src/db/repo";
 import { d1Sql } from "../src/db/sql";
 import { readiness } from "../src/judge/judge";
 import { COALESCE_MS, type ProjectAgent } from "../src/project-agent";
@@ -302,6 +303,68 @@ describe("chat over WebSocket", { timeout: 30_000 }, () => {
     expect(t.adapter.posted[0].body).toMatch(/^Agreed in chat with the project owner:/);
     expect(t.adapter.posted.some((p) => p.body.startsWith("Queued"))).toBe(false);
     expect((await listEvents(db, existing.id)).map((e) => e.kind)).toEqual(["comment_posted", "chat_goal"]);
+  });
+
+  describe("a goal agreed for an item past ready", () => {
+    // Ticket #1 already has an item in `state`; the chat agrees a goal and the user taps Use.
+    async function fileOnto(state: "building" | "pr_open" | "failed" | "stopped") {
+      const t = await setup([{ text: "Got it." }, SETTLED], [{ args: { externalId: "id-1", why: "Same work." } }]);
+      t.adapter.search = [ticket(1)];
+      const { item } = await upsertItem(db, t.project.id, {
+        kind: "github",
+        externalId: "id-1",
+        externalKey: "#1",
+        externalUrl: "https://github.com/acme/shop/issues/1",
+        title: "Ticket 1",
+      });
+      await setItem(db, item.id, { state, path: "quick" });
+      const run = await createRun(db, item, { attempt: 1, budgetUsd: 5, branch: null });
+      if (state !== "building") await updateRun(db, run.id, { status: state, endedAt: Date.now() });
+      const nudges: { runId: string; text: string; from: string }[] = [];
+      await runInDurableObject(t.stub, (agent: ProjectAgent) => {
+        const idle = idleRunAgents().stub;
+        agent.hooks = {
+          ...agent.hooks,
+          runAgent: (runId) => ({
+            ...idle(runId),
+            async nudge(text: string, from: "user" | "ticket") {
+              nudges.push({ runId, text, from });
+              return { ok: true } as const;
+            },
+          }),
+        };
+      });
+      const c = await t.connect();
+      c.send({ type: "user", chatId: t.chat.id, text: "Free gift wrap at checkout." });
+      await c.waitFor("confirm");
+      c.send({ type: "confirm", chatId: t.chat.id, choice: "use" });
+      await c.waitFor("filed");
+      const [reply] = await c.waitFor("reply", 2).then((r) => r.slice(1));
+      return { t, item, run, nudges, reply, after: await getItemByExternal(db, t.project.id, "github", "id-1") };
+    }
+
+    test("building: the goal goes to the build as a nudge from the user, and the chat says so", async () => {
+      const { item, run, nudges, reply, after } = await fileOnto("building");
+      expect(nudges).toHaveLength(1);
+      expect(nudges[0]).toMatchObject({ runId: run.id, from: "user" });
+      expect(nudges[0].text).toContain(GOAL.title);
+      expect(nudges[0].text).toContain("A 'Gift wrap' tickbox appears on the checkout page");
+      expect(reply.text).toBe("This is being built now, so I passed what we agreed to the build. The coding agent gets it at its next round.");
+      expect(after).toMatchObject({ state: "building", pendingSince: null });
+      expect((await listEvents(db, item.id)).map((e) => e.kind)).not.toContain("revived");
+    });
+
+    test.each(["pr_open", "failed", "stopped"] as const)("%s: no new intake; the chat says to use Retry on the item page", async (state) => {
+      const { t, item, nudges, reply, after } = await fileOnto(state);
+      expect(nudges).toEqual([]);
+      expect(reply.text).toBe(retryComment({ ...item, state }));
+      expect(reply.text).not.toMatch(/[`*_]/);
+      expect(after).toMatchObject({ state, pendingSince: null });
+      expect((await listEvents(db, item.id)).map((e) => e.kind)).not.toContain("revived");
+      expect(await t.alarmAt()).toBeNull();
+      // The ticket comment promises no readiness check.
+      expect(t.adapter.posted[0].body).toMatch(/^Agreed in chat with the project owner:/);
+    });
   });
 
   test("a double-tapped confirm posts once and both taps get filed", async () => {

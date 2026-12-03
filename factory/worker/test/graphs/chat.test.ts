@@ -363,9 +363,9 @@ describe("chat graph", { timeout: 30_000 }, () => {
     t.adapter.search = [ticket(1)];
     let failures = 1;
     const handOff = t.deps.handOff;
-    t.deps.handOff = async (item, created) => {
+    t.deps.handOff = async (item, created, goal) => {
       if (failures-- > 0) throw new Error("D1 unavailable");
-      await handOff?.(item, created);
+      return handOff?.(item, created, goal);
     };
     const chat = await createChat(db, project.id);
     await toConfirm(t, chat.id);

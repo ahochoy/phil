@@ -61,6 +61,9 @@ import { makeChatModel, modelFor } from "../model/client";
 import { runToolLoop } from "../model/tool-loop";
 import type { Ticket, TicketAdapter } from "../tickets/types";
 
+// Items whose ticket a chat-agreed goal doesn't send back through intake (hand_off).
+const PAST_INTAKE: ReadonlySet<Item["state"]> = new Set(["ready", "building", "pr_open", "failed", "stopped"]);
+
 export type ChatDeps = {
   env: Env;
   db: SqlDb;
@@ -71,8 +74,9 @@ export type ChatDeps = {
   // Tests replace judgement calls here (matchTicket, settleGoal).
   judge?: Partial<typeof judgeModule>;
   // Starts intake for the filed item. The ProjectAgent passes its own scheduling path (with the pause
-  // handling); `created` is false when the ticket already had an item.
-  handOff?: (item: Item, created: boolean) => Promise<void>;
+  // handling); `created` is false when the ticket already had an item. An item past intake (building,
+  // or a build that ended) isn't sent back: what comes back is what the chat tells the user instead.
+  handOff?: (item: Item, created: boolean, goal: { title: string; body: string }) => Promise<string | null | void>;
   // Queues an existing ticket for Phil (the pick_up tool). The ProjectAgent passes its own lifecycle.
   pickUp: PickUp;
   // Reads the project's code. Left undefined, the chat reads the project's repo through the GitHub
@@ -369,9 +373,11 @@ function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { on
         const ticket = p.ticket as TicketRef;
         // The comment goes before the item is made, so a failed post leaves nothing behind.
         if (p.matched && !p.commentId) {
-          // A ticket already queued isn't checked again (hand_off), so its comment doesn't say it will be.
+          // A ticket already queued, being built or built isn't checked again (hand_off), so its comment
+          // doesn't say it will be.
           const existing = await getItemByExternal(db, project.id, project.sourceKind, ticket.externalId);
-          const { id } = await adapter.postComment(ticket.externalId, agreedGoalComment(goal, { queued: existing?.state !== "ready" }));
+          const queued = !existing || !PAST_INTAKE.has(existing.state);
+          const { id } = await adapter.postComment(ticket.externalId, agreedGoalComment(goal, { queued }));
           p.commentId = id;
         }
         if (!p.itemId) {
@@ -407,7 +413,11 @@ function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { on
       // Readiness reads the agreed goal from here: Phil's comment is left out of the ticket text.
       await appendEvent(db, item.id, "chat_goal", { chatId, ...(state.goal as Goal) });
       // An item that's already ready stays queued: no new pass, no second "Queued" comment.
-      if (item.state !== "ready") await deps.handOff?.(item, state.progress.itemCreated);
+      // An item past ready isn't sent back through intake; handOff says what the chat should tell the user.
+      if (item.state !== "ready") {
+        const said = await deps.handOff?.(item, state.progress.itemCreated, state.goal as Goal);
+        if (said) out.reply = said;
+      }
       await setChat(db, chatId, { state: "filed", itemId: item.id });
       out.filed = { id: item.id, externalKey: item.externalKey, url: item.externalUrl };
       return {};
