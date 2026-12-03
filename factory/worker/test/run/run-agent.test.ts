@@ -97,10 +97,13 @@ async function setup(opts: Opts = {}) {
 
   // Faults injected into the agent's database calls, each thrown once.
   const dbFaults: Fault[] = [];
+  // Reads that find nothing (a row deleted under the run), while a predicate matches.
+  const dbHides: Fault[] = [];
   const agentDb: SqlDb = {
     ...db,
     async first(sql, params) {
       trip(dbFaults, sql, params);
+      if (dbHides.some((f) => f(sql, params))) return null;
       return db.first(sql, params);
     },
     async run(sql, params) {
@@ -126,7 +129,7 @@ async function setup(opts: Opts = {}) {
   };
   let agentRef: RunAgent | null = null;
   const kv = () => (agentRef as unknown as { ctx: DurableObjectState }).ctx.storage.kv;
-  const crash = { launch: false };
+  const crash = { launch: false, push: false };
 
   const sandbox = new FakeSandbox();
   sandbox.files.set("/workspace/repo/package.json", '{"name":"r","scripts":{"test":"vitest"}}');
@@ -161,7 +164,9 @@ async function setup(opts: Opts = {}) {
     })
     .script("kill -KILL", {})
     .script(inOwnGroup("npm test", 600), { stdout: "2 passed" })
+    .script("find /workspace/repo -mindepth 2", {})
     .script(`${BASE_GIT} add -A`, { stdout: `${TREE}\n` })
+    .script(`${BASE_GIT} diff-tree`, { stdout: `:100644 100644 ${"1".repeat(40)} ${"2".repeat(40)} M\tsrc/a.ts\n` })
     .script(`${BASE_GIT} diff`, { stdout: "diff --git a/src/a.ts b/src/a.ts\n+x\n" })
     .script(SWEEP_COMMAND, {})
     .script("GIT_AUTHOR_NAME=phil", { stdout: `${COMMIT}\n` })
@@ -169,6 +174,12 @@ async function setup(opts: Opts = {}) {
     .script(`${BASE_GIT} push`, () => {
       seen.pushBranch.push(kv().get<string>("pushBranch") ?? null);
       seen.pushSha.push(kv().get<string>("pushSha") ?? null);
+      if (crash.push) {
+        crash.push = false;
+        throw new Error("connection lost after the push");
+      }
+      // Again after a push that went through: git finds the branch already at the commit and sends
+      // nothing ("Everything up-to-date"), exit 0.
       return {};
     })
     .script("rm -f -- /opt/phil/round-", (command, _o, box) => {
@@ -259,6 +270,7 @@ async function setup(opts: Opts = {}) {
     finished,
     seen,
     dbFaults,
+    dbHides,
     crashOnce,
     crash,
     githubFaults,
@@ -362,7 +374,9 @@ describe("RunAgent", { timeout: 30_000 }, () => {
     );
     expect(t.seen.scripts[0]).toContain(`OPENROUTER_API_KEY='${token}'`);
     expect(t.seen.scripts[0]).toContain("pi --mode json --provider openrouter --model 'test/pi-model'");
-    expect(t.seen.scripts[0]).toContain("> /tmp/pi/round-1.jsonl");
+    expect(t.seen.scripts[0]).toContain(`-- "$(cat /opt/phil/prompt-1.txt)" > /tmp/pi/round-1.jsonl`);
+    // After `--`, pi reads an argument starting with @ as a file to attach: the prompt never does.
+    expect(t.seen.prompts[0]).toMatch(/^[A-Z]/);
     expect(t.seen.scripts[0]).not.toContain("--continue");
     expect(t.seen.prompts[0]).toContain("A gift-wrap checkbox shows at checkout");
     expect(cmds).toContain("rm -f -- /opt/phil/round-1.sh");
@@ -382,9 +396,20 @@ describe("RunAgent", { timeout: 30_000 }, () => {
     expect(BASE_GIT).toBe(
       "GIT_DIR=/workspace/base.git GIT_WORK_TREE=/workspace/repo GIT_INDEX_FILE=/workspace/base.index " +
         "GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 /usr/bin/git -c core.hooksPath=/dev/null -c core.fsmonitor=false " +
-        "-c commit.gpgSign=false -c core.attributesFile=/dev/null",
+        "-c commit.gpgSign=false -c core.attributesFile=/dev/null -c submodule.recurse=false",
     );
-    expect(cmds).toContain(`${BASE_GIT} add -A && ${BASE_GIT} write-tree`);
+    // Before root reads the agent's files: every agent process killed (nothing can swap a file under
+    // it), then no nested git repository (git would run its config as root).
+    const check = cmds.indexOf(inOwnGroup("npm test", 600));
+    const reviewSweep = cmds.indexOf(SWEEP_COMMAND, check);
+    const nested = cmds.indexOf("find /workspace/repo -mindepth 2 -name .git -print -quit");
+    const add = cmds.indexOf(`${BASE_GIT} add -A && ${BASE_GIT} write-tree`);
+    expect(check).toBeGreaterThan(0);
+    expect(reviewSweep).toBeGreaterThan(check);
+    expect(nested).toBeGreaterThan(reviewSweep);
+    expect(add).toBeGreaterThan(nested);
+    // No submodule in the reviewed tree that the cloned commit doesn't have.
+    expect(cmds).toContain(`${BASE_GIT} diff-tree -r --no-renames ${BASE} ${TREE}`);
     expect(cmds).toContain(`${BASE_GIT} diff --no-ext-diff --no-textconv --text ${BASE} ${TREE}`);
     // Root never runs git on the agent's .git: apart from Phil's repo, git runs as root only for the two
     // clones in setup (the second makes the agent's tree, before any agent code has run).
@@ -396,7 +421,7 @@ describe("RunAgent", { timeout: 30_000 }, () => {
 
     // The PR: every agent process killed first, the reviewed tree committed with plumbing in Phil's
     // repo, exactly that commit pushed.
-    const sweep = cmds.indexOf(SWEEP_COMMAND);
+    const sweep = cmds.indexOf(SWEEP_COMMAND, add);
     const commit = cmds.findIndex((c) => c.startsWith("GIT_AUTHOR_NAME=phil"));
     expect(sweep).toBeGreaterThanOrEqual(0);
     expect(sweep).toBeLessThan(commit);
@@ -566,8 +591,34 @@ describe("RunAgent", { timeout: 30_000 }, () => {
 
     await t.drive();
 
-    expect(await t.current()).toMatchObject({ status: "failed", outcome: "Couldn't stop leftover processes before the push" });
+    expect(await t.current()).toMatchObject({ status: "failed", outcome: "Couldn't stop the agent's processes" });
+    expect(t.commands().some((c) => c.startsWith(`${BASE_GIT} add -A`))).toBe(false);
     expect(t.commands().some((c) => c.startsWith("GIT_AUTHOR_NAME=phil"))).toBe(false);
+  });
+
+  test("a nested git repository in the agent's tree fails the run before root runs git on it", async () => {
+    const t = await setup();
+    t.sandbox.scriptFirst("find /workspace/repo -mindepth 2", { stdout: "/workspace/repo/vendor/l\u001b[2Jib/.git\n" });
+
+    await t.drive();
+
+    expect(await t.current()).toMatchObject({ status: "failed", outcome: "The agent created a nested git repository at vendor/l?[2Jib/.git" });
+    expect(t.commands().some((c) => c.startsWith(`${BASE_GIT} add -A`))).toBe(false);
+    expect(t.calls.review).toHaveLength(0);
+    expect(t.prs).toHaveLength(0);
+  });
+
+  test("a submodule the cloned commit doesn't have fails the run before the review", async () => {
+    const t = await setup();
+    t.sandbox.scriptFirst(`${BASE_GIT} diff-tree`, {
+      stdout: `:100644 100644 ${"1".repeat(40)} ${"2".repeat(40)} M\tsrc/a.ts\n:000000 160000 ${"0".repeat(40)} ${"3".repeat(40)} A\tvendor/x\n`,
+    });
+
+    await t.drive();
+
+    expect(await t.current()).toMatchObject({ status: "failed", outcome: "The agent added or changed a submodule at vendor/x" });
+    expect(t.calls.review).toHaveLength(0);
+    expect(t.prs).toHaveLength(0);
   });
 
   test("ticket text reaching GitHub is defused", async () => {
@@ -692,7 +743,95 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect(t.sandbox.destroyed).toBe(true);
       expect(t.finished).toEqual([t.project.id]);
       expect(await t.storage("roundToken")).toBeUndefined();
-      expect(await t.current()).toMatchObject({ status: "failed", outcome: "Stopped" });
+      const stopped = await t.current();
+      expect(stopped).toMatchObject({ status: "failed", outcome: "Stopped" });
+      expect(stopped.stageTimes.build?.end).toBeTypeOf("number");
+    });
+
+    test("a push replayed after it went through is a no-op: one PR, the same commit", async () => {
+      const t = await setup();
+      t.crash.push = true;
+      t.dbFaults.push(errorFeedLine);
+
+      await t.drive();
+
+      expect(t.crash.push).toBe(false);
+      expect(t.dbFaults).toEqual([]);
+      const pushes = t.commands().filter((c) => c.startsWith(`${BASE_GIT} push`));
+      expect(pushes).toEqual([
+        `${BASE_GIT} push https://github.com/o/r.git ${COMMIT}:refs/heads/phil/hha-1`,
+        `${BASE_GIT} push https://github.com/o/r.git ${COMMIT}:refs/heads/phil/hha-1`,
+      ]);
+      expect(t.seen.pushSha).toEqual([COMMIT, COMMIT]);
+      expect(t.commands().filter((c) => c.startsWith("GIT_AUTHOR_NAME=phil"))).toHaveLength(1);
+      expect(t.prs).toHaveLength(1);
+      expect(await t.current()).toMatchObject({ status: "pr_open", branch: "phil/hha-1", branchPushed: true });
+    });
+  });
+
+  describe("losing track of the run", () => {
+    test("a project gone mid-run: grants revoked, sandbox destroyed, run and item failed, no re-arm", async () => {
+      const t = await setup();
+      for (let i = 0; i < 40 && t.launches().length === 0; i++) await t.alarm();
+      expect(await t.storage("roundToken")).toBeDefined();
+      t.dbHides.push((sql) => sql.startsWith("SELECT * FROM projects"));
+
+      expect(await t.alarm()).toBe(true);
+
+      expect(await t.alarmAt()).toBeNull();
+      expect(await t.storage("roundToken")).toBeUndefined();
+      expect(t.sandbox.destroyed).toBe(true);
+      expect(await t.current()).toMatchObject({ status: "failed", outcome: "Phil lost track of this run" });
+      expect((await t.current()).endedAt).not.toBeNull();
+      expect((await getItem(db, t.item.id))?.state).toBe("failed");
+      expect(t.finished).toEqual([t.project.id]);
+      expect(await t.storage("step")).toBe("done");
+    });
+
+    test("an error that keeps happening: 20 quick retries, then the run is ended and finished hourly", async () => {
+      const t = await setup();
+      for (let i = 0; i < 40 && t.launches().length === 0; i++) await t.alarm();
+      for (let i = 0; i < 30; i++) t.dbFaults.push((sql) => sql.startsWith("SELECT * FROM items"));
+
+      for (let i = 0; i < 20; i++) {
+        expect(await t.alarm(), `alarm ${i + 1}`).toBe(true);
+        expect(await t.alarmAt()).toBe(t.clock.t + 30_000);
+      }
+      // The 21st failure: Phil lets go of the sandbox and records the ending, then retries hourly.
+      expect(await t.alarm()).toBe(true);
+      expect(await t.alarmAt()).toBe(t.clock.t + 3600_000);
+      expect(await t.storage("roundToken")).toBeUndefined();
+      expect(t.sandbox.destroyed).toBe(true);
+      expect(await t.storage("step")).toBe("finish");
+      expect((await t.current()).status).toBe("running");
+      // Still failing: hourly again.
+      expect(await t.alarm()).toBe(true);
+      expect(await t.alarmAt()).toBe(t.clock.t + 3600_000);
+
+      // The database is back: finishing up completes.
+      t.dbFaults.length = 0;
+      await t.drive();
+      expect(await t.current()).toMatchObject({ status: "failed", outcome: "Phil lost track of this run" });
+      expect((await getItem(db, t.item.id))?.state).toBe("failed");
+      expect(t.finished).toEqual([t.project.id]);
+      expect(await t.storage("step")).toBe("done");
+    });
+
+    test("losing track after the PR opened keeps the run pr_open", async () => {
+      const t = await setup();
+      t.dbFaults.push((sql) => sql.startsWith("UPDATE runs SET pr_number"));
+      for (let i = 0; i < 60 && !(await t.storage("pr")); i++) await t.alarm();
+      for (let i = 0; i < 30; i++) t.dbFaults.push((sql) => sql.startsWith("SELECT * FROM items"));
+      for (let i = 0; i < 21; i++) await t.alarm();
+      expect(await t.alarmAt()).toBe(t.clock.t + 3600_000);
+
+      t.dbFaults.length = 0;
+      await t.drive();
+
+      expect(await t.current()).toMatchObject({ status: "pr_open", outcome: "PR #7 opened", prNumber: 7 });
+      expect((await getItem(db, t.item.id))?.state).toBe("pr_open");
+      expect(t.prs).toHaveLength(1);
+      expect(t.finished).toEqual([t.project.id]);
     });
   });
 
@@ -706,17 +845,6 @@ describe("RunAgent", { timeout: 30_000 }, () => {
     });
     expect(await runDurableObjectAlarm(stub)).toBe(true);
     expect(await runInDurableObject(stub, (_a: RunAgent, state) => state.storage.getAlarm())).toBeNull();
-  });
-
-  test("an error that keeps happening is retried 20 times, then the agent stops", async () => {
-    const t = await setup();
-    for (let i = 0; i < 25; i++) t.dbFaults.push((sql) => sql.startsWith("SELECT * FROM items"));
-
-    for (let i = 0; i < 21; i++) expect(await t.alarm(), `alarm ${i + 1}`).toBe(true);
-
-    expect(await t.alarmAt()).toBeNull();
-    expect(t.dbFaults).toHaveLength(4);
-    expect((await t.current()).status).toBe("running");
   });
 
   test("an error outside a step re-arms the alarm instead of leaving the run stuck", async () => {

@@ -11,8 +11,9 @@
 //   launch   round N: write the prompt and the script, grant a fresh round token, start Pi detached as
 //            the agent in its own process group
 //   wait     every 5 s: read round N's exit file; then revoke the token, kill Pi's group, read its log
-//   review   run the check (as the agent, own process group), record the agent's files in Phil's repo
-//            (`add -A`, `write-tree`), diff that tree against the cloned commit, Phil's review:
+//   review   run the check (as the agent, own process group), kill every agent process, refuse a
+//            nested git repository, record the agent's files in Phil's repo (`add -A`, `write-tree`),
+//            refuse a new submodule, diff that tree against the cloned commit, Phil's review:
 //            revise → launch, approve or out of rounds → pr
 //   pr       kill every agent process, commit the reviewed tree with plumbing in Phil's repo, push
 //            exactly that commit (the only moment pushBranch and pushSha are set), open the PR
@@ -57,6 +58,7 @@ import {
   BASE_DIR,
   BASE_GIT,
   BASE_INDEX,
+  FIND_NESTED_GIT,
   ISOLATED_GIT,
   REPO_DIR,
   SWEEP_COMMAND,
@@ -324,13 +326,27 @@ async function review(h: RunHost, { run, item, project, sandbox }: StepCtx): Pro
     skipped: check.ran ? null : (skipped ?? "no check command"),
   } satisfies PrCheck);
 
+  // Before root reads the agent's files: no agent process left to change them under it, and no nested
+  // repository for git to run inside.
+  await stopAgent(h, run, sandbox);
+  const nested = await sh(sandbox, FIND_NESTED_GIT, { timeoutS: CLONE_TIMEOUT_S });
+  if (nested.exitCode !== 0) throw new RunFailure(`Couldn't check the changed files (exit ${nested.exitCode})`);
+  const nestedAt = nested.stdout.split("\n")[0].trim();
+  if (nestedAt !== "") throw new RunFailure(`The agent created a nested git repository at ${shownPath(nestedAt)}`);
+
   // The tree reviewed is the tree committed: the pr step commits exactly this tree, from Phil's repo,
   // which the agent can't write. The diff is git's own text: no external diff, no textconv, and
   // binary-looking files shown as text, whatever attributes the agent's files set.
+  const baseSha = stored<string>(h, "baseSha");
   const written = await sh(sandbox, `${BASE_GIT} add -A && ${BASE_GIT} write-tree`, { timeoutS: CLONE_TIMEOUT_S });
   const treeSha = written.stdout.trim();
   if (written.exitCode !== 0 || !SHA.test(treeSha)) throw new RunFailure(`Couldn't record the changed files (exit ${written.exitCode})`);
-  const diff = await sh(sandbox, `${BASE_GIT} diff --no-ext-diff --no-textconv --text ${stored<string>(h, "baseSha")} ${treeSha}`);
+  // A submodule (gitlink) the cloned commit doesn't have: nothing to review, and git would run inside it.
+  const changed = await sh(sandbox, `${BASE_GIT} diff-tree -r --no-renames ${baseSha} ${treeSha}`);
+  if (changed.exitCode !== 0) throw new RunFailure(`Couldn't read the diff (exit ${changed.exitCode})`);
+  const gitlink = changed.stdout.split("\n").find((line) => /^:\d{6} 160000 /.test(line));
+  if (gitlink) throw new RunFailure(`The agent added or changed a submodule at ${shownPath(gitlink.slice(gitlink.indexOf("\t") + 1))}`);
+  const diff = await sh(sandbox, `${BASE_GIT} diff --no-ext-diff --no-textconv --text ${baseSha} ${treeSha}`);
   if (diff.exitCode !== 0) throw new RunFailure(`Couldn't read the diff (exit ${diff.exitCode})`);
   if (diff.stdout.trim() === "") throw new RunFailure("No changes made");
 
@@ -401,11 +417,7 @@ async function commitAndPush(h: RunHost, ctx: StepCtx, message: string): Promise
   // The repo goes into a command line below.
   if (!REPO_PATTERN.test(project.repo)) throw new RunFailure(`The project's repo "${project.repo}" isn't owner/repo`);
 
-  const sweep = await sh(sandbox, SWEEP_COMMAND, { cwd: "/", timeoutS: SWEEP_TIMEOUT_S });
-  if (sweep.exitCode !== 0) {
-    await feed(h, run, "error", `Leftover processes: ${tail(`${sweep.stdout} ${sweep.stderr}`.trim(), STDERR_CHARS)}`);
-    throw new RunFailure("Couldn't stop leftover processes before the push");
-  }
+  await stopAgent(h, run, sandbox);
 
   let commitSha = h.kv.get<string>("commitSha");
   if (!commitSha) {
@@ -464,6 +476,22 @@ async function pushTarget(h: RunHost, { run, project }: StepCtx): Promise<string
 }
 
 // ---------- Helpers ----------
+
+/** Kills every agent process (SWEEP_COMMAND); fails the run if any survive. */
+async function stopAgent(h: RunHost, run: Run, sandbox: SandboxClient): Promise<void> {
+  const sweep = await sh(sandbox, SWEEP_COMMAND, { cwd: "/", timeoutS: SWEEP_TIMEOUT_S });
+  if (sweep.exitCode !== 0) {
+    await feed(h, run, "error", `Leftover processes: ${tail(`${sweep.stdout} ${sweep.stderr}`.trim(), STDERR_CHARS)}`);
+    throw new RunFailure("Couldn't stop the agent's processes");
+  }
+}
+
+/** A path from the agent's tree for an outcome: relative to it, printable ASCII only, capped. */
+function shownPath(path: string): string {
+  const relative = path.startsWith(`${REPO_DIR}/`) ? path.slice(REPO_DIR.length + 1) : path;
+  const printable = relative.replace(/[^\x20-\x7e]/g, "?");
+  return printable.length <= 200 ? printable : `${printable.slice(0, 200)}…`;
+}
 
 /** Root's commands: no login shell, a fixed PATH (SandboxClient's `login: false`), from /workspace. */
 function sh(sandbox: SandboxClient, command: string, opts: { cwd?: string; timeoutS?: number } = {}): Promise<ExecResult> {

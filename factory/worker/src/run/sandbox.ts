@@ -1,7 +1,7 @@
 import { Files, SandboxFileError } from "@cloudflare/sandbox";
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../env";
-import { REPO_DIR, ROOT_PATH } from "./commands";
+import { REPO_DIR, ROOT_PATH, SWEEP_COMMAND } from "./commands";
 import type { SandboxOutbound } from "./sandbox-outbound";
 
 /**
@@ -134,7 +134,8 @@ export class CodeSandbox extends DurableObject<Env> implements SandboxClient {
   }
 
   async snapshot(): Promise<void> {
-    const tar = await this.exec(`tar czf ${SNAPSHOT_PATH} -C / ${SNAPSHOT_PATHS} $(test -d /home/agent/.pi && echo home/agent/.pi)`, {
+    // Root reads the agent's files: only once no agent process is left to swap one under it.
+    const tar = await this.exec(`(${SWEEP_COMMAND}) && tar czf ${SNAPSHOT_PATH} -C / ${SNAPSHOT_PATHS} $(test -d /home/agent/.pi && echo home/agent/.pi)`, {
       cwd: "/",
       timeoutS: SNAPSHOT_TIMEOUT_S,
       login: false,

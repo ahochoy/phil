@@ -45,6 +45,8 @@ export const piPaths = (round: number) => ({
  * The script that runs one round of Pi as `agent`, as the spike's run_pi does: JSON events to
  * round-N.jsonl, the exit code to round-N.exit. The round token goes in as OPENROUTER_API_KEY from
  * inside this file, so it never appears on a command line; Phil deletes the file when the round ends.
+ * The prompt goes after `--`, so it can't be read as an option; it always starts with Phil's own words
+ * (after `--`, pi would take an argument starting with @ as a file to attach).
  */
 export function piScript(round: number, model: string, token: string, resume: boolean): string {
   const p = piPaths(round);
@@ -53,7 +55,7 @@ export function piScript(round: number, model: string, token: string, resume: bo
     "#!/bin/bash",
     `export OPENROUTER_API_KEY=${shellQuote(token)}`,
     `mkdir -p ${PI_DIR} && rm -f -- ${p.events} ${p.err} ${p.exit}`,
-    `cd ${REPO_DIR} && pi --mode json ${flags}--provider openrouter --model ${shellQuote(model)} "$(cat ${p.prompt})" > ${p.events} 2> ${p.err}`,
+    `cd ${REPO_DIR} && pi --mode json ${flags}--provider openrouter --model ${shellQuote(model)} -- "$(cat ${p.prompt})" > ${p.events} 2> ${p.err}`,
     `echo $? > ${p.exit}`,
     "",
   ].join("\n");

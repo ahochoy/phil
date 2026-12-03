@@ -26,13 +26,23 @@ export const BASE_DIR = "/workspace/base.git";
 export const BASE_INDEX = "/workspace/base.index";
 
 /**
- * git with no global or system config, no hooks, no fsmonitor, no attributes file and no signing
- * program: nothing the sandbox's code may have configured runs. GIT_SSL_CAINFO and the like still come
- * from the exec's env.
+ * git with no global or system config, no hooks, no fsmonitor, no attributes file, no signing program
+ * and no recursing into submodules: nothing the sandbox's code may have configured runs. GIT_SSL_CAINFO
+ * and the like still come from the exec's env.
+ *
+ * A nested repository in the work tree is the exception git can't be told to ignore: to see whether it
+ * changed, git runs inside it with its own config (a clean filter there runs as root). So root never
+ * runs git on the agent's tree while it holds one (FIND_NESTED_GIT).
  */
 export const ISOLATED_GIT =
   "GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 /usr/bin/git -c core.hooksPath=/dev/null -c core.fsmonitor=false " +
-  "-c commit.gpgSign=false -c core.attributesFile=/dev/null";
+  "-c commit.gpgSign=false -c core.attributesFile=/dev/null -c submodule.recurse=false";
+
+/**
+ * The first `.git` (directory, file or link) below the top of the agent's tree, or nothing. find
+ * doesn't follow symlinks; run it only once the agent's processes are gone, so nothing changes under it.
+ */
+export const FIND_NESTED_GIT = `find ${REPO_DIR} -mindepth 2 -name .git -print -quit`;
 
 /** Isolated git on Phil's bare repo, with the agent's files as the work tree. */
 export const BASE_GIT = `GIT_DIR=${BASE_DIR} GIT_WORK_TREE=${REPO_DIR} GIT_INDEX_FILE=${BASE_INDEX} ${ISOLATED_GIT}`;

@@ -11,9 +11,10 @@
 //
 // Alarms run at least once. An error a step throws ends the run as failed, unless a PR is already open
 // (then the step is retried). An error outside a step (loading the run, recording the failure itself)
-// re-arms the alarm after RETRY_MS, up to MAX_RETRIES times in a row, so a run doesn't sit at
-// "running" with nothing scheduled unless something is badly wrong (logged). A run, item or project
-// that no longer exists stops the agent (logged).
+// re-arms the alarm after RETRY_MS, up to MAX_RETRIES times in a row. Past that (the database is likely
+// down), Phil lets go: grants revoked, sandbox destroyed, the run's ending recorded as lost (pr_open if
+// its PR is open), and finishing up retried hourly until the database answers. A run, item or project
+// that no longer exists ends the run as lost straight away, with no retry.
 //
 // Plan questions and review "ask" end the run for now; Task 7 turns them into a "Needs you" pause.
 //
@@ -63,7 +64,18 @@ type Ending = { status: Run["status"]; outcome: string; endedAt: number; stageTi
 const RETRY_MS = 30_000;
 // Consecutive failed alarms before the agent stops retrying (about 10 minutes at RETRY_MS).
 const MAX_RETRIES = 20;
+// Past MAX_RETRIES (the database is likely down): finishing up is retried this often, indefinitely.
+const SLOW_RETRY_MS = 3600_000;
 const OUTCOME_CHARS = 500;
+const LOST = "Phil lost track of this run";
+
+/** The run's stage times with its current stage closed at `at` (if it is open). */
+function closeStage(run: Run, at: number): Run["stageTimes"] {
+  const stageTimes = { ...run.stageTimes };
+  const current = stageTimes[run.stage];
+  if (current && current.end === undefined) stageTimes[run.stage] = { ...current, end: at };
+  return stageTimes;
+}
 
 function outcomeOf(err: unknown): string {
   if (err instanceof RunFailure) return err.outcome;
@@ -127,8 +139,9 @@ export class RunAgent extends DurableObject<Env> {
   }
 
   /**
-   * Advances the run by one step. Never throws: an unexpected error re-arms the alarm, up to
-   * MAX_RETRIES times in a row.
+   * Advances the run by one step. Never throws: an unexpected error re-arms the alarm, every RETRY_MS
+   * up to MAX_RETRIES times in a row. Past that, Phil lets go of the run (loseTrack) and retries
+   * finishing it up hourly, until the database answers again.
    */
   override async alarm(): Promise<void> {
     try {
@@ -137,15 +150,39 @@ export class RunAgent extends DurableObject<Env> {
     } catch (err) {
       // For Phil's developers. The step that was due runs again; steps are safe to replay.
       const retries = (this.kv.get<number>("retries") ?? 0) + 1;
+      this.kv.put("retries", retries);
       const runId = this.kv.get<string>("runId");
-      if (retries > MAX_RETRIES) {
-        console.error("run.alarm_gave_up", { runId, retries: MAX_RETRIES, error: describeError(err) });
+      if (retries <= MAX_RETRIES) {
+        console.error("run.alarm_failed", { runId, retry: retries, error: describeError(err) });
+        await this.ctx.storage.setAlarm(this.now() + RETRY_MS);
         return;
       }
-      this.kv.put("retries", retries);
-      console.error("run.alarm_failed", { runId, retry: retries, error: describeError(err) });
-      await this.ctx.storage.setAlarm(this.now() + RETRY_MS);
+      console.error("run.alarm_failing", { runId, retry: retries, error: describeError(err) });
+      try {
+        if (runId) await this.loseTrack(runId);
+      } finally {
+        await this.ctx.storage.setAlarm(this.now() + SLOW_RETRY_MS);
+      }
     }
+  }
+
+  /**
+   * Phil can't drive the run any more: no grant stays live, the sandbox goes (best effort), and the
+   * run ends as lost (or as pr_open when its PR is already open), applied by finish whenever the
+   * database answers. An ending already recorded is kept.
+   */
+  private async loseTrack(runId: string): Promise<void> {
+    this.revokeGrants();
+    const step = this.kv.get<Step>("step");
+    if (step !== "finish" && step !== "done") {
+      const pr = this.kv.get<{ number: number; url: string }>("pr");
+      const ending: Ending = pr
+        ? { status: "pr_open", outcome: `PR #${pr.number} opened`, endedAt: this.now() }
+        : { status: "failed", outcome: LOST, endedAt: this.now() };
+      this.kv.put("ending", ending);
+      this.kv.put("step", "finish" satisfies Step);
+    }
+    await this.destroySandbox(runId);
   }
 
   private async advance(): Promise<void> {
@@ -156,18 +193,14 @@ export class RunAgent extends DurableObject<Env> {
     const run = await getRun(this.db, runId);
     const item = run && (await getItem(this.db, run.itemId));
     const project = run && (await getProject(this.db, run.projectId));
-    if (!run || !item || !project) {
-      // Deleted under the run: nothing left to drive, so no retry.
-      console.error("run.missing", { runId, run: !!run, item: !!item, project: !!project });
-      return;
-    }
+    if (!run || !item || !project) return this.missing(runId, run, item);
     if (step !== "finish" && run.status !== "running") {
       // Ended, or stopped from outside: only finishing up is left.
       if (!this.kv.get<Ending>("ending")) this.kv.put("ending", { status: run.status, outcome: run.outcome ?? "", endedAt: run.endedAt ?? this.now() });
       step = "finish";
       this.kv.put("step", step);
     }
-    const ctx: StepCtx = { run, item, project, sandbox: this.sandbox(run) };
+    const ctx: StepCtx = { run, item, project, sandbox: this.sandbox(run.id) };
     if (step !== "finish") {
       try {
         await runStep(this.host(), step, ctx);
@@ -205,12 +238,28 @@ export class RunAgent extends DurableObject<Env> {
   // the database can't strand the run.
   private async end({ run }: StepCtx, status: "failed" | "pr_open", outcome: string): Promise<void> {
     const now = this.now();
-    const stageTimes = { ...run.stageTimes };
-    const current = stageTimes[run.stage];
-    if (current && current.end === undefined) stageTimes[run.stage] = { ...current, end: now };
-    this.kv.put("ending", { status, outcome, endedAt: now, stageTimes } satisfies Ending);
+    this.kv.put("ending", { status, outcome, endedAt: now, stageTimes: closeStage(run, now) } satisfies Ending);
     this.revokeGrants();
     await this.next("finish");
+  }
+
+  // The run, its item or its project is gone from the database: nothing left to drive. No grant stays
+  // live and the sandbox goes; a run still running ends as lost (its item failed), and the project hears
+  // it finished. Not retried unless these writes fail.
+  private async missing(runId: string, run: Run | null, item: Item | null): Promise<void> {
+    console.error("run.missing", { runId, run: !!run, item: !!item });
+    this.revokeGrants();
+    await this.destroySandbox(runId);
+    if (run && run.status === "running") {
+      await updateRun(this.db, run.id, { status: "failed", outcome: LOST, endedAt: this.now(), stageTimes: closeStage(run, this.now()) });
+      if (item) await setItem(this.db, item.id, { state: "failed" });
+    }
+    if (run && !this.kv.get<boolean>("notified")) {
+      this.kv.put("notified", true);
+      await this.notifyFinished(run);
+    }
+    this.kv.put("step", "done" satisfies Step);
+    await this.ctx.storage.deleteAlarm();
   }
 
   // Each part is safe to repeat: the ending is (re)applied, and the comment, the feed line and the
@@ -219,17 +268,19 @@ export class RunAgent extends DurableObject<Env> {
     const { run, item, project, sandbox } = ctx;
     const host = this.host();
     const ending = this.kv.get<Ending>("ending");
+    const pr = this.kv.get<{ number: number; url: string }>("pr");
     if (ending) {
       await updateRun(this.db, run.id, {
         status: ending.status,
         outcome: ending.outcome,
         endedAt: ending.endedAt,
-        ...(ending.stageTimes ? { stageTimes: ending.stageTimes } : {}),
+        // An ending recorded without the run at hand (derived, or lost) closes the stage now.
+        stageTimes: ending.stageTimes ?? closeStage(run, ending.endedAt),
+        ...(ending.status === "pr_open" && pr ? { prNumber: pr.number, prUrl: pr.url, draft: item.path === "high_risk" } : {}),
       });
       if (ending.status === "failed" || ending.status === "pr_open") await setItem(this.db, item.id, { state: ending.status });
     }
     if (ending?.status === "pr_open") {
-      const pr = this.kv.get<{ number: number; url: string }>("pr");
       if (pr && !this.kv.get<boolean>("prCommented")) {
         await comment(host, run, item, project, `PR opened: ${pr.url}`);
         this.kv.put("prCommented", true);
@@ -240,12 +291,7 @@ export class RunAgent extends DurableObject<Env> {
       }
     }
     this.revokeGrants();
-    try {
-      await sandbox.destroy();
-    } catch (err) {
-      // For Phil's developers: the container outlives the run until its inactivity timeout.
-      console.error("run.sandbox.destroy_failed", { runId: run.id, error: describeError(err) });
-    }
+    await this.destroySandbox(run.id, sandbox);
     if (!this.kv.get<boolean>("notified")) {
       this.kv.put("notified", true);
       await this.notifyFinished(run);
@@ -265,6 +311,15 @@ export class RunAgent extends DurableObject<Env> {
   }
 
   // ---------- Helpers ----------
+
+  private async destroySandbox(runId: string, sandbox: SandboxClient = this.sandbox(runId)): Promise<void> {
+    try {
+      await sandbox.destroy();
+    } catch (err) {
+      // For Phil's developers: the container outlives the run until its inactivity timeout.
+      console.error("run.sandbox.destroy_failed", { runId, error: describeError(err) });
+    }
+  }
 
   /** What the sandbox may do through the outbound handler: call models (round token), push. */
   private revokeGrants(): void {
@@ -305,8 +360,8 @@ export class RunAgent extends DurableObject<Env> {
     };
   }
 
-  private sandbox(run: Run): SandboxClient {
-    return this.hooks.sandbox ? this.hooks.sandbox() : sandboxFor(this.env, run.id);
+  private sandbox(runId: string): SandboxClient {
+    return this.hooks.sandbox ? this.hooks.sandbox() : sandboxFor(this.env, runId);
   }
 
   private async run(): Promise<Run> {
