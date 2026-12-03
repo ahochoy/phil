@@ -589,7 +589,9 @@ describe("githubAdapter", () => {
         if (c.method === "GET" && path.startsWith("/repos/acme/widgets/milestones/")) return new Response("{}", { status: 404 });
         if (c.method === "GET" && path.startsWith("/repos/acme/widgets/labels/")) {
           const name = decodeURIComponent(path.slice("/repos/acme/widgets/labels/".length)).toLowerCase();
-          const found = { bug: "bug", "needs info": "Needs Info" }[name];
+          // "bugs" answers with another label's name and "listy" with a list, as a confused endpoint would.
+          if (name === "listy") return [{ name: "listy" }];
+          const found = { bug: "bug", "needs info": "Needs Info", bugs: "bug" }[name];
           return found ? { name: found } : new Response("{}", { status: 404 });
         }
         if (c.method === "PATCH" && path === "/repos/acme/widgets/issues/5") return issueJson(5, { milestone: { number: 3, title: "v1.2" } });
@@ -655,6 +657,27 @@ describe("githubAdapter", () => {
         await expect(adapter.updateTicket("5", changes)).rejects.toThrow(new ChangeRefusedError("The phil label is changed by picking up, not directly."));
       }
       await expect(adapter.updateTicket("5", { addLabels: ["bug", "nope"] })).rejects.toThrow(new ChangeRefusedError("There's no label named nope."));
+      expect(writes(calls)).toHaveLength(0);
+    });
+
+    test("github refuses path-like label names before any request", async () => {
+      const { pkcs8Pem } = await makeKey();
+      const { calls, impl } = changeFetch();
+      const adapter = githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl);
+      for (const [name, shown] of [["..", ".."], [".", "."], [" ", ""], ["a/b", "a/b"], [" .. ", ".."]]) {
+        for (const changes of [{ addLabels: [name] }, { removeLabels: [name] }, { milestoneId: "3", addLabels: ["bug", name] }]) {
+          await expect(adapter.updateTicket("5", changes)).rejects.toThrow(new ChangeRefusedError(`There's no label named ${shown}.`));
+        }
+      }
+      expect(apiCalls(calls)).toHaveLength(0);
+    });
+
+    test("github refuses a label lookup that answers with another name or a list", async () => {
+      const { pkcs8Pem } = await makeKey();
+      const { calls, impl } = changeFetch();
+      const adapter = githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl);
+      await expect(adapter.updateTicket("5", { milestoneId: "3", addLabels: ["bugs"] })).rejects.toThrow(new ChangeRefusedError("There's no label named bugs."));
+      await expect(adapter.updateTicket("5", { removeLabels: ["listy"] })).rejects.toThrow(new ChangeRefusedError("There's no label named listy."));
       expect(writes(calls)).toHaveLength(0);
     });
 

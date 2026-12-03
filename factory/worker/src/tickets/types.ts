@@ -159,11 +159,19 @@ export function changeLabels(names: string[] | undefined): string[] {
  */
 export function refuseLocally(changes: TicketChanges): void {
   for (const name of [...changeLabels(changes.addLabels), ...changeLabels(changes.removeLabels)]) {
-    if (name.toLowerCase() === "phil") throw new ChangeRefusedError("The phil label is changed by picking up, not directly.");
+    // No label is named like a path step: GitHub puts the name in the URL, where "." and ".." would
+    // climb to another endpoint and "/" would reach a deeper one.
+    if (name === "" || name === "." || name === ".." || name.includes("/")) throw new ChangeRefusedError(`There's no label named ${name}.`);
+    refusePhilLabel(name);
   }
   if (changes.dueDate !== undefined && changes.dueDate !== null && !isCalendarDate(changes.dueDate)) {
     throw new ChangeRefusedError("Due date must be YYYY-MM-DD.");
   }
+}
+
+/** The phil label starts and stops work, so a change may never add or remove it. */
+export function refusePhilLabel(name: string): void {
+  if (name.trim().toLowerCase() === "phil") throw new ChangeRefusedError("The phil label is changed by picking up, not directly.");
 }
 
 function isCalendarDate(value: string): boolean {

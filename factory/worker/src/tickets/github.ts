@@ -7,6 +7,7 @@ import {
   listLimit,
   MissingDeliveryError,
   refuseLocally,
+  refusePhilLabel,
   UnsupportedError,
   type Ticket,
   type TicketAdapter,
@@ -340,8 +341,15 @@ export function githubAdapter(env: Env, repo: string, fetchImpl: typeof fetch = 
       const out: string[] = [];
       for (const name of changeLabels(names)) {
         const found = await api(`/repos/${repo}/labels/${encodeURIComponent(name)}`);
-        if (found.status === 404) throw new ChangeRefusedError(`There's no label named ${name}.`);
-        out.push(((await (await expectOk(found, "get label")).json()) as { name: string }).name);
+        const refused = new ChangeRefusedError(`There's no label named ${name}.`);
+        if (found.status === 404) throw refused;
+        const label = (await (await expectOk(found, "get label")).json()) as unknown;
+        // Only the label asked for counts: anything else (a list, another endpoint's object, another
+        // name) would put a name nobody chose into the write, and adding an unknown label creates it.
+        const labelName = label !== null && typeof label === "object" && !Array.isArray(label) ? (label as { name?: unknown }).name : undefined;
+        if (typeof labelName !== "string" || labelName.toLowerCase() !== name.toLowerCase()) throw refused;
+        refusePhilLabel(labelName);
+        out.push(labelName);
       }
       return out;
     };

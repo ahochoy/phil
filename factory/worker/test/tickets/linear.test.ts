@@ -826,6 +826,14 @@ describe("linearAdapter", () => {
       for (const call of gqlCalls(calls)) expect(call.json!.query).not.toContain("issueLabelCreate");
     });
 
+    test("refuses empty or path-like label names before any request", async () => {
+      const { calls, impl } = changeFetch();
+      for (const [name, shown] of [["..", ".."], [".", "."], [" ", ""], ["a/b", "a/b"]]) {
+        await expect(adapterFor(impl).updateTicket(ISSUE, { addLabels: [name] })).rejects.toThrow(new ChangeRefusedError(`There's no label named ${shown}.`));
+      }
+      expect(calls).toHaveLength(0);
+    });
+
     test("project-scoped project can't change projectId", async () => {
       const { calls, impl } = changeFetch();
       const adapter = adapterFor(impl);
