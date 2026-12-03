@@ -1276,6 +1276,35 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect((await getItem(db, t.item.id))?.state).toBe("dropped");
     });
 
+    test("a run that ends after a later attempt exists leaves the item to that attempt", async () => {
+      const t = await setup({ plans: [new JudgeError("plan broke", "plan")] });
+      await createRun(db, t.item, { attempt: 2, budgetUsd: 5, branch: null });
+      await setItem(db, t.item.id, { state: "ready" });
+
+      await t.drive();
+
+      expect((await t.current()).status).toBe("failed");
+      expect((await getItem(db, t.item.id))?.state).toBe("ready");
+    });
+
+    test("a start completed by its alarm after the run was stopped doesn't mark the item building", async () => {
+      const t = await setup({ startFault: (sql, params) => sql.startsWith("UPDATE runs SET status") && params[0] === "running" });
+      await updateRun(db, t.run.id, { status: "stopped", outcome: "Stopped", endedAt: Date.now() });
+      await setItem(db, t.item.id, { state: "stopped" });
+
+      await t.drive();
+
+      expect((await t.current()).status).toBe("stopped");
+      expect((await getItem(db, t.item.id))?.state).toBe("stopped");
+    });
+
+    test("a nudge to a run that has ended is refused", async () => {
+      const t = await setup();
+      await t.drive();
+      expect(await t.stub.nudge("one more thing", "user")).toEqual({ ok: false, refused: "This build has ended" });
+      expect((await t.feed()).some((l) => l.includes("one more thing"))).toBe(false);
+    });
+
     test("a start whose first write fails is completed by its alarm", async () => {
       const t = await setup({ startFault: (sql, params) => sql.startsWith("UPDATE runs SET status") && params[0] === "running" });
       expect(t.startError).toBe("injected fault");

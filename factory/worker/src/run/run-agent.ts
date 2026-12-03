@@ -44,6 +44,7 @@ import {
   getItem,
   getProject,
   getRun,
+  latestRun,
   philCommentIds,
   recordModelCall,
   registryHosts,
@@ -187,17 +188,20 @@ export class RunAgent extends DurableObject<Env> {
     const how = this.kv.get<"fresh" | "resume">("starting");
     if (!how) return;
     const run = await this.run();
+    // Only a run that is running once these writes are done makes its item building: one stopped or
+    // ended meanwhile (from outside) leaves the item to whatever ended it.
+    const running = run.status === "queued" || run.status === "running";
     if (how === "fresh") {
       const now = this.now();
       if (run.status === "queued") await updateRun(this.db, run.id, { status: "running", startedAt: now, stage: "setup", stageTimes: { setup: { start: now } } });
-      if (!this.kv.get<boolean>("startFed")) {
+      if (running && !this.kv.get<boolean>("startFed")) {
         await feed(this.host(), run, "phil", `Stage: ${STAGE_NAMES.setup}`);
         this.kv.put("startFed", true);
       }
     } else if (run.status === "queued") {
       await updateRun(this.db, run.id, { status: "running", question: null, questionKind: null });
     }
-    await setItemStateUnlessDropped(this.db, run.itemId, "building");
+    if (running) await setItemStateUnlessDropped(this.db, run.itemId, "building");
     this.kv.delete("starting");
   }
 
@@ -221,8 +225,8 @@ export class RunAgent extends DurableObject<Env> {
    */
   async nudge(text: string, from: Note["from"]): Promise<RunReply> {
     if (!this.started()) return refused(NOT_STARTED);
-    if (this.ended()) return ACCEPTED;
-    this.kv.put("nudges", [...(this.kv.get<Note[]>("nudges") ?? []), { from, text } satisfies Note]);
+    if (this.ended()) return refused("This build has ended");
+    this.kv.put("nudges",[...(this.kv.get<Note[]>("nudges") ?? []), { from, text } satisfies Note]);
     const run = await this.run();
     await updateRun(this.db, run.id, { nudges: (this.kv.get<Note[]>("nudges") ?? []).map((n) => n.text) });
     await feed(this.host(), run, from, from === "user" ? `Nudge from you: ${text}` : `Ticket updated: ${text}`);
@@ -606,10 +610,12 @@ export class RunAgent extends DurableObject<Env> {
         ...(ending.status === "pr_open" && pr ? { prNumber: pr.number, prUrl: pr.url, draft: item.path === "high_risk" } : {}),
       });
       // A run stopped because the ticket closed or lost its label (the project drops the item), or
-      // replaced by a retry (the item is the new attempt's): the item is left alone. A dropped item
-      // stays dropped whatever the ending.
+      // replaced by a retry (the item is the new attempt's): the item is left alone. So is an item that
+      // has a later attempt already, however this one ended. A dropped item stays dropped whatever the
+      // ending.
       const itemState = ending.status === "failed" || ending.status === "pr_open" ? ending.status : ending.item;
-      if (itemState) await setItemStateUnlessDropped(this.db, item.id, itemState);
+      const latest = itemState ? await latestRun(this.db, item.id) : null;
+      if (itemState && (!latest || latest.attempt <= run.attempt)) await setItemStateUnlessDropped(this.db, item.id, itemState);
     }
     if (ending?.status === "pr_open") {
       if (pr && !this.kv.get<boolean>("prCommented")) {
