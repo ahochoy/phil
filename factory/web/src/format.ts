@@ -1,3 +1,5 @@
+import type { RunStage, RunStatus } from "./api";
+
 /** A link target is used only when it parses as http: or https:; anything else is shown as text. */
 export function safeHref(url: string): string | null {
   try {
@@ -16,5 +18,22 @@ export function attentionReason(attention: "check_failed" | "parked"): string {
 }
 
 export const formatCost = (usd: number) => `$${usd.toFixed(4)}`;
+
+/** "20 s", "14 min", "1 h 5 min" (whole hours: "2 h"). Rounds down; a negative span counts as zero. */
+export function formatDuration(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  if (seconds < 60) return `${seconds} s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} min`;
+  const rest = minutes % 60;
+  return rest === 0 ? `${Math.floor(minutes / 60)} h` : `${Math.floor(minutes / 60)} h ${rest} min`;
+}
+export const formatClock = (ms: number) => new Date(ms).toLocaleTimeString();
+
+/** A run still going (or waiting for its turn or for the user): the pages keep polling it. */
+export const isActiveRun = (status: RunStatus) => status === "queued" || status === "running" || status === "needs_you";
+/** A running build with no sign of life for this long looks stuck. Matches STUCK_AFTER_MS in the worker's db/repo.ts. */
+export const STUCK_AFTER_MS = 300_000;
+export const STAGE_LABEL: Record<RunStage, string> = { setup: "Setup", plan: "Plan", build: "Build", review: "Review", pr: "PR" };
 export const formatTime = (ms: number) => new Date(ms).toLocaleString();
 export const formatPath = (path: string | null) => (path ? path.replace("_", " ") : "–");

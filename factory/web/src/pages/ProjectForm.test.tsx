@@ -50,6 +50,44 @@ describe("ProjectForm", () => {
     expect(body.settings.logPayloads).toBe(false);
   });
 
+  it("project form saves budget and registries", async () => {
+    const existing = { ...project, settings: { ...project.settings, buildBudgetUsd: 3, registries: ["go" as const] } };
+    const fetchMock = stubFetch({
+      "GET /api/projects": { body: { projects: [existing, { ...project, id: "p2" }] } },
+      "PATCH /api/projects/p1": { body: { project: existing } },
+    });
+    renderRoute(<ProjectForm />, "/projects/:id/edit", "/projects/p1/edit");
+    const user = userEvent.setup();
+    expect(await screen.findByDisplayValue("Acme app")).toBeInTheDocument();
+
+    const budget = screen.getByLabelText("Build budget per attempt (USD)");
+    expect(budget).toHaveValue(3);
+    const registries = screen.getByLabelText("Package registries") as HTMLSelectElement;
+    expect([...registries.options].map((o) => o.textContent)).toEqual(["npm", "PyPI", "crates.io", "Go", "RubyGems"]);
+    expect([...registries.selectedOptions].map((o) => o.value)).toEqual(["go"]);
+
+    await user.clear(budget);
+    await user.type(budget, "8");
+    await user.selectOptions(registries, ["npm", "PyPI"]);
+    await user.click(screen.getByRole("button", { name: "Save project" }));
+
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PATCH")).toBe(true));
+    const patch = fetchMock.mock.calls.find(([, init]) => init?.method === "PATCH")!;
+    const body = JSON.parse(String(patch[1]?.body));
+    expect(body.settings).toMatchObject({ trace: true, buildBudgetUsd: 8, registries: ["npm", "pypi", "go"] });
+  });
+
+  it("a new project's build budget defaults to 5 and is not stored unless changed", async () => {
+    const fetchMock = stubFetch({ "POST /api/projects": { status: 400, body: { error: "stop here" } } });
+    renderRoute(<ProjectForm />, "/projects/new");
+    expect(screen.getByLabelText("Build budget per attempt (USD)")).toHaveValue(5);
+    await userEvent.setup().click(screen.getByRole("button", { name: "Create project" }));
+    await screen.findByText("stop here");
+    const settings = JSON.parse(String(fetchMock.mock.calls[0][1]?.body)).settings;
+    expect(settings).not.toHaveProperty("buildBudgetUsd");
+    expect(settings).not.toHaveProperty("registries");
+  });
+
   it("edits a Linear project: parent ref shown, model overrides sent, status pause is a PATCH", async () => {
     const fetchMock = stubFetch({
       "GET /api/projects": { body: { projects: [project] } },

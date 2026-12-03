@@ -1,20 +1,39 @@
 import { Alert, Badge, Group, List, Table, Text } from "@mantine/core";
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router";
-import { api, type Item } from "../api";
+import { api, type QueueItem, type RunSummary } from "../api";
 import { TicketLink } from "../components/TicketLink";
-import { attentionReason, formatCost, formatPath, formatTime } from "../format";
+import { attentionReason, formatCost, formatDuration, formatPath, formatTime, STAGE_LABEL } from "../format";
+import { usePolling } from "../usePolling";
 
 const POLL_MS = 10_000;
 
+const OUTCOME: Partial<Record<RunSummary["status"], string>> = { pr_open: "PR opened", failed: "Failed", stopped: "Stopped", held: "Held" };
+
+/** The run's line under the state: where it is and for how long, or how it ended. Durations are as of `now`. */
+function RunLine({ run, now }: { run: RunSummary; now: number }) {
+  if (run.status === "queued") return <Text size="xs" c="dimmed">Queued</Text>;
+  if (run.startedAt === null) return null;
+  const outcome = OUTCOME[run.status];
+  if (outcome) {
+    const took = run.endedAt === null ? "" : ` · took ${formatDuration(run.endedAt - run.startedAt)} · ${formatCost(run.spentUsd)}`;
+    return <Text size="xs" c="dimmed">{`${outcome}${took}`}</Text>;
+  }
+  const active = formatDuration(now - (run.lastActivityAt ?? run.startedAt));
+  return <Text size="xs" c="dimmed">{`${STAGE_LABEL[run.stage]} · ${formatDuration(now - run.startedAt)} · active ${active} ago`}</Text>;
+}
+
 /** A project's items, refreshed every 10 seconds while the page is visible. */
 export function Queue({ projectId }: { projectId: string }) {
-  const [items, setItems] = useState<Item[] | null>(null);
+  const [items, setItems] = useState<QueueItem[] | null>(null);
+  const [now, setNow] = useState(() => Date.now());
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
-      setItems(await api.listItems(projectId));
+      const loaded = await api.listItems(projectId);
+      setNow(Date.now());
+      setItems(loaded);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "could not load items");
@@ -22,30 +41,9 @@ export function Queue({ projectId }: { projectId: string }) {
   }, [projectId]);
 
   useEffect(() => {
-    let timer: ReturnType<typeof setInterval> | undefined;
-    const start = () => {
-      if (timer === undefined) timer = setInterval(() => void load(), POLL_MS);
-    };
-    const stop = () => {
-      if (timer !== undefined) clearInterval(timer);
-      timer = undefined;
-    };
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") {
-        void load();
-        start();
-      } else {
-        stop();
-      }
-    };
     void load();
-    if (document.visibilityState === "visible") start();
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      stop();
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
   }, [load]);
+  usePolling(() => void load(), POLL_MS, true);
 
   if (error && !items) return <Alert color="red">{error}</Alert>;
   if (!items) return <Text c="dimmed">Loading…</Text>;
@@ -84,7 +82,18 @@ export function Queue({ projectId }: { projectId: string }) {
                         needs attention
                       </Badge>
                     )}
+                    {item.run?.needsYou && (
+                      <Badge color="yellow" variant="filled">
+                        Needs you
+                      </Badge>
+                    )}
+                    {item.run?.stuck && !item.run.needsYou && (
+                      <Badge color="red" variant="filled">
+                        Stuck?
+                      </Badge>
+                    )}
                   </Group>
+                  {item.run && <RunLine run={item.run} now={now} />}
                 </Table.Td>
                 <Table.Td>{formatPath(item.path)}</Table.Td>
                 <Table.Td>

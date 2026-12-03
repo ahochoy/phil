@@ -1,11 +1,27 @@
-import { Alert, Anchor, Badge, Group, List, Stack, Table, Text, Title } from "@mantine/core";
-import { useEffect, useMemo, useState } from "react";
+import { Alert, Anchor, Badge, Button, Group, List, Stack, Table, Text, Textarea, TextInput, Title } from "@mantine/core";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
-import { api, type Item, type ItemEvent, type ModelCall } from "../api";
+import {
+  api,
+  ApiError,
+  type BuildVerb,
+  type Item,
+  type ItemDetailResponse,
+  type ItemEvent,
+  type ModelCall,
+  type PastRun,
+  type Run,
+  type RunEvent,
+} from "../api";
 import { TicketLink } from "../components/TicketLink";
-import { attentionReason, formatCost, formatPath, formatTime } from "../format";
+import { attentionReason, formatClock, formatCost, formatDuration, formatPath, formatTime, isActiveRun, STUCK_AFTER_MS } from "../format";
+import { usePolling } from "../usePolling";
 
-type Detail = { item: Item; events: ItemEvent[]; modelCalls: ModelCall[] };
+const POLL_MS = 2_000;
+
+type Detail = Omit<ItemDetailResponse, "feed">;
+/** The places a steering call can fail, each showing its error beside its own controls. */
+type Area = "answer" | "budget" | "nudge" | "stop" | "control";
 
 function perStep(calls: ModelCall[]) {
   const steps = new Map<string, { step: string; calls: number; inputTokens: number; outputTokens: number; costUsd: number }>();
@@ -20,27 +36,208 @@ function perStep(calls: ModelCall[]) {
   return [...steps.values()];
 }
 
+/** New lines join the feed by id, so a poll that overlaps what is already held adds nothing twice. */
+function mergeFeed(held: RunEvent[], incoming: RunEvent[]): RunEvent[] {
+  const ids = new Set(held.map((e) => e.id));
+  const fresh = incoming.filter((e) => !ids.has(e.id));
+  return fresh.length === 0 ? held : [...held, ...fresh].sort((a, b) => a.id - b.id);
+}
+
+const STAGES = ["Triage", "Ready", "Plan", "Build", "Review", "PR"] as const;
+const RUN_STAGE_INDEX = { setup: 1, plan: 2, build: 3, review: 4, pr: 5 } as const;
+
+/** How far along the item is: stages before `done` are finished, `current` is the one it is in. */
+function progress(item: Item, run: Run | null): { done: number; current: number | null } {
+  if (run) {
+    if (run.status === "pr_open") return { done: STAGES.length, current: null };
+    const at = RUN_STAGE_INDEX[run.stage];
+    return { done: at, current: at };
+  }
+  switch (item.state) {
+    case "triaging":
+    case "checking":
+    case "waiting":
+      return { done: 0, current: 0 };
+    case "dropped":
+      return { done: 1, current: null };
+    case "pr_open":
+      return { done: STAGES.length, current: null };
+    default:
+      return { done: 1, current: 1 };
+  }
+}
+
+function StagePills({ item, run }: { item: Item; run: Run | null }) {
+  const { done, current } = progress(item, run);
+  return (
+    <Group component="ul" aria-label="Stages" gap={6} style={{ listStyle: "none", padding: 0, margin: 0 }}>
+      {STAGES.map((name, i) => (
+        <li key={name} aria-current={i === current ? "step" : undefined}>
+          <Badge variant={i === current ? "filled" : "light"} color={i < done ? "green" : i === current ? "blue" : "gray"}>
+            {i < done ? `✓ ${name}` : name}
+          </Badge>
+        </li>
+      ))}
+    </Group>
+  );
+}
+
+function statusLine(run: Run, now: number): string {
+  switch (run.status) {
+    case "queued":
+      return "Queued";
+    case "held":
+      return "Held while the project is paused";
+    case "running":
+    case "needs_you": {
+      if (run.startedAt === null) return "Starting";
+      const lead = run.status === "running" ? "Running" : "Waiting for you, running";
+      return `${lead} ${formatDuration(now - run.startedAt)} · last activity ${formatDuration(now - (run.lastActivityAt ?? run.startedAt))} ago`;
+    }
+    default:
+      return run.startedAt !== null && run.endedAt !== null
+        ? `Finished in ${formatDuration(run.endedAt - run.startedAt)} · ${formatCost(run.spentUsd)}`
+        : `Finished · ${formatCost(run.spentUsd)}`;
+  }
+}
+
+function PastAttempts({ runs }: { runs: PastRun[] }) {
+  return (
+    <>
+      <Title order={4}>Earlier attempts</Title>
+      <List aria-label="Earlier attempts" size="sm" listStyleType="none" withPadding={false} spacing={2}>
+        {runs.map((past) => (
+          <List.Item key={past.id}>
+            {[
+              `Attempt ${past.attempt}`,
+              past.status,
+              past.outcome,
+              formatCost(past.spentUsd),
+              past.startedAt !== null && past.endedAt !== null ? formatDuration(past.endedAt - past.startedAt) : null,
+            ]
+              .filter((part) => part !== null && part !== "")
+              .join(" · ")}
+          </List.Item>
+        ))}
+      </List>
+    </>
+  );
+}
+
 export function ItemDetail() {
   const { id = "" } = useParams();
   const [detail, setDetail] = useState<Detail | null>(null);
+  const [feed, setFeed] = useState<RunEvent[]>([]);
+  const [now, setNow] = useState(() => Date.now());
   const [error, setError] = useState<string | null>(null);
+  const [refreshFailed, setRefreshFailed] = useState(false);
+  const [errors, setErrors] = useState<Partial<Record<Area, string>>>({});
+  const [busy, setBusy] = useState<Area | null>(null);
+  const [answer, setAnswer] = useState("");
+  const [budget, setBudget] = useState("");
+  const [nudge, setNudge] = useState("");
+  const [retryNote, setRetryNote] = useState("");
 
+  // What the feed holds, and for which run: a poll asks only for lines past the last one held.
+  const held = useRef<{ runId: string | null; lines: RunEvent[] }>({ runId: null, lines: [] });
+  const requests = useRef(0);
+  const loaded = useRef(false);
+  const feedBox = useRef<HTMLDivElement>(null);
+  const pinned = useRef(true);
+
+  const load = useCallback(async () => {
+    const request = ++requests.current;
+    try {
+      const { feed: incoming, ...rest } = await api.getItem(id, held.current.lines.at(-1)?.id);
+      if (request !== requests.current) return; // a newer load, or another item, has taken over
+      // A new attempt starts a new feed.
+      const lines = rest.run?.id === held.current.runId ? mergeFeed(held.current.lines, incoming) : incoming;
+      held.current = { runId: rest.run?.id ?? null, lines };
+      loaded.current = true;
+      setNow(Date.now());
+      setDetail(rest);
+      setFeed(lines);
+      setError(null);
+      setRefreshFailed(false);
+    } catch (err) {
+      if (request !== requests.current) return;
+      // A page that never loaded says why; one that did keeps what it shows and tries again.
+      if (loaded.current) setRefreshFailed(true);
+      else setError(err instanceof Error ? err.message : "could not load the item");
+    }
+  }, [id]);
+
+  // A different item starts from nothing.
   useEffect(() => {
-    let live = true;
-    api.getItem(id).then(
-      (d) => live && setDetail(d),
-      (err) => live && setError(err instanceof Error ? err.message : "could not load the item"),
-    );
+    held.current = { runId: null, lines: [] };
+    loaded.current = false;
+    pinned.current = true;
+    setDetail(null);
+    setFeed([]);
+    setError(null);
+    setErrors({});
     return () => {
-      live = false;
+      requests.current++;
     };
   }, [id]);
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const run = detail?.run ?? null;
+  const polling = detail !== null && ((run !== null && isActiveRun(run.status)) || (detail.item.state === "ready" && detail.item.buildQueuedAt !== null));
+  usePolling(() => void load(), POLL_MS, polling);
+
+  // Keep the newest line in view, but only for someone who was already looking at the bottom.
+  useLayoutEffect(() => {
+    const box = feedBox.current;
+    if (box && pinned.current) box.scrollTop = box.scrollHeight;
+  }, [feed]);
 
   const steps = useMemo(() => perStep(detail?.modelCalls ?? []), [detail]);
 
+  /** Sends a verb. On success the page reloads; on failure the server's message shows beside `area` and inputs keep their text. */
+  async function steer(area: Area, verb: BuildVerb, body?: Record<string, unknown>): Promise<boolean> {
+    setBusy(area);
+    setErrors((e) => ({ ...e, [area]: undefined }));
+    try {
+      await api.steer(id, verb, body);
+    } catch (err) {
+      setErrors((e) => ({ ...e, [area]: err instanceof ApiError ? err.message : "Couldn't reach the server. Try again." }));
+      return false;
+    } finally {
+      setBusy(null);
+    }
+    await load();
+    return true;
+  }
+
+  function raiseBudget(current: Run) {
+    const usd = Number(budget);
+    if (budget.trim() === "" || !Number.isFinite(usd) || usd <= current.spentUsd) {
+      setErrors((e) => ({ ...e, budget: `Enter an amount above the ${formatCost(current.spentUsd)} spent so far.` }));
+      return;
+    }
+    void steer("budget", "budget", { usd }).then((ok) => ok && setBudget(""));
+  }
+
   if (error) return <Alert color="red">{error}</Alert>;
   if (!detail) return <Text c="dimmed">Loading…</Text>;
-  const { item, events } = detail;
+  const { item, events, runs } = detail;
+
+  const active = run !== null && isActiveRun(run.status);
+  const quietFor = run !== null && run.status === "running" ? now - (run.lastActivityAt ?? run.startedAt ?? now) : 0;
+  const stuck = run !== null && run.status === "running" && quietFor > STUCK_AFTER_MS;
+  const askingBudget = run?.status === "needs_you" && run.questionKind === "budget";
+  const bannerHasStop = stuck || askingBudget;
+  const canStart = item.state === "ready" && item.buildQueuedAt === null && !active;
+  const canRetry = run !== null && (run.status === "failed" || run.status === "stopped");
+  const stopButton = (
+    <Button color="red" variant="light" loading={busy === "stop"} onClick={() => void steer("stop", "stop")}>
+      Stop
+    </Button>
+  );
+  const prHref = run?.prUrl?.startsWith("https://github.com/") ? run.prUrl : null;
 
   return (
     <Stack>
@@ -62,6 +259,164 @@ export function ItemDetail() {
           {attentionReason(item.needsAttention)}
         </Alert>
       )}
+
+      <StagePills item={item} run={run} />
+      {run && <Text>{statusLine(run, now)}</Text>}
+      {run && !active && run.outcome && <Text c={run.status === "failed" ? "red" : undefined}>{run.outcome}</Text>}
+      {refreshFailed && (
+        <Text size="sm" c="dimmed" role="status">
+          Could not refresh. Trying again.
+        </Text>
+      )}
+
+      {run?.status === "needs_you" && (
+        <Alert color="yellow" title="Needs you" role="status">
+          <Stack gap="xs">
+            <Text style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{run.question}</Text>
+            {askingBudget ? (
+              <>
+                <TextInput
+                  label="New budget (USD)"
+                  inputMode="decimal"
+                  value={budget}
+                  onChange={(e) => setBudget(e.currentTarget.value)}
+                  error={errors.budget}
+                />
+                <Group>
+                  <Button loading={busy === "budget"} onClick={() => raiseBudget(run)}>
+                    Raise budget
+                  </Button>
+                  {stopButton}
+                </Group>
+              </>
+            ) : (
+              <>
+                <Textarea label="Your answer" rows={3} resize="vertical"value={answer} onChange={(e) => setAnswer(e.currentTarget.value)} />
+                <Group>
+                  <Button
+                    loading={busy === "answer"}
+                    disabled={answer.trim() === ""}
+                    onClick={() => void steer("answer", "answer", { text: answer }).then((ok) => ok && setAnswer(""))}
+                  >
+                    Answer
+                  </Button>
+                </Group>
+              </>
+            )}
+            {errors.answer && (
+              <Text c="red" size="sm" role="alert">
+                {errors.answer}
+              </Text>
+            )}
+            {askingBudget && errors.stop && (
+              <Text c="red" size="sm" role="alert">
+                {errors.stop}
+              </Text>
+            )}
+          </Stack>
+        </Alert>
+      )}
+      {stuck && run && (
+        <Alert color="red" title="Stuck?" role="status">
+          <Group>
+            <Text>{`No activity for ${formatDuration(quietFor)}.`}</Text>
+            {stopButton}
+          </Group>
+          {errors.stop && (
+            <Text c="red" size="sm" role="alert">
+              {errors.stop}
+            </Text>
+          )}
+        </Alert>
+      )}
+
+      {run && (
+        <>
+          <Title order={4}>Feed</Title>
+          {feed.length === 0 ? (
+            <Text c="dimmed">No activity yet.</Text>
+          ) : (
+            <div
+              ref={feedBox}
+              onScroll={(e) => {
+                const box = e.currentTarget;
+                pinned.current = box.scrollHeight - box.scrollTop - box.clientHeight < 24;
+              }}
+              style={{ maxHeight: 360, overflowY: "auto" }}
+            >
+              <List aria-label="Feed" listStyleType="none" spacing={2} withPadding={false}>
+                {feed.map((line) => (
+                  <List.Item key={line.id}>
+                    <Text span c="dimmed" size="xs" ff="monospace">
+                      {formatClock(line.at)}
+                    </Text>{" "}
+                    <Text span size="sm" style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
+                      {line.text}
+                    </Text>
+                  </List.Item>
+                ))}
+              </List>
+            </div>
+          )}
+        </>
+      )}
+
+      {active && (
+        <Stack gap="xs">
+          <Textarea label="Nudge" rows={3} resize="vertical"value={nudge} onChange={(e) => setNudge(e.currentTarget.value)} error={errors.nudge} />
+          <Group>
+            <Button
+              variant="default"
+              loading={busy === "nudge"}
+              disabled={nudge.trim() === ""}
+              onClick={() => void steer("nudge", "nudge", { text: nudge }).then((ok) => ok && setNudge(""))}
+            >
+              Send
+            </Button>
+          </Group>
+        </Stack>
+      )}
+
+      {(canStart || canRetry || (active && !bannerHasStop)) && (
+        <Stack gap="xs">
+          <Group align="flex-end">
+            {canStart && (
+              <Button loading={busy === "control"} onClick={() => void steer("control", "start")}>
+                Start build
+              </Button>
+            )}
+            {canRetry && (
+              <>
+                <TextInput label="Retry note (optional)" value={retryNote} onChange={(e) => setRetryNote(e.currentTarget.value)} style={{ flex: 1 }} />
+                <Button
+                  loading={busy === "control"}
+                  onClick={() => void steer("control", "retry", retryNote.trim() ? { note: retryNote.trim() } : {}).then((ok) => ok && setRetryNote(""))}
+                >
+                  Retry
+                </Button>
+              </>
+            )}
+            {active && !bannerHasStop && stopButton}
+          </Group>
+          {(errors.control || (!bannerHasStop && errors.stop)) && (
+            <Text c="red" size="sm" role="alert">
+              {errors.control ?? errors.stop}
+            </Text>
+          )}
+        </Stack>
+      )}
+      {item.state === "ready" && item.buildQueuedAt !== null && !active && <Text c="dimmed">Queued to build.</Text>}
+
+      {run && prHref && (
+        <Group gap="xs">
+          <Anchor href={prHref} target="_blank" rel="noopener noreferrer">
+            {run.prNumber === null ? "Pull request" : `PR #${run.prNumber}`}
+          </Anchor>
+          {run.draft && <Badge variant="light">Draft</Badge>}
+        </Group>
+      )}
+      {runs.length > 0 && <PastAttempts runs={runs} />}
+
       <Text>
         Path: {formatPath(item.path)} · Cost: {formatCost(item.costUsd)} · Last activity: {formatTime(item.updatedAt)}
       </Text>
@@ -114,7 +469,7 @@ export function ItemDetail() {
       )}
       <Title order={4}>Events</Title>
       <List aria-label="Events" listStyleType="none" spacing="xs" withPadding={false}>
-        {events.map((event) => (
+        {events.map((event: ItemEvent) => (
           <List.Item key={event.id}>
             <Text span fw={600}>
               {event.kind}

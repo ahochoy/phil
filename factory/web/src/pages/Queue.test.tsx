@@ -1,6 +1,6 @@
 import { act, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { item, renderRoute, stubFetch } from "../test/utils";
+import { item, renderRoute, runSummary, stubFetch } from "../test/utils";
 import { Queue } from "./Queue";
 
 describe("Queue", () => {
@@ -66,6 +66,57 @@ describe("Queue", () => {
     );
     const fine = screen.getByText("Fine").closest("tr")!;
     expect(within(fine).queryByText("needs attention")).not.toBeInTheDocument();
+  });
+
+  it("queue shows Needs you and Stuck? badges and finished duration/cost", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    // 14 min after the runs started, 20 s after their last activity.
+    vi.setSystemTime(Date.parse("2026-12-02T10:14:00Z"));
+    const started = Date.parse("2026-12-02T10:00:00Z");
+    stubFetch({
+      "GET /api/projects/p1/items": {
+        body: {
+          items: [
+            { ...item({ id: "i1", title: "Asks a question", state: "building" }), run: runSummary({ status: "needs_you", needsYou: true }) },
+            { ...item({ id: "i2", title: "Goes quiet", state: "building" }), run: runSummary({ stage: "review", stuck: true, lastActivityAt: started + 60_000 }) },
+            {
+              ...item({ id: "i3", title: "Opened a PR", state: "pr_open" }),
+              run: runSummary({ status: "pr_open", stage: "pr", endedAt: started + 9 * 60_000, spentUsd: 0.42, prUrl: "https://github.com/acme/app/pull/3" }),
+            },
+            { ...item({ id: "i4", title: "Fell over", state: "failed" }), run: runSummary({ status: "failed", endedAt: started + 3 * 60_000, spentUsd: 0.1 }) },
+            { ...item({ id: "i5", title: "Never built", state: "checking" }), run: null },
+          ],
+        },
+      },
+    });
+    renderRoute(<Queue projectId="p1" />, "/");
+
+    const asks = (await screen.findByText("Asks a question")).closest("tr")!;
+    expect(within(asks).getByText("Needs you")).toBeInTheDocument();
+    expect(within(asks).queryByText("Stuck?")).not.toBeInTheDocument();
+    expect(asks).toHaveTextContent("Build · 14 min · active 20 s ago");
+
+    const quiet = screen.getByText("Goes quiet").closest("tr")!;
+    expect(within(quiet).getByText("Stuck?")).toBeInTheDocument();
+    expect(within(quiet).queryByText("Needs you")).not.toBeInTheDocument();
+    expect(quiet).toHaveTextContent("Review · 14 min · active 13 min ago");
+
+    const opened = screen.getByText("Opened a PR").closest("tr")!;
+    expect(opened).toHaveTextContent("PR opened");
+    expect(opened).toHaveTextContent("took 9 min · $0.4200");
+    expect(within(opened).queryByText("Needs you")).not.toBeInTheDocument();
+
+    const failed = screen.getByText("Fell over").closest("tr")!;
+    expect(failed).toHaveTextContent("Failed");
+    expect(failed).toHaveTextContent("took 3 min · $0.1000");
+
+    const never = screen.getByText("Never built").closest("tr")!;
+    expect(never).not.toHaveTextContent("took");
+    expect(never).not.toHaveTextContent("active");
+
+    // The durations move with the next poll.
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(screen.getByText("Asks a question").closest("tr")).toHaveTextContent("Build · 14 min · active 30 s ago");
   });
 
   it("does not turn an unsafe ticket URL into a link", async () => {

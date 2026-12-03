@@ -1,7 +1,7 @@
-import { Alert, Button, Fieldset, Group, NativeSelect, Stack, Text, Textarea, TextInput, Title } from "@mantine/core";
-import { useEffect, useState, type FormEvent } from "react";
+import { Alert, Button, Fieldset, Group, Input, NativeSelect, Stack, Text, Textarea, TextInput, Title } from "@mantine/core";
+import { useEffect, useState, type ChangeEvent, type FormEvent } from "react";
 import { useNavigate, useParams } from "react-router";
-import { api, STEPS, type Project, type ProjectInput, type SourceKind, type Step } from "../api";
+import { api, STEPS, type Project, type ProjectInput, type Registry, type SourceKind, type Step } from "../api";
 
 type Values = {
   name: string;
@@ -15,7 +15,19 @@ type Values = {
   policyMd: string;
   models: Record<Step, string>;
   actionMode: "cautious" | "trusted";
+  buildBudget: string;
+  registries: Registry[];
 };
+
+const DEFAULT_BUILD_BUDGET = 5;
+// In the order the form lists them, which is also the order they are saved in.
+const REGISTRIES: { id: Registry; label: string }[] = [
+  { id: "npm", label: "npm" },
+  { id: "pypi", label: "PyPI" },
+  { id: "crates", label: "crates.io" },
+  { id: "go", label: "Go" },
+  { id: "rubygems", label: "RubyGems" },
+];
 
 const emptyModels = (): Record<Step, string> => ({
   converse: "",
@@ -40,6 +52,8 @@ const blank: Values = {
   policyMd: "",
   models: emptyModels(),
   actionMode: "cautious",
+  buildBudget: String(DEFAULT_BUILD_BUDGET),
+  registries: [],
 };
 
 function fromProject(project: Project): Values {
@@ -55,6 +69,8 @@ function fromProject(project: Project): Values {
     policyMd: project.policyMd,
     models: { ...emptyModels(), ...project.settings.models },
     actionMode: project.settings.actionMode ?? "cautious",
+    buildBudget: String(project.settings.buildBudgetUsd ?? DEFAULT_BUILD_BUDGET),
+    registries: project.settings.registries ?? [],
   };
 }
 
@@ -62,12 +78,18 @@ function toInput(values: Values, existing: Project | null): ProjectInput {
   const models: Partial<Record<Step, string>> = {};
   for (const step of STEPS) if (values.models[step].trim()) models[step] = values.models[step].trim();
   // settings replaces the whole object on the server: keep the parts this form does not edit.
-  const { models: _old, actionMode: _oldMode, ...rest } = existing?.settings ?? {};
+  const { models: _old, actionMode: _oldMode, buildBudgetUsd: _oldBudget, registries: _oldRegistries, ...rest } = existing?.settings ?? {};
+  // The default budget is stored as the key being absent, unless the project already had one set. The server
+  // checks the amount; the form only passes on what was typed (an empty or non-numeric box is NaN and is dropped).
+  const budget = values.buildBudget.trim() === "" ? Number.NaN : Number(values.buildBudget);
+  const keepBudget = existing?.settings.buildBudgetUsd !== undefined || budget !== DEFAULT_BUILD_BUDGET;
   // Cautious is the default, so it is stored as the key being absent.
   const settings = {
     ...rest,
     ...(Object.keys(models).length > 0 ? { models } : {}),
     ...(values.actionMode === "trusted" ? { actionMode: "trusted" as const } : {}),
+    ...(keepBudget && Number.isFinite(budget) ? { buildBudgetUsd: budget } : {}),
+    ...(values.registries.length > 0 ? { registries: REGISTRIES.map((r) => r.id).filter((id) => values.registries.includes(id)) } : {}),
   };
   const parent = values.sourceKind === "linear" ? values.sourceParentRef.trim() : "";
   return {
@@ -201,6 +223,35 @@ export function ProjectForm() {
           value={values.actionMode}
           onChange={(e) => set("actionMode", e.currentTarget.value as "cautious" | "trusted")}
         />
+        <TextInput
+          label="Build budget per attempt (USD)"
+          description={`Phil stops and asks you when one build attempt would spend more. Default ${DEFAULT_BUILD_BUDGET}.`}
+          type="number"
+          min={0}
+          step="any"
+          value={values.buildBudget}
+          onChange={(e) => set("buildBudget", e.currentTarget.value)}
+        />
+        <Input.Wrapper label="Package registries" description="Registries the build sandbox may install from. Hold Ctrl or Cmd to pick several." id="registries">
+          <Input
+            component="select"
+            id="registries"
+            multiple
+            value={values.registries}
+            onChange={(e: ChangeEvent<HTMLSelectElement>) =>
+              set(
+                "registries",
+                [...e.currentTarget.selectedOptions].map((o) => o.value as Registry),
+              )
+            }
+          >
+            {REGISTRIES.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.label}
+              </option>
+            ))}
+          </Input>
+        </Input.Wrapper>
         <Fieldset legend="Model overrides (blank uses the default)">
           <Stack gap="xs">
             {STEPS.map((step) => (

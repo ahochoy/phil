@@ -3,7 +3,7 @@ import { render } from "@testing-library/react";
 import type { ReactElement } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { vi } from "vitest";
-import type { Item, ModelCall, Project } from "../api";
+import type { Item, ModelCall, Project, Run, RunEvent, RunSummary } from "../api";
 
 export function renderRoute(element: ReactElement, path: string, url = path) {
   return render(
@@ -65,6 +65,54 @@ export function item(over: Partial<Item>): Item {
     updatedAt: Date.parse("2026-12-02T10:00:00Z"),
     createdAt: Date.parse("2026-12-02T09:00:00Z"),
     needsAttention: null,
+    ...over,
+  };
+}
+
+export function run(over: Partial<Run> = {}): Run {
+  return {
+    id: "r1",
+    itemId: "i1",
+    projectId: "p1",
+    attempt: 1,
+    status: "running",
+    stage: "build",
+    round: 1,
+    branch: "phil/eng-1",
+    prNumber: null,
+    prUrl: null,
+    draft: false,
+    budgetUsd: 5,
+    spentUsd: 1.5,
+    question: null,
+    questionKind: null,
+    nudges: [],
+    startedAt: Date.parse("2026-12-02T10:00:00Z"),
+    endedAt: null,
+    lastActivityAt: Date.parse("2026-12-02T10:13:40Z"),
+    stageTimes: {},
+    outcome: null,
+    branchPushed: false,
+    ...over,
+  };
+}
+
+export function runEvent(id: number, text: string, over: Partial<RunEvent> = {}): RunEvent {
+  return { id, runId: "r1", itemId: "i1", at: Date.parse("2026-12-02T10:05:00Z") + id * 1000, kind: "note", text, ...over };
+}
+
+export function runSummary(over: Partial<RunSummary> = {}): RunSummary {
+  return {
+    status: "running",
+    stage: "build",
+    startedAt: Date.parse("2026-12-02T10:00:00Z"),
+    lastActivityAt: Date.parse("2026-12-02T10:13:40Z"),
+    endedAt: null,
+    spentUsd: 1.5,
+    prUrl: null,
+    draft: false,
+    stuck: false,
+    needsYou: false,
     ...over,
   };
 }

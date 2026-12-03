@@ -79,6 +79,34 @@ export type Run = {
   branchPushed: boolean;
 };
 export type RunEvent = { id: number; runId: string; itemId: string; at: number; kind: string; text: string };
+/** What the queue shows of an item's latest run (worker/src/db/repo.ts, RunSummary). */
+export type RunSummary = {
+  status: RunStatus;
+  stage: RunStage;
+  startedAt: number | null;
+  lastActivityAt: number | null;
+  endedAt: number | null;
+  spentUsd: number;
+  prUrl: string | null;
+  draft: boolean;
+  stuck: boolean;
+  needsYou: boolean;
+};
+/** An item in the queue: its latest run, or null if it was never built. */
+export type QueueItem = Item & { run: RunSummary | null };
+/** An earlier attempt, as the item detail lists it. */
+export type PastRun = Pick<Run, "id" | "attempt" | "status" | "outcome" | "spentUsd" | "startedAt" | "endedAt">;
+export type ItemDetailResponse = {
+  item: Item;
+  events: ItemEvent[];
+  modelCalls: ModelCall[];
+  run: Run | null;
+  /** The latest run's lines: the latest 500, or the next 500 after `after`. */
+  feed: RunEvent[];
+  runs: PastRun[];
+};
+/** The steering verbs: POST /api/items/:id/<verb>. A refusal is a 409 and an unreachable build a 502, both with a safe `error`. */
+export type BuildVerb = "start" | "stop" | "answer" | "nudge" | "retry" | "budget";
 export type ItemEvent = { id: string; itemId: string | null; at: number; kind: string; detail: Record<string, unknown> };
 export type ModelCall = {
   id: string;
@@ -131,9 +159,13 @@ export const api = {
   updateProject: async (id: string, patch: Partial<ProjectInput>) =>
     (await request<{ project: Project }>("PATCH", `/api/projects/${encodeURIComponent(id)}`, patch)).project,
   listItems: async (projectId: string) =>
-    (await request<{ items: Item[] }>("GET", `/api/projects/${encodeURIComponent(projectId)}/items`)).items,
-  getItem: (id: string) =>
-    request<{ item: Item; events: ItemEvent[]; modelCalls: ModelCall[] }>("GET", `/api/items/${encodeURIComponent(id)}`),
+    (await request<{ items: QueueItem[] }>("GET", `/api/projects/${encodeURIComponent(projectId)}/items`)).items,
+  /** `after` is the id of the last feed line already held: the response carries only the lines past it. */
+  getItem: (id: string, after?: number) =>
+    request<ItemDetailResponse>("GET", `/api/items/${encodeURIComponent(id)}${after === undefined ? "" : `?after=${after}`}`),
+  steer: async (id: string, verb: BuildVerb, body?: Record<string, unknown>) => {
+    await request<{ ok: true }>("POST", `/api/items/${encodeURIComponent(id)}/${verb}`, body);
+  },
   createChat: async (projectId: string) =>
     (await request<{ chat: Chat }>("POST", `/api/projects/${encodeURIComponent(projectId)}/chats`)).chat,
 };
