@@ -163,6 +163,7 @@ async function setup(opts: Opts = {}) {
   const logs = opts.logs ?? {};
   const catAsAgent = `${AS_AGENT} cat -- `;
   const tailAsAgent = `${AS_AGENT} tail -c +`;
+  const statAsAgent = `${AS_AGENT} stat -c %s -- `;
   sandbox
     .script("rm -rf /workspace/repo /workspace/base.git", {})
     .script(`${BASE_GIT} rev-parse HEAD`, { stdout: `${BASE}\n` })
@@ -173,10 +174,15 @@ async function setup(opts: Opts = {}) {
       return content === undefined ? { exitCode: 1, stderr: "No such file or directory" } : { stdout: content };
     })
     .script(tailAsAgent, (command, _o, box) => {
-      const [, from, path] = /^(\d+) -- (.+)$/.exec(command.slice(tailAsAgent.length)) ?? [];
+      const [, from, path, limit] = /^(\d+) -- (\S+) \| \/usr\/bin\/head -c (\d+)$/.exec(command.slice(tailAsAgent.length)) ?? [];
       const content = box.files.get(path);
       if (content === undefined) return { exitCode: 1, stderr: "No such file or directory" };
-      return { stdout: new TextDecoder().decode(new TextEncoder().encode(content).slice(Number(from) - 1)) };
+      const start = Number(from) - 1;
+      return { stdout: new TextDecoder().decode(new TextEncoder().encode(content).slice(start, start + Number(limit))) };
+    })
+    .script(statAsAgent, (command, _o, box) => {
+      const content = box.files.get(command.slice(statAsAgent.length));
+      return content === undefined ? { exitCode: 1, stderr: "No such file or directory" } : { stdout: `${new TextEncoder().encode(content).byteLength}\n` };
     })
     .script(`${AS_AGENT} ls -A`, { stdout: "package.json\nsrc\n" })
     .script(inOwnGroup("npm ci", 600), {})
@@ -678,6 +684,47 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect(lines.filter((l) => l === "Edited src/a.ts")).toHaveLength(1);
       expect(lines.filter((l) => l === "Ran npm test (exit 1)")).toHaveLength(1);
       expect((await t.current()).status).toBe("pr_open");
+    });
+
+    // An edit event, padded to about `bytes` long.
+    const editLine = (n: number, bytes = 1000) =>
+      JSON.stringify({ type: "tool_execution_start", toolCallId: `e${n}`, toolName: "edit", args: { path: `src/f${n}.ts`, pad: "x".repeat(bytes) } });
+
+    test("each live read is capped at 256 KiB, and a command open past a whole read no longer holds the feed back", async () => {
+      const t = await setup({ logs: { 1: "hang" } });
+      await launched(t);
+      const bash = JSON.stringify({ type: "tool_execution_start", toolCallId: "b1", toolName: "bash", args: { command: "npm run slow" } });
+      const edits = Array.from({ length: 300 }, (_, i) => editLine(i)).join("\n");
+      t.sandbox.files.set(LOG, `${bash}\n${edits}\n`);
+
+      await t.alarm();
+
+      const reads = t.commands().filter((c) => c.includes(" tail -c +"));
+      expect(reads.at(-1)).toMatch(/ \| \/usr\/bin\/head -c 262144$/);
+      const lines = await t.feed();
+      expect(lines).toContain("Ran npm run slow");
+      expect(lines).toContain("Edited src/f0.ts");
+      // Only what one read held went out: the rest comes with the next poll.
+      expect(lines).not.toContain("Edited src/f299.ts");
+      await t.alarm();
+      expect(await t.feed()).toContain("Edited src/f299.ts");
+    });
+
+    test("past 1 MiB of log the feed waits for the round's end, but the run still shows activity", async () => {
+      const t = await setup({ logs: { 1: "hang" } });
+      await launched(t);
+      const longAgo = Date.now() - 10 * 60_000;
+      await updateRun(db, t.run.id, { lastActivityAt: longAgo });
+      t.sandbox.files.set(LOG, `${Array.from({ length: 1100 }, (_, i) => editLine(i)).join("\n")}\n`);
+
+      await t.alarm();
+
+      expect((await t.feed()).some((l) => l.startsWith("Edited"))).toBe(false);
+      expect((await t.current()).lastActivityAt).toBeGreaterThan(longAgo);
+      t.sandbox.files.set("/tmp/pi/round-1.exit", "0\n");
+      await t.alarm();
+      const lines = await t.feed();
+      expect(lines.filter((l) => l.startsWith("Edited"))).toHaveLength(1100);
     });
 
     test("model calls still held when a round ends keep counting against the budget", async () => {

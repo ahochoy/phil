@@ -18,6 +18,21 @@ describe("settledFeed", () => {
     expect(settledFeed(okEdit.slice(consumed)).feed).toEqual(["Ran npm test (exit 1)"]);
   });
 
+  it("holds back for at most 64 open bash calls; later ones don't hold the feed", () => {
+    const start = (i: number) => JSON.stringify({ type: "tool_execution_start", toolCallId: `c${i}`, toolName: "bash", args: { command: `echo ${i}` } });
+    const chunk = `${Array.from({ length: 70 }, (_, i) => start(i)).join("\n")}\n`;
+    // The first call is open: everything waits for it.
+    expect(settledFeed(chunk).consumed).toBe(0);
+    // Only the first 64 hold anything: with those 64 ended, the rest isn't held back.
+    const ends = Array.from({ length: 64 }, (_, i) => JSON.stringify({ type: "tool_execution_end", toolCallId: `c${i}`, result: {} })).join("\n");
+    expect(settledFeed(`${chunk}${ends}\n`).consumed).toBe(`${chunk}${ends}\n`.length);
+  });
+
+  it("with holdOpen false, an open call holds nothing back", () => {
+    const chunk = `${upTo(12)}`;
+    expect(settledFeed(chunk, { holdOpen: false })).toEqual({ feed: ["Edited src/a.ts", "Ran npm test"], consumed: chunk.length });
+  });
+
   it("a whole log is consumed whole", () => {
     expect(settledFeed(okEdit)).toEqual({ feed: ["Edited src/a.ts", "Ran npm test (exit 1)"], consumed: okEdit.lastIndexOf("\n") + 1 });
   });

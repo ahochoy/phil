@@ -79,13 +79,15 @@ function exitCodeOf(result: unknown): number | null {
 /**
  * The feed lines of a log still being written: only its complete lines, and only up to the first bash
  * call whose result hasn't come yet (so its line, written later, carries the exit code). `consumed` is
- * how many characters of `chunk` that covers; the rest is read again next time.
+ * how many characters of `chunk` that covers; the rest is read again next time. At most
+ * MAX_HELD_CALLS calls hold anything back, and with `holdOpen` false none do (the caller's read was
+ * full: a call open that long goes out without its exit code).
  */
-export function settledFeed(chunk: string): { feed: string[]; consumed: number } {
+export function settledFeed(chunk: string, opts: { holdOpen?: boolean } = {}): { feed: string[]; consumed: number } {
   const complete = chunk.lastIndexOf("\n") + 1;
   const open = new Map<string, number>();
   let pos = 0;
-  while (pos < complete) {
+  while (opts.holdOpen !== false && pos < complete) {
     const end = chunk.indexOf("\n", pos);
     let event: unknown = null;
     try {
@@ -96,14 +98,19 @@ export function settledFeed(chunk: string): { feed: string[]; consumed: number }
     if (isObject(event)) {
       const id = str(event.toolCallId);
       const args = isObject(event.args) ? event.args : {};
-      if (event.type === "tool_execution_start" && id && BASH_TOOLS.has(str(event.toolName) ?? "") && str(args.command) !== null) open.set(id, pos);
+      const bashStart = event.type === "tool_execution_start" && id && BASH_TOOLS.has(str(event.toolName) ?? "") && str(args.command) !== null;
+      if (bashStart && open.size < MAX_HELD_CALLS) open.set(id, pos);
       else if (event.type === "tool_execution_end" && id) open.delete(id);
     }
     pos = end + 1;
   }
-  const consumed = Math.min(complete, ...open.values());
+  let consumed = complete;
+  for (const at of open.values()) if (at < consumed) consumed = at;
   return { feed: parsePiLog(chunk.slice(0, consumed)).feed, consumed };
 }
+
+// Open bash calls settledFeed holds the feed back for.
+const MAX_HELD_CALLS = 64;
 
 export function parsePiLog(jsonl: string): PiRound {
   const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0 };

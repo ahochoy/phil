@@ -154,6 +154,8 @@ const PUSH_TIMEOUT_S = 300;
 const SWEEP_TIMEOUT_S = 60;
 // Durable Object storage holds a few MB per value; a round's log is kept up to 1 MiB (its start).
 const TRANSCRIPT_MAX_BYTES = 1024 * 1024;
+// One live read of Pi's log during a round (followLog).
+const LIVE_READ_BYTES = 256 * 1024;
 const STDERR_CHARS = 300;
 const REPO_PATTERN = /^[\w.-]+\/[\w.-]+$/;
 const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
@@ -405,20 +407,34 @@ function logProgress(h: RunHost, round: number): LogProgress {
 const byteLength = (text: string) => new TextEncoder().encode(text).byteLength;
 
 /**
- * While Pi works: the log past what the feed has (read as the agent, like the round's end reads it),
- * its settled lines into the feed, and the run marked active when the log grew even with no line to
- * show. The progress is stored only after the lines are written: a crash between repeats a line,
- * never loses one.
+ * While Pi works: the log past what the feed has (read as the agent, like the round's end reads it, at
+ * most LIVE_READ_BYTES at a time), its settled lines into the feed, and the run marked active when the
+ * log grew even with no line to show. A read that comes back full holds nothing back for an open
+ * command (each read stays bounded); past TRANSCRIPT_MAX_BYTES of log the lines wait for the round's
+ * end, and only the activity is kept up. The progress is stored only after the lines are written: a
+ * crash between repeats a line, never loses one.
  */
 async function followLog(h: RunHost, run: Run, sandbox: SandboxClient): Promise<void> {
   const progress = logProgress(h, run.round);
-  const read = await sh(sandbox, `${AS_AGENT} tail -c +${progress.fed + 1} -- ${piPaths(run.round).events}`, { cwd: "/" });
-  if (read.exitCode !== 0 || read.stdout === "") return;
-  const seen = progress.fed + byteLength(read.stdout);
-  const { feed: lines, consumed } = settledFeed(read.stdout);
+  const path = piPaths(run.round).events;
+  const stat = await sh(sandbox, `${AS_AGENT} stat -c %s -- ${path}`, { cwd: "/" });
+  const size = Number(stat.stdout.trim());
+  if (stat.exitCode !== 0 || !Number.isSafeInteger(size) || size <= progress.fed) return;
+  const grew = size > progress.seen;
+  let fed = progress.fed;
+  let lines: string[] = [];
+  if (size <= TRANSCRIPT_MAX_BYTES) {
+    const read = await sh(sandbox, `${AS_AGENT} tail -c +${fed + 1} -- ${path} | /usr/bin/head -c ${LIVE_READ_BYTES}`, { cwd: "/" });
+    if (read.exitCode !== 0) return;
+    const full = size - fed >= LIVE_READ_BYTES;
+    const settled = settledFeed(read.stdout, { holdOpen: !full });
+    lines = settled.feed;
+    // A full read with no complete line (one huge line): skip the window rather than read it again.
+    fed += settled.consumed === 0 && full ? LIVE_READ_BYTES : byteLength(read.stdout.slice(0, settled.consumed));
+  }
   for (const line of lines) await feed(h, run, "agent", line);
-  if (lines.length === 0 && seen > progress.seen) await updateRun(h.db, run.id, { lastActivityAt: Date.now() });
-  h.kv.put("piLog", { round: run.round, fed: progress.fed + byteLength(read.stdout.slice(0, consumed)), seen: Math.max(seen, progress.seen) } satisfies LogProgress);
+  if (lines.length === 0 && grew) await updateRun(h.db, run.id, { lastActivityAt: Date.now() });
+  h.kv.put("piLog", { round: run.round, fed, seen: Math.max(size, progress.seen) } satisfies LogProgress);
 }
 
 /** At the round's end: the feed lines of the log past what followLog already fed. */
