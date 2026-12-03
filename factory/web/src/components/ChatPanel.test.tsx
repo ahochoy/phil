@@ -161,6 +161,133 @@ describe("ChatPanel", () => {
     expect(screen.queryByRole("button", { name: "Use this ticket" })).not.toBeInTheDocument();
   });
 
+  it("status line shows while a tool runs and clears on reply", async () => {
+    const socket = await connect();
+    receive(socket, { type: "token", text: "Let me look" });
+    receive(socket, { type: "status", text: "Reading the backlog…" });
+    expect(screen.getByTestId("chat-status")).toHaveTextContent("Reading the backlog…");
+    // The tokens so far were a preamble, so the half reply is gone.
+    expect(screen.queryByText("Let me look")).not.toBeInTheDocument();
+
+    receive(socket, { type: "reply", text: "Here it is." });
+    expect(screen.queryByTestId("chat-status")).not.toBeInTheDocument();
+
+    receive(socket, { type: "status", text: "Reading the code…" });
+    receive(socket, { type: "error", message: "failed" });
+    expect(screen.queryByTestId("chat-status")).not.toBeInTheDocument();
+
+    receive(socket, { type: "status", text: "Searching…" });
+    receive(socket, { type: "confirm", match: null, draft });
+    expect(screen.queryByTestId("chat-status")).not.toBeInTheDocument();
+  });
+
+  const pendingRow = {
+    id: "r1",
+    kind: "update",
+    externalId: "x1",
+    externalKey: "HHA-4",
+    title: "Fix login",
+    field: "priority",
+    from: "medium",
+    to: "high",
+    status: "pending",
+    error: null,
+  };
+
+  it("pending changes card applies on tap", async () => {
+    const socket = await connect();
+    receive(socket, { type: "changes", mode: "pending", rows: [pendingRow] });
+    const card = screen.getByTestId("changes-card");
+    expect(within(card).getByText("HHA-4")).toBeInTheDocument();
+    expect(within(card).getByText("Fix login")).toBeInTheDocument();
+    expect(within(card).getByText("priority")).toBeInTheDocument();
+    expect(within(card).getByText("medium → high")).toBeInTheDocument();
+    expect(within(card).getByText("pending")).toBeInTheDocument();
+
+    const user = userEvent.setup();
+    await user.click(within(card).getByRole("button", { name: "Apply" }));
+    expect(socket.sent.at(-1)).toEqual({ type: "changes", chatId: "c1", action: "apply" });
+    expect(within(card).getByRole("button", { name: "Apply" })).toBeDisabled();
+    expect(within(card).getByRole("button", { name: "Cancel" })).toBeDisabled();
+
+    receive(socket, { type: "changes", mode: "done", rows: [{ ...pendingRow, status: "applied" }] });
+    const done = screen.getByTestId("changes-card");
+    expect(within(done).getByText("applied")).toBeInTheDocument();
+    expect(within(done).queryByRole("button", { name: "Apply" })).not.toBeInTheDocument();
+    expect(within(done).queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
+  });
+
+  it("Cancel sends the cancel action", async () => {
+    const socket = await connect();
+    receive(socket, { type: "changes", mode: "pending", rows: [pendingRow] });
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(socket.sent.at(-1)).toEqual({ type: "changes", chatId: "c1", action: "cancel" });
+  });
+
+  it("hides a done card with no rows", async () => {
+    const socket = await connect();
+    receive(socket, { type: "changes", mode: "pending", rows: [pendingRow] });
+    receive(socket, { type: "changes", mode: "done", rows: [] });
+    expect(screen.queryByTestId("changes-card")).not.toBeInTheDocument();
+  });
+
+  it("failed rows show their error and keep Apply", async () => {
+    const socket = await connect();
+    receive(socket, {
+      type: "changes",
+      mode: "pending",
+      rows: [
+        { ...pendingRow, status: "failed", error: "Linear said no" },
+        { ...pendingRow, id: "r2", field: "label phil", from: "off", to: "on", status: "applied" },
+      ],
+    });
+    const card = screen.getByTestId("changes-card");
+    expect(within(card).getByText("failed")).toBeInTheDocument();
+    expect(within(card).getByText("Linear said no")).toBeInTheDocument();
+    expect(within(card).getByText("off → on")).toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: "Apply" })).toBeEnabled();
+  });
+
+  it("keeps a pending changes card when sending a message but clears a done one", async () => {
+    const socket = await connect();
+    const user = userEvent.setup();
+    receive(socket, { type: "changes", mode: "pending", rows: [pendingRow] });
+    await user.type(screen.getByLabelText("Message"), "one more thing");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    expect(screen.getByTestId("changes-card")).toBeInTheDocument();
+
+    receive(socket, { type: "reply", text: "ok" });
+    receive(socket, { type: "changes", mode: "done", rows: [{ ...pendingRow, status: "applied" }] });
+    await user.type(screen.getByLabelText("Message"), "thanks");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    expect(screen.queryByTestId("changes-card")).not.toBeInTheDocument();
+  });
+
+  it("can keep chatting after a ticket is filed", async () => {
+    const socket = await connect();
+    receive(socket, { type: "filed", item: { id: "i9", externalKey: "ENG-30", url: "https://linear.app/acme/issue/ENG-30" } });
+    expect(screen.getByText(/is with Phil/)).toBeInTheDocument();
+    expect(screen.queryByText(/Start a new chat/)).not.toBeInTheDocument();
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText("Message"), "also, what is in the backlog?");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    expect(socket.sent.at(-1)).toEqual({ type: "user", chatId: "c1", text: "also, what is in the backlog?" });
+  });
+
+  it("history restores a pending changes card, and shows confirm and changes together", async () => {
+    const socket = await connect();
+    receive(socket, {
+      type: "history",
+      messages: [{ role: "user", text: "raise it" }],
+      confirm: { match: null, draft },
+      changes: { mode: "pending", rows: [pendingRow] },
+    });
+    expect(screen.getByTestId("changes-card")).toBeInTheDocument();
+    expect(screen.getByTestId("confirm-card")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Apply" })).toBeEnabled();
+  });
+
   it("reconnects with backoff after the socket closes, and asks for history again", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const socket = await connect();

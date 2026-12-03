@@ -9,6 +9,25 @@ type ConfirmCard = {
   draft: { title: string; body: string };
 };
 type Filed = { id: string; externalKey: string; url: string };
+// Mirrors the worker's ChangeRow/ChangesCard (worker/src/chat/changes.ts). Rows carry the ticket key but no URL.
+type ChangeRow = {
+  id: string;
+  externalKey: string;
+  title: string;
+  field: string;
+  from: string | null;
+  to: string;
+  status: "pending" | "applied" | "failed" | "cancelled";
+  error: string | null;
+};
+type ChangesCard = { mode: "pending" | "done"; rows: ChangeRow[] };
+const changeBadgeColours: Record<ChangeRow["status"], string> = { pending: "yellow", applied: "green", failed: "red", cancelled: "gray" };
+
+// A done card with nothing on it has nothing to show.
+function visibleChanges(card: ChangesCard | null | undefined): ChangesCard | null {
+  if (!card || (card.mode === "done" && card.rows.length === 0)) return null;
+  return card;
+}
 type Status = "connecting" | "open" | "reconnecting";
 
 const BACKOFF_START_MS = 1000;
@@ -44,6 +63,9 @@ export function ChatPanel({ projectId }: { projectId: string }) {
   const [card, setCard] = useState<ConfirmCard | null>(null);
   const [tapped, setTapped] = useState(false);
   const [filed, setFiled] = useState<Filed | null>(null);
+  const [toolStatus, setToolStatus] = useState("");
+  const [changes, setChanges] = useState<ChangesCard | null>(null);
+  const [changesTapped, setChangesTapped] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<Status>("connecting");
@@ -61,6 +83,9 @@ export function ChatPanel({ projectId }: { projectId: string }) {
     setCard(null);
     setTapped(false);
     setFiled(null);
+    setToolStatus("");
+    setChanges(null);
+    setChangesTapped(false);
     setError(null);
     setBusy(false);
     setStatus("connecting");
@@ -76,14 +101,25 @@ export function ChatPanel({ projectId }: { projectId: string }) {
         case "token":
           setStreaming((s) => s + String(msg.text ?? ""));
           break;
+        case "status":
+          // The tokens so far were a preamble to a tool call, not the reply.
+          setStreaming("");
+          setToolStatus(String(msg.text ?? ""));
+          break;
+        case "changes":
+          setChanges(visibleChanges({ mode: msg.mode as ChangesCard["mode"], rows: (msg.rows as ChangeRow[]) ?? [] }));
+          setChangesTapped(false);
+          break;
         case "reply":
           setStreaming("");
+          setToolStatus("");
           setMessages((m) => [...m, { role: "assistant", text: String(msg.text ?? "") }]);
           setBusy(false);
           break;
         case "confirm":
           setCard({ match: (msg.match as ConfirmCard["match"]) ?? null, draft: msg.draft as ConfirmCard["draft"] });
           setTapped(false);
+          setToolStatus("");
           setBusy(false);
           break;
         case "filed":
@@ -98,11 +134,15 @@ export function ChatPanel({ projectId }: { projectId: string }) {
           setCard((msg.confirm as ConfirmCard | undefined) ?? null);
           setTapped(false);
           setFiled((msg.filed as Filed | undefined) ?? null);
+          setChanges(visibleChanges(msg.changes as ChangesCard | undefined));
+          setChangesTapped(false);
+          setToolStatus("");
           setBusy(false);
           break;
         case "error":
           // A stream that failed part way leaves no half reply behind.
           setStreaming("");
+          setToolStatus("");
           setError(String(msg.message ?? "something went wrong"));
           setBusy(false);
           break;
@@ -122,6 +162,7 @@ export function ChatPanel({ projectId }: { projectId: string }) {
         if (disposed) return;
         setStatus("reconnecting");
         setStreaming("");
+        setToolStatus("");
         setBusy(false);
         const wait = Math.min(BACKOFF_START_MS * 2 ** attempts, BACKOFF_MAX_MS);
         attempts += 1;
@@ -166,11 +207,13 @@ export function ChatPanel({ projectId }: { projectId: string }) {
   function submit(event: FormEvent) {
     event.preventDefault();
     const value = text.trim();
-    if (!value || !open || busy || filed) return;
+    if (!value || !open || busy) return;
     setMessages((m) => [...m, { role: "user", text: value }]);
     setText("");
     setError(null);
     setCard(null);
+    // A pending card still waits for Apply; a finished one is old news once the chat moves on.
+    setChanges((c) => (c?.mode === "pending" ? c : null));
     setBusy(true);
     send({ type: "user", text: value });
   }
@@ -180,6 +223,13 @@ export function ChatPanel({ projectId }: { projectId: string }) {
     setTapped(true);
     setError(null);
     send({ type: "confirm", choice });
+  }
+
+  function decide(action: "apply" | "cancel") {
+    if (changesTapped || !open) return;
+    setChangesTapped(true);
+    setError(null);
+    send({ type: "changes", action });
   }
 
   function newChat() {
@@ -217,6 +267,47 @@ export function ChatPanel({ projectId }: { projectId: string }) {
             )}
           </Stack>
         </ScrollArea.Autosize>
+        {toolStatus && (
+          <Text size="sm" c="dimmed" data-testid="chat-status">
+            {toolStatus}
+          </Text>
+        )}
+        {changes && (
+          <Card withBorder data-testid="changes-card">
+            <Stack gap="xs">
+              <Text fw={600}>{changes.mode === "pending" ? "Proposed changes" : "Changes"}</Text>
+              {changes.rows.map((row) => (
+                <Stack key={row.id} gap={2}>
+                  <Group gap="xs">
+                    {/* Rows carry no URL, so TicketLink falls back to the key as plain text. */}
+                    <TicketLink url="" label={row.externalKey} />
+                    <Text fw={600}>{row.title}</Text>
+                    <Badge color={changeBadgeColours[row.status]}>{row.status}</Badge>
+                  </Group>
+                  <Group gap="xs">
+                    <Text size="sm">{row.field}</Text>
+                    <Text size="sm" c="dimmed">{`${row.from ?? "none"} → ${row.to}`}</Text>
+                  </Group>
+                  {row.status === "failed" && row.error && (
+                    <Text size="sm" c="red">
+                      {row.error}
+                    </Text>
+                  )}
+                </Stack>
+              ))}
+              {changes.mode === "pending" && (
+                <Group>
+                  <Button disabled={changesTapped || !open} onClick={() => decide("apply")}>
+                    Apply
+                  </Button>
+                  <Button variant="default" disabled={changesTapped || !open} onClick={() => decide("cancel")}>
+                    Cancel
+                  </Button>
+                </Group>
+              )}
+            </Stack>
+          </Card>
+        )}
         {card && (
           <Card withBorder data-testid="confirm-card">
             <Stack gap="xs">
@@ -256,7 +347,7 @@ export function ChatPanel({ projectId }: { projectId: string }) {
         {filed && (
           <Alert color="green" title="Queued">
             <Text>
-              Ticket <TicketLink url={filed.url} label={filed.externalKey} /> is with Phil. Start a new chat for another task.
+              Ticket <TicketLink url={filed.url} label={filed.externalKey} /> is with Phil.
             </Text>
           </Alert>
         )}
@@ -272,7 +363,7 @@ export function ChatPanel({ projectId }: { projectId: string }) {
               rows={2}
               resize="vertical"
               value={text}
-              disabled={!open || Boolean(filed)}
+              disabled={!open}
               onChange={(e) => setText(e.currentTarget.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) {
@@ -282,7 +373,7 @@ export function ChatPanel({ projectId }: { projectId: string }) {
               }}
             />
             <Group justify="flex-end">
-              <Button type="submit" disabled={!open || busy || Boolean(filed) || !text.trim()}>
+              <Button type="submit" disabled={!open || busy || !text.trim()}>
                 Send
               </Button>
             </Group>
