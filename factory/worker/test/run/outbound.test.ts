@@ -67,6 +67,7 @@ function makeCtx(overrides: Partial<OutboundCtx> = {}) {
     repo: "acme/widgets",
     registries: ["registry.npmjs.org"],
     roundToken: ROUND,
+    pushBranch: "phil/run-1",
     budgetLeftUsd: async () => 1,
     recordAgentCall: async (u) => {
       recorded.push(u);
@@ -91,7 +92,7 @@ describe("handleOutbound: GitHub", () => {
     const urls = [
       ["GET", "https://github.com/acme/widgets.git/info/refs?service=git-upload-pack"],
       ["POST", "https://github.com/acme/widgets.git/git-upload-pack"],
-      ["POST", "https://github.com/acme/widgets.git/git-receive-pack"],
+      ["POST", "https://github.com/acme/widgets/git-upload-pack"],
       ["GET", "https://github.com/acme/widgets/info/refs?service=git-receive-pack"],
       ["GET", "https://github.com/ACME/Widgets.git/info/refs?service=git-upload-pack"],
       ["GET", "https://codeload.github.com/acme/widgets/tar.gz/refs/heads/main"],
@@ -99,12 +100,17 @@ describe("handleOutbound: GitHub", () => {
     for (const [method, url] of urls) {
       const { forwarded, impl } = makeFetch();
       const { ctx } = makeCtx();
-      const request = new Request(url, { method, headers: { Authorization: "Bearer sandbox-made-up" }, body: method === "POST" ? "0000" : undefined });
+      const request = new Request(url, {
+        method,
+        headers: { Authorization: "Bearer sandbox-made-up", "x-api-key": "k", "cf-aig-metadata": "{}", "cf-connecting-ip": "1.2.3.4", Cookie: "c=1" },
+        body: method === "POST" ? "0000" : undefined,
+      });
       const response = await handleOutbound(request, ctx, fakeEnv(), impl);
       expect(response.status, url).toBe(200);
       expect(forwarded, url).toHaveLength(1);
       expect(forwarded[0].url).toBe(url);
       expect(forwarded[0].headers.get("authorization")).toBe(basic);
+      for (const name of ["x-api-key", "cf-aig-metadata", "cf-connecting-ip", "cookie"]) expect(forwarded[0].headers.get(name), name).toBeNull();
       if (method === "POST") expect(forwarded[0].body).toBe("0000");
     }
   });
@@ -135,11 +141,135 @@ describe("handleOutbound: GitHub", () => {
   });
 });
 
+const Z40 = "0".repeat(40);
+const A40 = "a".repeat(40);
+const B40 = "b".repeat(40);
+const Z64 = "0".repeat(64);
+const A64 = "a".repeat(64);
+
+function pkt(line: string): string {
+  return (line.length + 4).toString(16).padStart(4, "0") + line;
+}
+
+// A receive-pack body: command pkt-lines, flush, then stand-in pack bytes.
+function pushBody(commands: string[], pack = "PACK\u0000\u0001fake-pack-data"): string {
+  return commands.map((c, i) => pkt(i === 0 ? `${c}\u0000report-status side-band-64k\n` : `${c}\n`)).join("") + "0000" + pack;
+}
+
+const receivePack = "https://github.com/acme/widgets.git/git-receive-pack";
+
+async function push(body: string | ReadableStream<Uint8Array>, ctxOverrides: Partial<OutboundCtx> = {}, headers: Record<string, string> = {}) {
+  const { forwarded, impl } = makeFetch();
+  const response = await handleOutbound(
+    new Request(receivePack, { method: "POST", headers: { "content-type": "application/x-git-receive-pack-request", ...headers }, body }),
+    makeCtx(ctxOverrides).ctx,
+    fakeEnv(),
+    impl,
+  );
+  return { response, forwarded };
+}
+
+describe("handleOutbound: git push", () => {
+  test("creating refs/heads/<pushBranch> is forwarded with the full body and the token", async () => {
+    for (const command of [`${Z40} ${A40} refs/heads/phil/run-1`, `${Z64} ${A64} refs/heads/phil/run-1`]) {
+      const body = pushBody([command]);
+      const { response, forwarded } = await push(body);
+      expect(response.status, command).toBe(200);
+      expect(forwarded).toHaveLength(1);
+      expect(forwarded[0].body).toBe(body);
+      expect(forwarded[0].headers.get("authorization")).toBe(basic);
+    }
+  });
+
+  test("a push from a shallow clone (shallow lines first) is allowed", async () => {
+    const body = pkt(`shallow ${B40}`) + pushBody([`${Z40} ${A40} refs/heads/phil/run-1`]);
+    const { response, forwarded } = await push(body);
+    expect(response.status).toBe(200);
+    expect(forwarded[0].body).toBe(body);
+  });
+
+  test("a gzipped push body is checked and forwarded decompressed", async () => {
+    const body = pushBody([`${Z40} ${A40} refs/heads/phil/run-1`]);
+    const gz = new Blob([body]).stream().pipeThrough(new CompressionStream("gzip"));
+    const { response, forwarded } = await push(gz, {}, { "content-encoding": "gzip" });
+    expect(response.status).toBe(200);
+    expect(forwarded[0].body).toBe(body);
+    expect(forwarded[0].headers.get("content-encoding")).toBeNull();
+
+    const bad = new Blob([pushBody([`${Z40} ${A40} refs/heads/main`])]).stream().pipeThrough(new CompressionStream("gzip"));
+    expect((await push(bad, {}, { "content-encoding": "gzip" })).response.status).toBe(403);
+  });
+
+  test("the command list arriving in small pieces is still read", async () => {
+    const body = pushBody([`${Z40} ${A40} refs/heads/phil/run-1`]);
+    const bytes = new TextEncoder().encode(body);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let i = 0; i < bytes.length; i += 7) controller.enqueue(bytes.slice(i, i + 7));
+        controller.close();
+      },
+    });
+    const { response, forwarded } = await push(stream);
+    expect(response.status).toBe(200);
+    expect(forwarded[0].body).toBe(body);
+  });
+
+  test("pushes other than creating the run branch are refused", async () => {
+    const cases: Record<string, string> = {
+      "push to main": pushBody([`${Z40} ${A40} refs/heads/main`]),
+      delete: pushBody([`${A40} ${Z40} refs/heads/phil/run-1`]),
+      "tag push": pushBody([`${Z40} ${A40} refs/tags/phil/run-1`]),
+      "update of existing ref": pushBody([`${B40} ${A40} refs/heads/phil/run-1`]),
+      "two commands": pushBody([`${Z40} ${A40} refs/heads/phil/run-1`, `${Z40} ${B40} refs/heads/other`]),
+      "branch prefix": pushBody([`${Z40} ${A40} refs/heads/phil/run-1-x`]),
+      "mixed oid lengths": pushBody([`${Z40} ${A64} refs/heads/phil/run-1`]),
+      "no commands": "0000PACK",
+      "no flush": pkt(`${Z40} ${A40} refs/heads/phil/run-1\u0000report-status\n`),
+      "flush beyond 64 KiB": pkt("shallow " + B40).repeat(1400) + pushBody([`${Z40} ${A40} refs/heads/phil/run-1`]),
+      garbage: "hello world",
+    };
+    for (const [name, body] of Object.entries(cases)) {
+      const { response, forwarded } = await push(body);
+      expect(response.status, name).toBe(403);
+      expect(forwarded, name).toHaveLength(0);
+      await expectNoSecrets(response);
+    }
+  });
+
+  test("push when pushBranch is null is refused on both endpoints", async () => {
+    const { response, forwarded } = await push(pushBody([`${Z40} ${A40} refs/heads/phil/run-1`]), { pushBranch: null });
+    expect(response.status).toBe(403);
+    expect(forwarded).toHaveLength(0);
+
+    const adv = makeFetch();
+    const info = await handleOutbound(
+      new Request("https://github.com/acme/widgets.git/info/refs?service=git-receive-pack"),
+      makeCtx({ pushBranch: null }).ctx,
+      fakeEnv(),
+      adv.impl,
+    );
+    expect(info.status).toBe(403);
+    expect(adv.forwarded).toHaveLength(0);
+
+    // Clone and fetch still work without a push branch.
+    const fetchOnly = makeFetch();
+    const upload = await handleOutbound(
+      new Request("https://github.com/acme/widgets.git/info/refs?service=git-upload-pack"),
+      makeCtx({ pushBranch: null }).ctx,
+      fakeEnv(),
+      fetchOnly.impl,
+    );
+    expect(upload.status).toBe(200);
+  });
+});
+
 describe("handleOutbound: registries", () => {
   test("npm allowed only when listed", async () => {
     const listed = makeFetch();
     const allowed = await handleOutbound(
-      new Request("https://registry.npmjs.org/left-pad", { headers: { Authorization: "Bearer leaked", "Proxy-Authorization": "x" } }),
+      new Request("https://registry.npmjs.org/left-pad", {
+        headers: { Authorization: "Bearer leaked", "Proxy-Authorization": "x", "x-api-key": "k", "cf-aig-metadata": "{}", "cf-worker": "w", Cookie: "c=1", Accept: "application/json" },
+      }),
       makeCtx().ctx,
       fakeEnv(),
       listed.impl,
@@ -147,8 +277,10 @@ describe("handleOutbound: registries", () => {
     expect(allowed.status).toBe(200);
     expect(listed.forwarded).toHaveLength(1);
     expect(listed.forwarded[0].url).toBe("https://registry.npmjs.org/left-pad");
-    expect(listed.forwarded[0].headers.get("authorization")).toBeNull();
-    expect(listed.forwarded[0].headers.get("proxy-authorization")).toBeNull();
+    for (const name of ["authorization", "proxy-authorization", "x-api-key", "cf-aig-metadata", "cf-worker", "cookie"]) {
+      expect(listed.forwarded[0].headers.get(name), name).toBeNull();
+    }
+    expect(listed.forwarded[0].headers.get("accept")).toBe("application/json");
 
     const unlisted = makeFetch();
     const refused = await handleOutbound(new Request("https://registry.npmjs.org/left-pad"), makeCtx({ registries: ["pypi.org"] }).ctx, fakeEnv(), unlisted.impl);
@@ -159,6 +291,51 @@ describe("handleOutbound: registries", () => {
     const spoof = await handleOutbound(new Request("https://registry.npmjs.org.evil.com/left-pad"), makeCtx().ctx, fakeEnv(), lookalike.impl);
     expect(spoof.status).toBe(403);
     expect(lookalike.forwarded).toHaveLength(0);
+  });
+
+  test("registries are read-only: only GET and HEAD", async () => {
+    const head = makeFetch();
+    expect((await handleOutbound(new Request("https://registry.npmjs.org/x", { method: "HEAD" }), makeCtx().ctx, fakeEnv(), head.impl)).status).toBe(200);
+    for (const method of ["POST", "PUT", "DELETE", "PATCH"]) {
+      const { forwarded, impl } = makeFetch();
+      const response = await handleOutbound(
+        new Request("https://registry.npmjs.org/x", { method, body: method === "DELETE" ? undefined : "{}" }),
+        makeCtx().ctx,
+        fakeEnv(),
+        impl,
+      );
+      expect(response.status, method).toBe(403);
+      expect(forwarded).toHaveLength(0);
+    }
+  });
+
+  test("registry redirects are followed only to listed https hosts", async () => {
+    const redirect = (location: string) => new Response(null, { status: 302, headers: { location } });
+    const ctx = makeCtx({ registries: ["pypi.org", "files.pythonhosted.org"] }).ctx;
+
+    const ok = makeFetch((f) =>
+      f.url === "https://pypi.org/simple/x/" ? redirect("https://files.pythonhosted.org/packages/x.whl") : f.url.endsWith("/x.whl") ? redirect("/packages/y.whl") : new Response("wheel"),
+    );
+    const followed = await handleOutbound(new Request("https://pypi.org/simple/x/", { headers: { Authorization: "Bearer t" } }), ctx, fakeEnv(), ok.impl);
+    expect(followed.status).toBe(200);
+    expect(await followed.text()).toBe("wheel");
+    expect(ok.forwarded.map((f) => f.url)).toEqual([
+      "https://pypi.org/simple/x/",
+      "https://files.pythonhosted.org/packages/x.whl",
+      "https://files.pythonhosted.org/packages/y.whl",
+    ]);
+    expect(ok.forwarded.every((f) => f.headers.get("authorization") === null)).toBe(true);
+
+    for (const location of ["https://evil.com/x", "http://files.pythonhosted.org/x", "https://u:p@files.pythonhosted.org/x", "https://files.pythonhosted.org:444/x"]) {
+      const off = makeFetch((f) => (f.url === "https://pypi.org/simple/x/" ? redirect(location) : new Response("should not be fetched")));
+      const response = await handleOutbound(new Request("https://pypi.org/simple/x/"), ctx, fakeEnv(), off.impl);
+      expect(response.status, location).toBe(403);
+      expect(off.forwarded, location).toHaveLength(1);
+    }
+
+    const loop = makeFetch(() => redirect("https://pypi.org/simple/x/"));
+    expect((await handleOutbound(new Request("https://pypi.org/simple/x/"), ctx, fakeEnv(), loop.impl)).status).toBe(403);
+    expect(loop.forwarded).toHaveLength(6);
   });
 
   test("unknown host 403", async () => {
@@ -306,12 +483,66 @@ describe("handleOutbound: model calls", () => {
     expect(recorded).toEqual([{ model: "openai/gpt-x", inputTokens: 100, outputTokens: 7, cacheReadTokens: 60, cacheWriteTokens: 10, costUsd: 0.0042 }]);
   });
 
-  test("JSON model call without a reported cost records cost 0", async () => {
-    const { impl } = makeFetch(() => Response.json({ usage: { input_tokens: 3, output_tokens: 4 } }));
+  test("usage without a cost is priced from PRICES for a known model", async () => {
+    const { impl } = makeFetch(() =>
+      Response.json({ usage: { input_tokens: 1000, output_tokens: 100, cache_read_input_tokens: 2000, cache_creation_input_tokens: 400 } }),
+    );
     const { ctx, recorded, settle } = makeCtx();
-    await (await handleOutbound(modelRequest(messagesUrl, { model: "anthropic/claude-x" }), ctx, fakeEnv(), impl)).text();
+    await (await handleOutbound(modelRequest(messagesUrl, { model: "anthropic/claude-sonnet-5.5" }), ctx, fakeEnv(), impl)).text();
     await settle();
-    expect(recorded).toEqual([{ model: "anthropic/claude-x", inputTokens: 3, outputTokens: 4, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0 }]);
+    expect(recorded).toHaveLength(1);
+    const r = recorded[0];
+    expect({ ...r, costUsd: 0 }).toEqual({ model: "anthropic/claude-sonnet-5.5", inputTokens: 3400, outputTokens: 100, cacheReadTokens: 2000, cacheWriteTokens: 400, costUsd: 0 });
+    // 1000 * 2e-6 + 2000 * 1e-7 + 400 * 2.5e-6 + 100 * 1e-5
+    expect(r.costUsd).toBeCloseTo(0.002 + 0.0002 + 0.001 + 0.001, 12);
+  });
+
+  test("usage without a cost for an unknown model uses the conservative fallback price", async () => {
+    const { impl } = makeFetch(() =>
+      Response.json({ usage: { prompt_tokens: 1_000_000, completion_tokens: 1_000_000, prompt_tokens_details: { cached_tokens: 0 } } }),
+    );
+    const { ctx, recorded, settle } = makeCtx();
+    await (await handleOutbound(modelRequest(chatUrl, { model: "someone/new-model" }), ctx, fakeEnv(), impl)).text();
+    await settle();
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0].costUsd).toBeCloseTo(15 + 75, 9);
+  });
+
+  test("an ok model response with no usage at all records a flat $0.10", async () => {
+    const streamNoUsage = 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n';
+    const failing = () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('data: {"choices":[]}\n\n'));
+            controller.error(new Error("upstream reset"));
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    const replies: (() => Response)[] = [
+      () => new Response(streamNoUsage, { headers: { "content-type": "text/event-stream" } }),
+      () => Response.json({ choices: [] }),
+      () => new Response("not json"),
+      failing,
+    ];
+    for (const reply of replies) {
+      const { impl } = makeFetch(reply);
+      const { ctx, recorded, settle } = makeCtx();
+      const response = await handleOutbound(modelRequest(chatUrl, { model: "openai/gpt-x", stream: true }), ctx, fakeEnv(), impl);
+      await response.text().catch(() => {});
+      await settle();
+      expect(recorded).toEqual([{ model: "openai/gpt-x", inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0.1 }]);
+    }
+  });
+
+  test("an error response from the model is passed back and not charged", async () => {
+    const { impl } = makeFetch(() => Response.json({ error: { message: "rate limited" } }, { status: 429 }));
+    const { ctx, recorded, settle } = makeCtx();
+    const response = await handleOutbound(modelRequest(chatUrl, { model: "m" }), ctx, fakeEnv(), impl);
+    expect(response.status).toBe(429);
+    await settle();
+    expect(recorded).toEqual([]);
   });
 
   test("a body that is not JSON is refused", async () => {

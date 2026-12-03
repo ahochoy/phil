@@ -1,12 +1,14 @@
 import type { Env } from "../env";
+import { PRICES } from "../model/prices";
 import { installationToken } from "../tickets/github";
 
 /**
  * The sandbox's outbound boundary. The code container runs with no internet of its own; every request
- * it makes arrives here. Git to the run's own repo gets the installation token, the project's package
- * registries pass through without credentials, and model calls are forwarded with the real key only
- * for the current round's token and only while the run has budget. Everything else is refused. No
- * secret ever goes back to the container, in a header or in an error body.
+ * it makes arrives here. Git to the run's own repo gets the installation token (pushes only create the
+ * run's branch), the project's package registries pass through read-only without credentials, and
+ * model calls are forwarded with the real key only for the current round's token and only while the
+ * run has budget. Everything else is refused. No secret ever goes back to the container, in a header
+ * or in an error body.
  */
 export type OutboundCtx = {
   runId: string;
@@ -16,6 +18,8 @@ export type OutboundCtx = {
   registries: string[];
   // The token Pi holds as its "API key" for the current round; null outside a round.
   roundToken: string | null;
+  // The one branch the sandbox may create by push (`refs/heads/<pushBranch>`); null forbids pushing.
+  pushBranch: string | null;
   budgetLeftUsd: () => Promise<number>;
   recordAgentCall: (u: AgentCallUsage) => Promise<void>;
   waitUntil: (p: Promise<unknown>) => void;
@@ -34,45 +38,195 @@ export type AgentCallUsage = {
 const OPENROUTER_HOST = "openrouter.ai";
 const MODEL_PATHS = ["/api/v1/messages", "/api/v1/chat/completions"];
 // Git smart-HTTP endpoints, for `/<owner>/<repo>[.git]/...`.
-const GIT_PATH = /^\/([^/]+)\/([^/]+?)(?:\.git)?\/(?:info\/refs|git-upload-pack|git-receive-pack)$/;
+const GIT_PATH = /^\/([^/]+)\/([^/]+?)(?:\.git)?\/(info\/refs|git-upload-pack|git-receive-pack)$/;
 // Archive downloads: `/<owner>/<repo>/<kind>/<ref...>`.
 const CODELOAD_PATH = /^\/([^/]+)\/([^/]+)\/.+$/;
+const MAX_REGISTRY_REDIRECTS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 export async function handleOutbound(request: Request, ctx: OutboundCtx, env: Env, fetchImpl: typeof fetch = fetch): Promise<Response> {
   const url = new URL(request.url);
-  // Only plain https on the default port, with no credentials in the URL.
-  if (url.protocol !== "https:" || url.port !== "" || url.username !== "" || url.password !== "") return refuse(url.hostname);
+  if (!isPlainHttps(url)) return refuse(url.hostname);
   const host = url.hostname;
 
-  if (host === "github.com" || host === "codeload.github.com") {
-    if (!isOwnRepo(url, ctx.repo) || (request.method !== "GET" && request.method !== "POST")) return refuse(host);
-    let token: string;
-    try {
-      token = await installationToken(env, ctx.repo, fetchImpl);
-    } catch (cause) {
-      console.error({ event: "sandbox.git.token_failed", run: ctx.runId, error: cause instanceof Error ? cause.name : "unknown" });
-      return text("could not get a GitHub token for this repo\n", 502);
-    }
-    const headers = withoutCredentials(request.headers);
-    headers.set("Authorization", `Basic ${btoa(`x-access-token:${token}`)}`);
-    // Manual redirects, so the token is never replayed to wherever a redirect points.
-    return fetchImpl(new Request(url, { method: request.method, headers, body: request.body, redirect: "manual" }));
-  }
-
-  if (ctx.registries.includes(host)) {
-    return fetchImpl(new Request(url, { method: request.method, headers: withoutCredentials(request.headers), body: request.body }));
-  }
-
+  if (host === "github.com" || host === "codeload.github.com") return gitCall(request, url, ctx, env, fetchImpl);
+  if (ctx.registries.includes(host)) return registryCall(request, url, ctx, fetchImpl);
   if (host === OPENROUTER_HOST) return modelCall(request, url, ctx, env, fetchImpl);
-
   return refuse(host);
 }
 
-function isOwnRepo(url: URL, repo: string): boolean {
-  const match = (url.hostname === "github.com" ? GIT_PATH : CODELOAD_PATH).exec(url.pathname);
-  if (!match) return false;
-  return `${match[1]}/${match[2]}`.toLowerCase() === repo.toLowerCase();
+/** Only plain https on the default port, with no credentials in the URL. */
+function isPlainHttps(url: URL): boolean {
+  return url.protocol === "https:" && url.port === "" && url.username === "" && url.password === "";
 }
+
+// ---------- git ----------
+
+async function gitCall(request: Request, url: URL, ctx: OutboundCtx, env: Env, fetchImpl: typeof fetch): Promise<Response> {
+  const host = url.hostname;
+  if (request.method !== "GET" && request.method !== "POST") return refuse(host);
+  let endpoint: string | null = null;
+  if (host === "github.com") {
+    const match = GIT_PATH.exec(url.pathname);
+    if (!match || !sameRepo(match[1], match[2], ctx.repo)) return refuse(host);
+    endpoint = match[3];
+  } else {
+    const match = CODELOAD_PATH.exec(url.pathname);
+    if (!match || !sameRepo(match[1], match[2], ctx.repo)) return refuse(host);
+  }
+
+  const headers = withoutCredentials(request.headers);
+  let body: ReadableStream<Uint8Array> | null = request.body;
+  const pushing = endpoint === "git-receive-pack" || (endpoint === "info/refs" && url.searchParams.get("service") === "git-receive-pack");
+  if (pushing) {
+    if (!ctx.pushBranch) return text("push is not allowed in this run\n", 403);
+    if (endpoint === "git-receive-pack") {
+      if (request.method !== "POST" || !body) return text("push refused\n", 403);
+      const encoding = (headers.get("content-encoding") ?? "identity").toLowerCase();
+      if (encoding === "gzip") body = body.pipeThrough(new DecompressionStream("gzip"));
+      else if (encoding !== "identity") return text("push refused\n", 403);
+      headers.delete("content-encoding");
+      headers.delete("content-length");
+      const checked = await checkPush(body, ctx.pushBranch);
+      if (!checked) {
+        console.log({ event: "sandbox.git.push_denied", run: ctx.runId });
+        return text(`push refused: only creating refs/heads/${ctx.pushBranch} is allowed\n`, 403);
+      }
+      body = checked;
+    }
+  }
+
+  let token: string;
+  try {
+    token = await installationToken(env, ctx.repo, fetchImpl);
+  } catch (cause) {
+    console.error({ event: "sandbox.git.token_failed", run: ctx.runId, error: errorName(cause) });
+    return text("could not get a GitHub token for this repo\n", 502);
+  }
+  headers.set("Authorization", `Basic ${btoa(`x-access-token:${token}`)}`);
+  // Manual redirects, so the token is never replayed to wherever a redirect points.
+  return fetchImpl(new Request(url, { method: request.method, headers, body, redirect: "manual" }));
+}
+
+function sameRepo(owner: string, name: string, repo: string): boolean {
+  return `${owner}/${name}`.toLowerCase() === repo.toLowerCase();
+}
+
+const MAX_PUSH_PREFIX = 64 * 1024;
+const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const ZERO_OID = /^0+$/;
+
+/**
+ * Reads the receive-pack command list (pkt-lines up to the first flush-pkt) and allows exactly one
+ * command: creating `refs/heads/<branch>` (old oid all zeros, new oid not). `shallow <oid>` lines
+ * before it (pushes from a shallow clone) are allowed. Returns the body to forward (the buffered
+ * prefix, then the rest of the stream unchanged), or null to refuse.
+ */
+async function checkPush(body: ReadableStream<Uint8Array>, branch: string): Promise<ReadableStream<Uint8Array> | null> {
+  const reader = body.getReader();
+  let buffer = new Uint8Array(0);
+  let lines: string[] | null = null;
+  for (;;) {
+    const parsed = parsePktLines(buffer);
+    if (parsed === "bad") break;
+    if (parsed !== "more") {
+      lines = parsed;
+      break;
+    }
+    if (buffer.byteLength >= MAX_PUSH_PREFIX) break;
+    const { done, value } = await reader.read();
+    if (done) break;
+    const next = new Uint8Array(buffer.byteLength + value.byteLength);
+    next.set(buffer);
+    next.set(value, buffer.byteLength);
+    buffer = next;
+  }
+  if (!lines || !allowedCommands(lines, branch)) {
+    await reader.cancel().catch(() => {});
+    return null;
+  }
+  const prefix = buffer;
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(prefix);
+    },
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (done) controller.close();
+      else controller.enqueue(value);
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
+  });
+}
+
+/** The pkt-line payloads before the first flush-pkt, "more" if the buffer ends first, "bad" if malformed. */
+function parsePktLines(buffer: Uint8Array): string[] | "more" | "bad" {
+  const decoder = new TextDecoder();
+  const lines: string[] = [];
+  let pos = 0;
+  for (;;) {
+    if (pos + 4 > buffer.byteLength) return "more";
+    const head = decoder.decode(buffer.subarray(pos, pos + 4));
+    if (!/^[0-9a-f]{4}$/i.test(head)) return "bad";
+    const length = parseInt(head, 16);
+    if (length === 0) return lines;
+    // 0001-0003 are protocol-v2 delimiters / invalid here.
+    if (length < 4) return "bad";
+    if (pos + length > buffer.byteLength) return pos + length > MAX_PUSH_PREFIX ? "bad" : "more";
+    lines.push(decoder.decode(buffer.subarray(pos + 4, pos + length)));
+    pos += length;
+  }
+}
+
+function allowedCommands(lines: string[], branch: string): boolean {
+  const cleaned = lines.map((line) => line.replace(/\n$/, ""));
+  let i = 0;
+  while (i < cleaned.length && /^shallow [0-9a-f]{40,64}$/.test(cleaned[i])) i++;
+  const commands = cleaned.slice(i);
+  if (commands.length !== 1) return false;
+  // The first command may carry `\0capabilities`.
+  const [command] = commands[0].split("\0");
+  const parts = command.split(" ");
+  if (parts.length !== 3) return false;
+  const [oldOid, newOid, ref] = parts;
+  return (
+    OID.test(oldOid) &&
+    OID.test(newOid) &&
+    oldOid.length === newOid.length &&
+    ZERO_OID.test(oldOid) &&
+    !ZERO_OID.test(newOid) &&
+    ref === `refs/heads/${branch}`
+  );
+}
+
+// ---------- registries ----------
+
+async function registryCall(request: Request, url: URL, ctx: OutboundCtx, fetchImpl: typeof fetch): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "HEAD") return refuse(url.hostname);
+  const headers = withoutCredentials(request.headers);
+  let current = url;
+  for (let hop = 0; ; hop++) {
+    const response = await fetchImpl(new Request(current, { method: request.method, headers, redirect: "manual" }));
+    const location = response.headers.get("location");
+    if (!REDIRECT_STATUSES.has(response.status) || location === null) return response;
+    let next: URL;
+    try {
+      next = new URL(location, current);
+    } catch {
+      return refuse(current.hostname);
+    }
+    if (hop >= MAX_REGISTRY_REDIRECTS || !isPlainHttps(next) || !ctx.registries.includes(next.hostname)) {
+      await response.body?.cancel();
+      return refuse(next.hostname);
+    }
+    await response.body?.cancel();
+    current = next;
+  }
+}
+
+// ---------- model calls ----------
 
 async function modelCall(request: Request, url: URL, ctx: OutboundCtx, env: Env, fetchImpl: typeof fetch): Promise<Response> {
   if (request.method !== "POST" || !MODEL_PATHS.includes(url.pathname)) return refuse(url.hostname);
@@ -97,11 +251,9 @@ async function modelCall(request: Request, url: URL, ctx: OutboundCtx, env: Env,
   const model = typeof body.model === "string" ? body.model : "unknown";
   body.usage = { include: true };
 
-  const headers = new Headers(request.headers);
-  // Gateway controls belong to the Worker alone: the container must not set its own cost, metadata,
-  // caching or logging (cf-aig-custom-cost, cf-aig-collect-log-payload...).
-  for (const name of [...headers.keys()]) if (name.startsWith("cf-")) headers.delete(name);
-  for (const name of ["x-api-key", "authorization", "proxy-authorization", "cookie", "content-length"]) headers.delete(name);
+  const headers = withoutCredentials(request.headers);
+  // (withoutCredentials also drops cf-*: gateway controls such as cf-aig-custom-cost belong to the Worker alone.)
+  headers.delete("content-length");
   headers.set("content-type", "application/json");
   headers.set("Authorization", `Bearer ${await env.OPENROUTER_KEY.get()}`);
   headers.set("cf-aig-authorization", `Bearer ${await env.AI_GATEWAY_TOKEN.get()}`);
@@ -113,20 +265,52 @@ async function modelCall(request: Request, url: URL, ctx: OutboundCtx, env: Env,
   try {
     response = await fetchImpl(new Request(target, { method: "POST", headers, body: JSON.stringify(body), redirect: "manual" }));
   } catch (cause) {
-    console.error({ event: "sandbox.model.failed", run: ctx.runId, error: cause instanceof Error ? cause.name : "unknown" });
+    console.error({ event: "sandbox.model.failed", run: ctx.runId, error: errorName(cause) });
     return text("model call failed\n", 502);
   }
-  if (!response.ok || !response.body) return response;
+  if (!response.ok) return response;
+  if (!response.body) {
+    ctx.waitUntil(record(ctx, model, null));
+    return response;
+  }
 
   // One branch goes to the client untouched; the other is scanned for usage after the fact.
   const [toClient, toScan] = response.body.tee();
   const isStream = (response.headers.get("content-type") ?? "").includes("text/event-stream");
-  ctx.waitUntil(
-    (isStream ? usageFromStream(toScan) : usageFromJson(toScan))
-      .then((usage) => (usage ? ctx.recordAgentCall({ model, ...usage }) : undefined))
-      .catch((cause) => console.error({ event: "sandbox.model.usage_failed", run: ctx.runId, error: cause instanceof Error ? cause.message : String(cause) })),
-  );
+  ctx.waitUntil((isStream ? usageFromStream(toScan) : usageFromJson(toScan)).then((tally) => record(ctx, model, tally)));
   return new Response(toClient, response);
+}
+
+// Charged for an ok model response that reported no usage at all, so the budget never fails open.
+const FLAT_UNKNOWN_CALL_USD = 0.1;
+// USD per token, for a model with no PRICES entry; deliberately on the high side.
+const FALLBACK_PRICE = { in: 15e-6, out: 75e-6, cacheRead: 1.5e-6, cacheWrite: 18.75e-6 };
+
+async function record(ctx: OutboundCtx, model: string, tally: Tally | null): Promise<void> {
+  try {
+    let usage: AgentCallUsage;
+    if (!tally || !tally.tokensSeen) {
+      if (tally?.costUsd !== undefined) {
+        usage = { model, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: tally.costUsd };
+      } else {
+        console.warn({ event: "sandbox.model.usage_missing", run: ctx.runId, model });
+        usage = { model, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: FLAT_UNKNOWN_CALL_USD };
+      }
+    } else {
+      const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } = tally;
+      let costUsd = tally.costUsd;
+      if (costUsd === undefined) {
+        console.warn({ event: "sandbox.model.cost_missing", run: ctx.runId, model });
+        const price = PRICES[model] ?? FALLBACK_PRICE;
+        const uncachedInput = Math.max(0, inputTokens - cacheReadTokens - cacheWriteTokens);
+        costUsd = uncachedInput * price.in + cacheReadTokens * price.cacheRead + cacheWriteTokens * price.cacheWrite + outputTokens * price.out;
+      }
+      usage = { model, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, costUsd };
+    }
+    await ctx.recordAgentCall(usage);
+  } catch (cause) {
+    console.error({ event: "sandbox.model.usage_failed", run: ctx.runId, error: errorName(cause) });
+  }
 }
 
 /** Compares in constant time for equal lengths (a length mismatch is refused straight away). */
@@ -141,9 +325,11 @@ function bearer(header: string | null): string | undefined {
   return header?.startsWith("Bearer ") ? header.slice("Bearer ".length) : undefined;
 }
 
+/** Drops anything the container could use to authenticate or to steer Cloudflare (all cf-* headers). */
 function withoutCredentials(source: Headers): Headers {
   const headers = new Headers(source);
-  for (const name of ["authorization", "proxy-authorization", "cookie"]) headers.delete(name);
+  for (const name of [...headers.keys()]) if (name.startsWith("cf-")) headers.delete(name);
+  for (const name of ["authorization", "proxy-authorization", "cookie", "x-api-key"]) headers.delete(name);
   return headers;
 }
 
@@ -156,9 +342,20 @@ function text(body: string, status: number): Response {
   return new Response(body, { status, headers: { "content-type": "text/plain" } });
 }
 
+function errorName(cause: unknown): string {
+  return cause instanceof Error ? cause.name : "unknown";
+}
+
 // ---------- usage ----------
 
-type Tally = Omit<AgentCallUsage, "model"> & { seen: boolean };
+type Tally = {
+  tokensSeen: boolean;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  costUsd: number | undefined;
+};
 
 const num = (value: unknown): number | undefined => (typeof value === "number" && Number.isFinite(value) ? value : undefined);
 
@@ -172,13 +369,13 @@ function applyUsage(tally: Tally, usage: unknown): void {
   const u = usage as Record<string, unknown>;
   const details = (u.prompt_tokens_details ?? {}) as Record<string, unknown>;
   if (num(u.prompt_tokens) !== undefined || num(u.completion_tokens) !== undefined) {
-    tally.seen = true;
+    tally.tokensSeen = true;
     tally.inputTokens = num(u.prompt_tokens) ?? tally.inputTokens;
     tally.outputTokens = num(u.completion_tokens) ?? tally.outputTokens;
     tally.cacheReadTokens = num(details.cached_tokens) ?? tally.cacheReadTokens;
     tally.cacheWriteTokens = num(details.cache_write_tokens) ?? tally.cacheWriteTokens;
   } else if (num(u.input_tokens) !== undefined || num(u.output_tokens) !== undefined) {
-    tally.seen = true;
+    tally.tokensSeen = true;
     const cacheRead = num(u.cache_read_input_tokens);
     const cacheWrite = num(u.cache_creation_input_tokens);
     if (cacheRead !== undefined) tally.cacheReadTokens = cacheRead;
@@ -188,10 +385,7 @@ function applyUsage(tally: Tally, usage: unknown): void {
     tally.outputTokens = num(u.output_tokens) ?? tally.outputTokens;
   }
   const cost = num(u.cost);
-  if (cost !== undefined) {
-    tally.seen = true;
-    tally.costUsd = cost;
-  }
+  if (cost !== undefined) tally.costUsd = cost;
 }
 
 function applyEvent(tally: Tally, event: unknown): void {
@@ -202,26 +396,20 @@ function applyEvent(tally: Tally, event: unknown): void {
   applyUsage(tally, e.usage);
 }
 
-function result(tally: Tally): Omit<AgentCallUsage, "model"> | null {
-  if (!tally.seen) return null;
-  const { seen: _, ...usage } = tally;
-  return usage;
-}
+const emptyTally = (): Tally => ({ tokensSeen: false, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: undefined });
 
-const emptyTally = (): Tally => ({ seen: false, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0 });
-
-async function usageFromJson(stream: ReadableStream<Uint8Array>): Promise<Omit<AgentCallUsage, "model"> | null> {
+async function usageFromJson(stream: ReadableStream<Uint8Array>): Promise<Tally> {
   const tally = emptyTally();
   try {
     applyEvent(tally, JSON.parse(await new Response(stream).text()));
   } catch {
-    return null;
+    // Unreadable or not JSON: no usage.
   }
-  return result(tally);
+  return tally;
 }
 
-/** Reads SSE line by line, keeping only the unfinished line in memory. */
-async function usageFromStream(stream: ReadableStream<Uint8Array>): Promise<Omit<AgentCallUsage, "model"> | null> {
+/** Reads SSE line by line, keeping only the unfinished line in memory. A failed stream keeps what was read. */
+async function usageFromStream(stream: ReadableStream<Uint8Array>): Promise<Tally> {
   const tally = emptyTally();
   const decoder = new TextDecoder();
   const reader = stream.getReader();
@@ -237,15 +425,19 @@ async function usageFromStream(stream: ReadableStream<Uint8Array>): Promise<Omit
       // A data line that isn't JSON carries no usage.
     }
   };
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    pending += decoder.decode(value, { stream: true });
-    const lines = pending.split("\n");
-    pending = lines.pop() ?? "";
-    for (const l of lines) line(l);
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      pending += decoder.decode(value, { stream: true });
+      const lines = pending.split("\n");
+      pending = lines.pop() ?? "";
+      for (const l of lines) line(l);
+    }
+    pending += decoder.decode();
+    if (pending) line(pending);
+  } catch {
+    // The stream failed part way; whatever usage arrived is kept.
   }
-  pending += decoder.decode();
-  if (pending) line(pending);
-  return result(tally);
+  return tally;
 }
