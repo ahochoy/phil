@@ -16,7 +16,7 @@ import {
   upsertItem,
 } from "../../src/db/repo";
 import { type SqlDb, d1Sql } from "../../src/db/sql";
-import { BudgetReachedError, type Note, type Plan, type Review } from "../../src/judge/judge";
+import { BudgetReachedError, JudgeError, type Note, type Plan, type Review } from "../../src/judge/judge";
 import { AS_AGENT, BASE_GIT, ISOLATED_GIT, SWEEP_COMMAND, inOwnGroup } from "../../src/run/commands";
 import type { PrClient } from "../../src/run/github-pr";
 import type { RunAgent } from "../../src/run/run-agent";
@@ -761,6 +761,57 @@ describe("RunAgent", { timeout: 30_000 }, () => {
     });
   });
 
+  describe("a passing error inside a step", () => {
+    test("is retried, with a feed line, and the run goes on", async () => {
+      const t = await setup();
+      let fails = 1;
+      t.sandbox.scriptFirst(`${BASE_GIT} rev-parse HEAD`, () => {
+        if (fails-- > 0) throw new Error("sandbox connection reset");
+        return { stdout: `${BASE}\n` };
+      });
+
+      await t.drive();
+
+      expect(await t.feed()).toContain("Hit a problem, trying again (1/20)");
+      expect(await t.current()).toMatchObject({ status: "pr_open" });
+      expect(await t.storage("stepRetries")).toBeUndefined();
+    });
+
+    test("that keeps happening fails the run after 20 tries", async () => {
+      const t = await setup();
+      t.sandbox.scriptFirst("find /workspace/repo -mindepth 2", () => {
+        throw new Error("sandbox connection reset");
+      });
+
+      await t.drive(120);
+
+      const lines = await t.feed();
+      expect(lines).toContain("Hit a problem, trying again (20/20)");
+      expect(lines).not.toContain("Hit a problem, trying again (21/20)");
+      expect(await t.current()).toMatchObject({ status: "failed", outcome: "Run failed: sandbox connection reset" });
+      expect((await getItem(db, t.item.id))?.state).toBe("failed");
+      expect(t.prs).toHaveLength(0);
+    });
+
+    test("thrown while recovering a lost sandbox is retried, not a failed run", async () => {
+      const logs: Record<number, string> = { 2: "hang" };
+      const t = await setup({ reviews: [revise(1)], logs });
+      await t.until(() => t.launches().length === 2);
+      await t.alarm();
+      t.sandbox.lose();
+      delete logs[2];
+      let fails = 1;
+      t.sandbox.hooks.restore = () => {
+        if (fails-- > 0) throw new Error("snapshot storage unavailable");
+      };
+
+      await t.drive();
+
+      expect(await t.feed()).toContain("Hit a problem, trying again (1/20)");
+      expect(await t.current()).toMatchObject({ status: "pr_open", round: 2 });
+    });
+  });
+
   test("a failed clone fails the run", async () => {
     const t = await setup();
     t.sandbox.scriptFirst("rm -rf /workspace/repo /workspace/base.git", { exitCode: 128, stderr: "fatal: repository not found" });
@@ -1163,7 +1214,7 @@ describe("RunAgent", { timeout: 30_000 }, () => {
     });
 
     test("a run that fails after its item was dropped leaves the item dropped", async () => {
-      const t = await setup({ plans: [new Error("plan broke")] });
+      const t = await setup({ plans: [new JudgeError("plan broke", "plan")] });
       await setItem(db, t.item.id, { state: "dropped" });
 
       await t.drive();

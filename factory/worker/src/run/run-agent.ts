@@ -23,8 +23,10 @@
 // answer(), raiseBudget() and release() set the run back to queued; the project calls start() when its
 // slot is free, and the run resumes at the step that paused.
 //
-// Alarms run at least once. An error a step throws ends the run as failed (a BudgetReachedError pauses
-// it instead), unless a PR is already open (then the step is retried). An error outside a step
+// Alarms run at least once. A RunFailure or a JudgeError a step throws ends the run as failed (a
+// BudgetReachedError pauses it instead), unless a PR is already open (then the step is retried). Any
+// other error a step throws (the sandbox or the database hiccuping) runs the step again after RETRY_MS,
+// with a feed line, up to MAX_RETRIES times in a row; past that the run fails. An error outside a step
 // (loading the run, recording the failure itself) re-arms the alarm after RETRY_MS, up to MAX_RETRIES
 // times in a row. Past that (the database is likely down), Phil lets go: grants revoked, sandbox
 // destroyed, the run's ending recorded as lost (pr_open if its PR is open), and finishing up retried
@@ -422,7 +424,9 @@ export class RunAgent extends DurableObject<Env> {
       } else {
         try {
           if (!(await recoverLostSandbox(this.host(), ctx, step))) await runStep(this.host(), step, ctx);
+          this.kv.delete("stepRetries");
         } catch (err) {
+          if (await this.retryStep(ctx, err)) return;
           await this.fail(ctx, err);
         }
       }
@@ -486,6 +490,29 @@ export class RunAgent extends DurableObject<Env> {
   }
 
   // ---------- Endings ----------
+
+  /**
+   * A passing error inside a step (the sandbox or the database hiccuping): the step runs again after
+   * RETRY_MS, up to MAX_RETRIES times in a row (kv stepRetries, cleared when a step goes through), each
+   * time with a feed line. True when a retry is armed. Errors that are the run's verdict (RunFailure),
+   * a refused budget and Phil's own judge (which has retried already) aren't retried, nor is anything
+   * once the run is ending or past the cap.
+   */
+  private async retryStep(ctx: StepCtx, err: unknown): Promise<boolean> {
+    if (err instanceof RunFailure || err instanceof BudgetReachedError || err instanceof JudgeError) return false;
+    if (this.ended() || this.kv.get("pr")) return false;
+    const tries = (this.kv.get<number>("stepRetries") ?? 0) + 1;
+    if (tries > MAX_RETRIES) {
+      this.kv.delete("stepRetries");
+      return false;
+    }
+    // For Phil's developers. The step that was due runs again; steps are safe to replay.
+    console.error("run.step_failed", { runId: ctx.run.id, step: this.kv.get<Step>("step"), retry: tries, error: describeError(err) });
+    this.kv.put("stepRetries", tries);
+    await this.ctx.storage.setAlarm(this.now() + RETRY_MS);
+    await feed(this.host(), ctx.run, "error", `Hit a problem, trying again (${tries}/${MAX_RETRIES})`);
+    return true;
+  }
 
   private async fail(ctx: StepCtx, err: unknown): Promise<void> {
     if (this.ended()) {
