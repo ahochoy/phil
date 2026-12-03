@@ -517,6 +517,7 @@ export type RunSummary = {
   spentUsd: number;
   prUrl: string | null;
   draft: boolean;
+  outcome: string | null;
   stuck: boolean;
   needsYou: boolean;
 };
@@ -531,6 +532,7 @@ export function summarizeRun(run: Run, now: number): RunSummary {
     spentUsd: run.spentUsd,
     prUrl: run.prUrl,
     draft: run.draft,
+    outcome: run.outcome,
     // A run that never wrote a line has nothing to be quiet since: it counts from when it started.
     stuck: run.status === "running" && now - (run.lastActivityAt ?? run.startedAt ?? now) > STUCK_AFTER_MS,
     needsYou: run.status === "needs_you",

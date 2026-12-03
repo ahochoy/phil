@@ -497,17 +497,17 @@ describe("following and steering a build", () => {
     const asking = await seedItem(project, "building");
     await seedRun(asking, 1, { status: "needs_you", question: "Which page?", questionKind: "ask", startedAt: now - 30 * MINUTE, lastActivityAt: now - 25 * MINUTE });
     const done = await seedItem(project, "pr_open");
-    await seedRun(done, 1, { status: "failed", startedAt: 1, lastActivityAt: 2, endedAt: 3 });
+    await seedRun(done, 1, { status: "failed", startedAt: 1, lastActivityAt: 2, endedAt: 3, outcome: "The agent made no changes." });
     const pr = await seedItem(project, "pr_open");
     await seedRun(pr, 1, { status: "pr_open", startedAt: 1, lastActivityAt: 2, endedAt: 3, prUrl: "https://github.com/acme/shop/pull/9", prNumber: 9, draft: true });
     const none = await seedItem(project, "ready");
 
     const { items } = (await (await api(`/api/projects/${project.id}/items`)).json()) as { items: Array<{ id: string; run: Record<string, unknown> | null }> };
     const runOf = (item: Item) => items.find((i) => i.id === item.id)?.run;
-    expect(runOf(quiet)).toEqual({ status: "running", stage: "build", startedAt: now - 20 * MINUTE, lastActivityAt: now - 6 * MINUTE, endedAt: null, spentUsd: 0.5, prUrl: null, draft: false, stuck: true, needsYou: false });
+    expect(runOf(quiet)).toEqual({ status: "running", stage: "build", startedAt: now - 20 * MINUTE, lastActivityAt: now - 6 * MINUTE, endedAt: null, spentUsd: 0.5, prUrl: null, draft: false, outcome: null, stuck: true, needsYou: false });
     expect(runOf(busy)).toMatchObject({ stuck: false, needsYou: false });
     expect(runOf(asking)).toMatchObject({ status: "needs_you", stuck: false, needsYou: true });
-    expect(runOf(done)).toMatchObject({ status: "failed", stuck: false, needsYou: false });
+    expect(runOf(done)).toMatchObject({ status: "failed", outcome: "The agent made no changes.", stuck: false, needsYou: false });
     expect(runOf(pr)).toMatchObject({ status: "pr_open", prUrl: "https://github.com/acme/shop/pull/9", draft: true, endedAt: 3 });
     expect(runOf(none)).toBeNull();
   });

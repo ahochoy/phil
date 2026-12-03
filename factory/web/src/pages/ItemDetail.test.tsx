@@ -219,7 +219,7 @@ describe("ItemDetail", () => {
     const amount = screen.getByRole("textbox", { name: "New budget (USD)" });
     await user.type(amount, "3");
     await user.click(screen.getByRole("button", { name: "Raise budget" }));
-    expect(await screen.findByText(/above the \$5\.0000 spent/)).toBeInTheDocument();
+    expect(await screen.findByText("Enter an amount above the $5.00 spent so far.")).toBeInTheDocument();
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
 
     await user.clear(amount);
@@ -331,6 +331,169 @@ describe("ItemDetail", () => {
     const post = fetchMock.mock.calls.find(([, init]) => init?.method === "POST")!;
     expect(String(post[0])).toBe("/api/items/i1/start");
     await waitFor(() => expect(screen.queryByRole("button", { name: "Start build" })).not.toBeInTheDocument());
+  });
+
+  it("Retry is hidden after a retry is queued behind a busy slot, and Ready is the current stage", async () => {
+    stubFetch({
+      "GET /api/items/i1": {
+        body: detail({ item: item({ state: "ready", buildQueuedAt: 5 }), run: run({ status: "failed", stage: "build", endedAt: START + 60_000 }) }),
+      },
+    });
+    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    const stages = await screen.findByRole("list", { name: "Stages" });
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    const pills = within(stages).getAllByRole("listitem");
+    expect(pills[1]).toHaveAttribute("aria-current", "step");
+    expect(pills[3]).not.toHaveAttribute("aria-current");
+  });
+
+  it("Retry is not offered for a dropped item, is for a budget pause, and a pr_open item says to close the PR first", async () => {
+    stubFetch({
+      "GET /api/items/i1": sequence(
+        { body: detail({ item: item({ state: "dropped" }), run: run({ status: "stopped", endedAt: START + 60_000 }) }) },
+      ),
+    });
+    const first = renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    await screen.findByRole("list", { name: "Stages" });
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    first.unmount();
+
+    stubFetch({
+      "GET /api/items/i1": {
+        body: detail({ run: run({ status: "needs_you", question: "Budget reached ($5.00)", questionKind: "budget", spentUsd: 5 }) }),
+      },
+    });
+    const second = renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    await screen.findByText("Budget reached ($5.00)");
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    second.unmount();
+
+    stubFetch({
+      "GET /api/items/i1": {
+        body: detail({ item: item({ state: "pr_open" }), run: run({ status: "pr_open", stage: "pr", endedAt: START + 60_000, prNumber: 4, prUrl: "https://github.com/acme/app/pull/4" }) }),
+      },
+    });
+    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    expect(await screen.findByText("Close the PR first, then retry")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+  });
+
+  it("a response slower than the poll interval still updates the page", async () => {
+    useClock();
+    let calls = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      calls += 1;
+      const n = calls;
+      if (n > 1) await new Promise((resolve) => setTimeout(resolve, 3_000));
+      const body = detail({ feed: [runEvent(n, `line ${n}`)] });
+      return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    await screen.findByText("line 1");
+
+    // Ticks at 2 s and 4 s: the second finds the first still in flight and waits.
+    await act(() => vi.advanceTimersByTimeAsync(5_100));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(screen.getByText("line 2")).toBeInTheDocument();
+  });
+
+  it("a failed poll keeps its place in the feed and says it will retry", async () => {
+    useClock();
+    const fetchMock = stubFetch({
+      "GET /api/items/i1": { body: detail({ feed: [runEvent(1, "one"), runEvent(2, "two")] }) },
+      "GET /api/items/i1?after=2": sequence({ status: 500, body: { error: "boom" } }, { body: detail({ feed: [runEvent(3, "three")] }) }),
+    });
+    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    await screen.findByText("two");
+
+    await act(() => vi.advanceTimersByTimeAsync(2_000));
+    expect(screen.getByText("Could not refresh. Trying again.")).toBeInTheDocument();
+    expect(screen.getByText("two")).toBeInTheDocument();
+    await act(() => vi.advanceTimersByTimeAsync(2_000));
+    expect(screen.getByText("three")).toBeInTheDocument();
+    expect(screen.queryByText("Could not refresh. Trying again.")).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual(["/api/items/i1", "/api/items/i1?after=2", "/api/items/i1?after=2"]);
+  });
+
+  it("a new attempt starts a new feed", async () => {
+    useClock();
+    stubFetch({
+      "GET /api/items/i1": { body: detail({ feed: [runEvent(1, "old one"), runEvent(2, "old two")] }) },
+      "GET /api/items/i1?after=2": {
+        body: detail({ run: run({ id: "r2", attempt: 2 }), feed: [runEvent(3, "fresh", { runId: "r2" })], runs: [] }),
+      },
+    });
+    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    await screen.findByText("old two");
+    await act(() => vi.advanceTimersByTimeAsync(2_000));
+    const lines = within(screen.getByRole("list", { name: "Feed" })).getAllByRole("listitem");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toHaveTextContent("fresh");
+  });
+
+  it("stops polling when the page is left", async () => {
+    useClock();
+    const fetchMock = stubFetch({ "GET /api/items/i1": { body: detail() } });
+    const { unmount } = renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    await screen.findByRole("list", { name: "Stages" });
+    unmount();
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("a held run is polled every 10 s so the page notices the project resuming", async () => {
+    useClock();
+    const fetchMock = stubFetch({
+      "GET /api/items/i1": { body: detail({ run: run({ status: "held", startedAt: null, lastActivityAt: null }) }) },
+    });
+    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    await screen.findByText("Held while the project is paused");
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await act(() => vi.advanceTimersByTimeAsync(5_100));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["failed", "failed"],
+    ["stopped", "stopped"],
+  ] as const)("the stage a %s run ended in is marked, not shown as current", async (status, word) => {
+    stubFetch({
+      "GET /api/items/i1": { body: detail({ item: item({ state: status }), run: run({ status, stage: "review", endedAt: START + 60_000 }) }) },
+    });
+    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    const pills = within(await screen.findByRole("list", { name: "Stages" })).getAllByRole("listitem");
+    expect(pills[4]).toHaveTextContent(`✕ Review`);
+    expect(within(pills[4]).getByText(word)).toBeInTheDocument();
+    expect(pills[4]).not.toHaveAttribute("aria-current");
+    expect(pills[3]).toHaveTextContent("✓ Build");
+  });
+
+  it("no nudge box for a run that is queued and has not started", async () => {
+    stubFetch({ "GET /api/items/i1": { body: detail({ run: run({ status: "queued", stage: "setup", startedAt: null, lastActivityAt: null }) }) } });
+    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    await screen.findByText("Queued");
+    expect(screen.queryByRole("textbox", { name: "Nudge" })).not.toBeInTheDocument();
+  });
+
+  it("keeps the last 2,000 feed lines and says older ones are hidden", async () => {
+    useClock();
+    const page = (from: number) => Array.from({ length: 500 }, (_, i) => runEvent(from + i, `line ${from + i}`));
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const after = Number(new URL(String(input), "http://x").searchParams.get("after") ?? 0);
+      return new Response(JSON.stringify(detail({ feed: page(after + 1) })), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    await screen.findByText("line 500");
+    expect(screen.queryByText("Older lines hidden")).not.toBeInTheDocument();
+    await act(() => vi.advanceTimersByTimeAsync(8_100)); // four more pages: 2,500 lines
+    const lines = within(screen.getByRole("list", { name: "Feed" })).getAllByRole("listitem");
+    expect(lines).toHaveLength(2_000);
+    expect(lines[0]).toHaveTextContent("line 501");
+    expect(lines.at(-1)).toHaveTextContent("line 2500");
+    expect(screen.getByText("Older lines hidden")).toBeInTheDocument();
   });
 
   it("Start build is hidden once the item is queued", async () => {

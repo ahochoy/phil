@@ -1,4 +1,4 @@
-import { Alert, Anchor, Badge, Button, Group, List, Stack, Table, Text, Textarea, TextInput, Title } from "@mantine/core";
+import { Alert, Anchor, Badge, Button, Group, List, Stack, Table, Text, Textarea, TextInput, Title, VisuallyHidden } from "@mantine/core";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 import {
@@ -14,10 +14,14 @@ import {
   type RunEvent,
 } from "../api";
 import { TicketLink } from "../components/TicketLink";
-import { attentionReason, formatClock, formatCost, formatDuration, formatPath, formatTime, isActiveRun, STUCK_AFTER_MS } from "../format";
+import { attentionReason, formatClock, formatCost, formatDuration, formatPath, formatTime, formatUsd, isActiveRun, STUCK_AFTER_MS } from "../format";
 import { usePolling } from "../usePolling";
 
 const POLL_MS = 2_000;
+// A held run waits for the project to resume, which needs no quick polling.
+const HELD_POLL_MS = 10_000;
+/** The most feed lines kept in the page; older ones scroll out of memory. */
+const MAX_FEED_LINES = 2_000;
 
 type Detail = Omit<ItemDetailResponse, "feed">;
 /** The places a steering call can fail, each showing its error beside its own controls. */
@@ -46,11 +50,14 @@ function mergeFeed(held: RunEvent[], incoming: RunEvent[]): RunEvent[] {
 const STAGES = ["Triage", "Ready", "Plan", "Build", "Review", "PR"] as const;
 const RUN_STAGE_INDEX = { setup: 1, plan: 2, build: 3, review: 4, pr: 5 } as const;
 
-/** How far along the item is: stages before `done` are finished, `current` is the one it is in. */
-function progress(item: Item, run: Run | null): { done: number; current: number | null } {
+/** How far along the item is: stages before `done` are finished, `current` is the one it is in, `ended` the one a failed or stopped run ended in. */
+function progress(item: Item, run: Run | null): { done: number; current: number | null; ended?: { at: number; word: "failed" | "stopped" } } {
+  // Queued again for another attempt: back at Ready, whatever the last attempt reached.
+  if (item.state === "ready" && item.buildQueuedAt !== null) return { done: 1, current: 1 };
   if (run) {
     if (run.status === "pr_open") return { done: STAGES.length, current: null };
     const at = RUN_STAGE_INDEX[run.stage];
+    if (run.status === "failed" || run.status === "stopped") return { done: at, current: null, ended: { at, word: run.status } };
     return { done: at, current: at };
   }
   switch (item.state) {
@@ -68,14 +75,21 @@ function progress(item: Item, run: Run | null): { done: number; current: number 
 }
 
 function StagePills({ item, run }: { item: Item; run: Run | null }) {
-  const { done, current } = progress(item, run);
+  const { done, current, ended } = progress(item, run);
   return (
     <Group component="ul" aria-label="Stages" gap={6} style={{ listStyle: "none", padding: 0, margin: 0 }}>
       {STAGES.map((name, i) => (
         <li key={name} aria-current={i === current ? "step" : undefined}>
-          <Badge variant={i === current ? "filled" : "light"} color={i < done ? "green" : i === current ? "blue" : "gray"}>
-            {i < done ? `✓ ${name}` : name}
-          </Badge>
+          {ended?.at === i ? (
+            <Badge variant="filled" color="red">
+              {`✕ ${name}`}
+              <VisuallyHidden>{ended.word}</VisuallyHidden>
+            </Badge>
+          ) : (
+            <Badge variant={i === current ? "filled" : "light"} color={i < done ? "green" : i === current ? "blue" : "gray"}>
+              {i < done ? `✓ ${name}` : name}
+            </Badge>
+          )}
         </li>
       ))}
     </Group>
@@ -139,45 +153,65 @@ export function ItemDetail() {
   const [retryNote, setRetryNote] = useState("");
 
   // What the feed holds, and for which run: a poll asks only for lines past the last one held.
-  const held = useRef<{ runId: string | null; lines: RunEvent[] }>({ runId: null, lines: [] });
-  const requests = useRef(0);
+  const [trimmed, setTrimmed] = useState(false);
+  const held = useRef<{ runId: string | null; lines: RunEvent[]; trimmed: boolean }>({ runId: null, lines: [], trimmed: false });
+  // `epoch` changes with the item (and on leaving the page): answers to older requests are dropped. Within one
+  // item, a slower, older answer never replaces a newer one that already arrived.
+  const epoch = useRef(0);
+  const started = useRef(0);
+  const applied = useRef(0);
+  const inFlight = useRef(0);
   const loaded = useRef(false);
   const feedBox = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
 
   const load = useCallback(async () => {
-    const request = ++requests.current;
+    const mine = epoch.current;
+    const request = ++started.current;
+    inFlight.current++;
     try {
       const { feed: incoming, ...rest } = await api.getItem(id, held.current.lines.at(-1)?.id);
-      if (request !== requests.current) return; // a newer load, or another item, has taken over
+      if (mine !== epoch.current || request < applied.current) return;
+      applied.current = request;
       // A new attempt starts a new feed.
-      const lines = rest.run?.id === held.current.runId ? mergeFeed(held.current.lines, incoming) : incoming;
-      held.current = { runId: rest.run?.id ?? null, lines };
+      const sameRun = rest.run?.id === held.current.runId;
+      let lines = sameRun ? mergeFeed(held.current.lines, incoming) : incoming;
+      const wasTrimmed = sameRun && held.current.trimmed;
+      const over = lines.length > MAX_FEED_LINES;
+      if (over) lines = lines.slice(-MAX_FEED_LINES);
+      held.current = { runId: rest.run?.id ?? null, lines, trimmed: wasTrimmed || over };
       loaded.current = true;
       setNow(Date.now());
       setDetail(rest);
       setFeed(lines);
+      setTrimmed(held.current.trimmed);
       setError(null);
       setRefreshFailed(false);
     } catch (err) {
-      if (request !== requests.current) return;
+      if (mine !== epoch.current) return;
       // A page that never loaded says why; one that did keeps what it shows and tries again.
       if (loaded.current) setRefreshFailed(true);
       else setError(err instanceof Error ? err.message : "could not load the item");
+    } finally {
+      if (mine === epoch.current) inFlight.current--;
     }
   }, [id]);
 
   // A different item starts from nothing.
   useEffect(() => {
-    held.current = { runId: null, lines: [] };
+    held.current = { runId: null, lines: [], trimmed: false };
     loaded.current = false;
     pinned.current = true;
+    started.current = 0;
+    applied.current = 0;
+    inFlight.current = 0;
     setDetail(null);
     setFeed([]);
+    setTrimmed(false);
     setError(null);
     setErrors({});
     return () => {
-      requests.current++;
+      epoch.current++;
     };
   }, [id]);
   useEffect(() => {
@@ -185,8 +219,17 @@ export function ItemDetail() {
   }, [load]);
 
   const run = detail?.run ?? null;
-  const polling = detail !== null && ((run !== null && isActiveRun(run.status)) || (detail.item.state === "ready" && detail.item.buildQueuedAt !== null));
-  usePolling(() => void load(), POLL_MS, polling);
+  const isHeld = run?.status === "held";
+  const polling =
+    detail !== null && ((run !== null && (isActiveRun(run.status) || isHeld)) || (detail.item.state === "ready" && detail.item.buildQueuedAt !== null));
+  // A tick waits for a request still on its way, so a slow server is not asked again before it has answered.
+  usePolling(
+    () => {
+      if (inFlight.current === 0) void load();
+    },
+    isHeld ? HELD_POLL_MS : POLL_MS,
+    polling,
+  );
 
   // Keep the newest line in view, but only for someone who was already looking at the bottom.
   useLayoutEffect(() => {
@@ -215,7 +258,7 @@ export function ItemDetail() {
   function raiseBudget(current: Run) {
     const usd = Number(budget);
     if (budget.trim() === "" || !Number.isFinite(usd) || usd <= current.spentUsd) {
-      setErrors((e) => ({ ...e, budget: `Enter an amount above the ${formatCost(current.spentUsd)} spent so far.` }));
+      setErrors((e) => ({ ...e, budget: `Enter an amount above the ${formatUsd(current.spentUsd)} spent so far.` }));
       return;
     }
     void steer("budget", "budget", { usd }).then((ok) => ok && setBudget(""));
@@ -231,7 +274,11 @@ export function ItemDetail() {
   const askingBudget = run?.status === "needs_you" && run.questionKind === "budget";
   const bannerHasStop = stuck || askingBudget;
   const canStart = item.state === "ready" && item.buildQueuedAt === null && !active;
-  const canRetry = run !== null && (run.status === "failed" || run.status === "stopped");
+  // What the server will take (retryBuild): a failed or stopped item, one paused on its budget, or an item
+  // whose PR the server checks was closed unmerged. A ready item is already queued; a dropped one is done.
+  const prOpen = item.state === "pr_open";
+  const canRetry = run !== null && (item.state === "failed" || item.state === "stopped" || prOpen || (run.status === "needs_you" && run.questionKind === "budget"));
+  const nudgeable = active && !(run.status === "queued" && run.startedAt === null);
   const stopButton = (
     <Button color="red" variant="light" loading={busy === "stop"} onClick={() => void steer("stop", "stop")}>
       Stop
@@ -291,7 +338,7 @@ export function ItemDetail() {
               </>
             ) : (
               <>
-                <Textarea label="Your answer" rows={3} resize="vertical"value={answer} onChange={(e) => setAnswer(e.currentTarget.value)} />
+                <Textarea label="Your answer" rows={3} resize="vertical" value={answer} onChange={(e) => setAnswer(e.currentTarget.value)} />
                 <Group>
                   <Button
                     loading={busy === "answer"}
@@ -344,6 +391,11 @@ export function ItemDetail() {
               }}
               style={{ maxHeight: 360, overflowY: "auto" }}
             >
+              {trimmed && (
+                <Text size="xs" c="dimmed">
+                  Older lines hidden
+                </Text>
+              )}
               <List aria-label="Feed" listStyleType="none" spacing={2} withPadding={false}>
                 {feed.map((line) => (
                   <List.Item key={line.id}>
@@ -361,9 +413,9 @@ export function ItemDetail() {
         </>
       )}
 
-      {active && (
+      {nudgeable && (
         <Stack gap="xs">
-          <Textarea label="Nudge" rows={3} resize="vertical"value={nudge} onChange={(e) => setNudge(e.currentTarget.value)} error={errors.nudge} />
+          <Textarea label="Nudge" rows={3} resize="vertical" value={nudge} onChange={(e) => setNudge(e.currentTarget.value)} error={errors.nudge} />
           <Group>
             <Button
               variant="default"
@@ -394,6 +446,11 @@ export function ItemDetail() {
                 >
                   Retry
                 </Button>
+                {prOpen && (
+                  <Text size="sm" c="dimmed">
+                    Close the PR first, then retry
+                  </Text>
+                )}
               </>
             )}
             {active && !bannerHasStop && stopButton}

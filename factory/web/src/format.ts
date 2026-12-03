@@ -18,6 +18,8 @@ export function attentionReason(attention: "check_failed" | "parked"): string {
 }
 
 export const formatCost = (usd: number) => `$${usd.toFixed(4)}`;
+/** A whole-cents amount, for money the user types or reads as a budget. */
+export const formatUsd = (usd: number) => `$${usd.toFixed(2)}`;
 
 /** "20 s", "14 min", "1 h 5 min" (whole hours: "2 h"). Rounds down; a negative span counts as zero. */
 export function formatDuration(ms: number): string {

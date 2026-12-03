@@ -89,6 +89,7 @@ export type RunSummary = {
   spentUsd: number;
   prUrl: string | null;
   draft: boolean;
+  outcome: string | null;
   stuck: boolean;
   needsYou: boolean;
 };

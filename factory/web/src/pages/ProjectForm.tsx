@@ -146,6 +146,11 @@ export function ProjectForm() {
 
   async function submit(event: FormEvent) {
     event.preventDefault();
+    // The server checks the upper limit; an empty or non-positive budget is caught here rather than quietly dropped.
+    if (!(Number(values.buildBudget) > 0) || values.buildBudget.trim() === "") {
+      setError("Enter a build budget above $0.");
+      return;
+    }
     setSaving(true);
     setError(null);
     try {

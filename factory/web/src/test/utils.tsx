@@ -111,6 +111,7 @@ export function runSummary(over: Partial<RunSummary> = {}): RunSummary {
     spentUsd: 1.5,
     prUrl: null,
     draft: false,
+    outcome: null,
     stuck: false,
     needsYou: false,
     ...over,

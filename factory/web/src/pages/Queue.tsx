@@ -13,12 +13,15 @@ const OUTCOME: Partial<Record<RunSummary["status"], string>> = { pr_open: "PR op
 /** The run's line under the state: where it is and for how long, or how it ended. Durations are as of `now`. */
 function RunLine({ run, now }: { run: RunSummary; now: number }) {
   if (run.status === "queued") return <Text size="xs" c="dimmed">Queued</Text>;
-  if (run.startedAt === null) return null;
-  const outcome = OUTCOME[run.status];
-  if (outcome) {
-    const took = run.endedAt === null ? "" : ` · took ${formatDuration(run.endedAt - run.startedAt)} · ${formatCost(run.spentUsd)}`;
+  const word = OUTCOME[run.status];
+  if (word) {
+    // A finished run says how it ended; the PR's own line is enough for an opened PR.
+    const outcome = run.status === "pr_open" ? word : run.outcome || word;
+    const took =
+      run.startedAt === null || run.endedAt === null ? "" : ` · took ${formatDuration(run.endedAt - run.startedAt)} · ${formatCost(run.spentUsd)}`;
     return <Text size="xs" c="dimmed">{`${outcome}${took}`}</Text>;
   }
+  if (run.startedAt === null) return null;
   const active = formatDuration(now - (run.lastActivityAt ?? run.startedAt));
   return <Text size="xs" c="dimmed">{`${STAGE_LABEL[run.stage]} · ${formatDuration(now - run.startedAt)} · active ${active} ago`}</Text>;
 }

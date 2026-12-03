@@ -77,6 +77,18 @@ describe("ProjectForm", () => {
     expect(body.settings).toMatchObject({ trace: true, buildBudgetUsd: 8, registries: ["npm", "pypi", "go"] });
   });
 
+  it.each(["", "abc", "0", "-2"])("a build budget of %j is a validation error, not a silent default", async (typed) => {
+    const fetchMock = stubFetch({});
+    renderRoute(<ProjectForm />, "/projects/new");
+    const user = userEvent.setup();
+    const budget = screen.getByLabelText("Build budget per attempt (USD)");
+    await user.clear(budget);
+    if (typed) await user.type(budget, typed);
+    await user.click(screen.getByRole("button", { name: "Create project" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Enter a build budget above $0.");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("a new project's build budget defaults to 5 and is not stored unless changed", async () => {
     const fetchMock = stubFetch({ "POST /api/projects": { status: 400, body: { error: "stop here" } } });
     renderRoute(<ProjectForm />, "/projects/new");

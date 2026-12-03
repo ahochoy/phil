@@ -83,7 +83,9 @@ describe("Queue", () => {
               ...item({ id: "i3", title: "Opened a PR", state: "pr_open" }),
               run: runSummary({ status: "pr_open", stage: "pr", endedAt: started + 9 * 60_000, spentUsd: 0.42, prUrl: "https://github.com/acme/app/pull/3" }),
             },
-            { ...item({ id: "i4", title: "Fell over", state: "failed" }), run: runSummary({ status: "failed", endedAt: started + 3 * 60_000, spentUsd: 0.1 }) },
+            { ...item({ id: "i4", title: "Fell over", state: "failed" }), run: runSummary({ status: "failed", endedAt: started + 3 * 60_000, spentUsd: 0.1, outcome: "The agent produced no changes." }) },
+            { ...item({ id: "i6", title: "Waits its turn", state: "ready" }), run: runSummary({ status: "queued", startedAt: null, lastActivityAt: null }) },
+            { ...item({ id: "i7", title: "Paused project", state: "building" }), run: runSummary({ status: "held", startedAt: null, lastActivityAt: null }) },
             { ...item({ id: "i5", title: "Never built", state: "checking" }), run: null },
           ],
         },
@@ -107,8 +109,10 @@ describe("Queue", () => {
     expect(within(opened).queryByText("Needs you")).not.toBeInTheDocument();
 
     const failed = screen.getByText("Fell over").closest("tr")!;
-    expect(failed).toHaveTextContent("Failed");
-    expect(failed).toHaveTextContent("took 3 min · $0.1000");
+    expect(failed).toHaveTextContent("The agent produced no changes. · took 3 min · $0.1000");
+
+    expect(screen.getByText("Waits its turn").closest("tr")).toHaveTextContent("Queued");
+    expect(screen.getByText("Paused project").closest("tr")).toHaveTextContent("Held");
 
     const never = screen.getByText("Never built").closest("tr")!;
     expect(never).not.toHaveTextContent("took");
