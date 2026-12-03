@@ -25,8 +25,11 @@ import { type SqlDb, d1Sql } from "../src/db/sql";
 import type { Env } from "../src/env";
 import { JudgeError, type MentionIntent, type Readiness, type Triage } from "../src/judge/judge";
 import { COALESCE_MS, type ProjectAgent, adapterFor } from "../src/project-agent";
+import { SWEEP_COMMAND } from "../src/run/commands";
 import type { PrClient } from "../src/run/github-pr";
+import { RunAgent } from "../src/run/run-agent";
 import type { PlanningOptions, Ticket, TicketAdapter, TicketEvent } from "../src/tickets/types";
+import { FakeSandbox } from "./support/fake-sandbox";
 
 const db = d1Sql(env.DB);
 
@@ -144,42 +147,52 @@ function fakeJudge() {
 // ones would, at once: start runs the run, answer, raiseBudget and release queue it, stop ends it.
 function fakeRunAgents() {
   const calls: { runId: string; call: string; args: unknown[] }[] = [];
-  // Starts that fail (the run agent can't be reached), counted down.
-  const faults = { start: 0 };
+  // Calls that fail as if the run agent couldn't be reached, counted down per call.
+  const faults = { start: 0, stop: 0, nudge: 0, answer: 0 };
+  const unreachable = (call: keyof typeof faults) => {
+    if (faults[call] > 0) {
+      faults[call]--;
+      throw new Error("Network connection lost.");
+    }
+  };
   const stub = (runId: string): RunAgentStub => {
     const record = (call: string, ...args: unknown[]) => calls.push({ runId, call, args });
     const run = async () => (await getRun(db, runId)) as Run;
     return {
       async start(id: string) {
         record("start", id);
-        if (faults.start > 0) {
-          faults.start--;
-          throw new Error("Network connection lost.");
-        }
+        unreachable("start");
         await updateRun(db, id, { status: "running", startedAt: (await run()).startedAt ?? Date.now() });
         await setItem(db, (await run()).itemId, { state: "building" });
       },
       async answer(text: string) {
         record("answer", text);
+        unreachable("answer");
         const r = await run();
-        if (r.status !== "needs_you" || r.questionKind !== "ask") throw new Error("This run isn't waiting for an answer");
+        if (r.status !== "needs_you" || r.questionKind !== "ask") return { ok: false, refused: "This run isn't waiting for an answer" };
         await updateRun(db, runId, { status: "queued", question: null, questionKind: null });
+        return { ok: true };
       },
       async nudge(text: string, from: "user" | "ticket") {
         record("nudge", text, from);
+        unreachable("nudge");
+        return { ok: true };
       },
       async stop(reason: string) {
         record("stop", reason);
+        unreachable("stop");
         await updateRun(db, runId, { status: "stopped" });
       },
       async raiseBudget(usd: number) {
         record("raiseBudget", usd);
         const r = await run();
-        if (r.status !== "needs_you" || r.questionKind !== "budget") throw new Error("This run isn't waiting on its budget");
+        if (r.status !== "needs_you" || r.questionKind !== "budget") return { ok: false, refused: "This run isn't waiting on its budget" };
         await updateRun(db, runId, { status: "queued", budgetUsd: usd, question: null, questionKind: null });
+        return { ok: true };
       },
       async hold() {
         record("hold");
+        return { ok: true };
       },
       async release() {
         record("release");
@@ -228,9 +241,16 @@ async function setup(kind: "github" | "linear" = "github") {
   const { judge, calls, script } = fakeJudge();
   const clock = { t: Date.now() };
   // Faults injected into the agent's database writes.
-  const faults = { intakeErrorWrite: false };
+  const faults = { intakeErrorWrite: false, projectRead: 0 };
   const agentDb: SqlDb = {
     ...db,
+    async first<T>(sql: string, params: unknown[]) {
+      if (faults.projectRead > 0 && sql.startsWith("SELECT * FROM projects")) {
+        faults.projectRead--;
+        throw new Error("D1 unavailable");
+      }
+      return db.first<T>(sql, params);
+    },
     async run(sql: string, params: unknown[]) {
       // appendEvent's params are [id, itemId, at, kind, detail].
       if (faults.intakeErrorWrite && sql.startsWith("INSERT INTO item_events") && params[3] === "intake_error") {
@@ -1107,7 +1127,7 @@ describe("ProjectAgent: the build slot", { timeout: 30_000 }, () => {
     await t.send(t.mention(a.externalId, "@phil recheck, the scope grew"));
 
     expect(t.runs.of("nudge").map((c) => c.args)).toEqual([
-      ["The ticket was edited. Title: Gift wrap\n\nAlso on the cart page.", "ticket"],
+      ["Ticket edited. New title: Gift wrap\n\nAlso on the cart page.", "ticket"],
       ["Use the existing button style.", "ticket"],
       ["@phil recheck, the scope grew", "ticket"],
     ]);
@@ -1115,9 +1135,16 @@ describe("ProjectAgent: the build slot", { timeout: 30_000 }, () => {
     expect(await t.item(a.externalId)).toMatchObject({ state: "building", pendingSince: null });
     expect(await t.alarmAt()).toBeNull();
 
-    // Ticket text is untrusted: a long comment is cut short.
+    // Ticket text is untrusted: a long comment is cut short; a long description is cut with a marker.
     await t.send(t.comment(a.externalId, "x".repeat(2000)));
     expect((t.runs.of("nudge").at(-1)?.args[0] as string).length).toBe(500);
+    t.adapter.ticket(a.externalId, { body: "y".repeat(2000) });
+    await t.send(t.event("edited", a.externalId));
+    expect(t.runs.of("nudge").at(-1)?.args[0]).toBe(`Ticket edited. New title: Gift wrap\n\n${"y".repeat(450)}\n[description truncated]`);
+    // A comment with no text sends nothing.
+    const count = t.runs.of("nudge").length;
+    await t.send(t.comment(a.externalId, ""));
+    expect(t.runs.of("nudge")).toHaveLength(count);
   });
 
   test("retry after pushed branch uses phil/hha-1-2 and carries the note", async () => {
@@ -1238,22 +1265,157 @@ describe("ProjectAgent: the build slot", { timeout: 30_000 }, () => {
     expect(await t.runsOf(b.id)).toEqual([]);
   });
 
-  test("a run agent that can't be reached leaves its run queued; the next pump starts it", async () => {
+  test("a start that fails stops the pump there and retries it from the alarm, with backoff", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const a = await t.existing("ready", { buildQueuedAt: t.clock.t - 2 });
+    const b = await t.existing("ready", { buildQueuedAt: t.clock.t - 1 });
+    t.runs.faults.start = 2;
+
+    await t.stub.pumpBuilds(pid);
+    const [run] = await t.runsOf(a.id);
+    expect(run.status).toBe("queued");
+    // One failure: no more items are turned into runs this pump.
+    expect(await t.runsOf(b.id)).toEqual([]);
+    expect((await t.item(b.externalId))?.state).toBe("ready");
+    expect(await t.alarmAt()).toBe(t.clock.t + 60_000);
+
+    // The retry fails too: the next one waits twice as long.
+    t.advance(60_000);
+    await t.alarm();
+    expect(await t.alarmAt()).toBe(t.clock.t + 120_000);
+    expect(await t.runsOf(b.id)).toEqual([]);
+
+    // Then it goes through: the same run starts, not a new one, and nothing is left scheduled.
+    t.advance(120_000);
+    await t.alarm();
+    expect(t.runs.of("start").map((c) => c.runId)).toEqual([run.id, run.id, run.id]);
+    expect(await t.runsOf(a.id)).toHaveLength(1);
+    expect((await getRun(db, run.id))?.status).toBe("running");
+    expect(await t.runsOf(b.id)).toEqual([]);
+    expect(await t.alarmAt()).toBeNull();
+  });
+
+  test("a refusal is a 409, an unreachable run agent a 502; a failed pump after an answer doesn't fail it", async () => {
     const t = await setup();
     const pid = t.project.id;
     const a = await t.existing("ready");
-    t.runs.faults.start = 1;
-
-    expect(await t.stub.requestBuild(pid, a.id)).toEqual({ ok: true });
+    await t.stub.requestBuild(pid, a.id);
     const [run] = await t.runsOf(a.id);
-    expect(run.status).toBe("queued");
-    expect((await t.item(a.externalId))?.state).toBe("building");
 
-    // The chain carries on, and the next pump starts the queued run rather than a new one.
-    await t.stub.runFinished(pid);
-    expect(t.runs.of("start").map((c) => c.runId)).toEqual([run.id, run.id]);
-    expect(await t.runsOf(a.id)).toHaveLength(1);
-    expect((await getRun(db, run.id))?.status).toBe("running");
+    expect(await t.stub.answerRun(pid, a.id, "x")).toEqual({ ok: false, status: 409, error: "This run isn't waiting for an answer" });
+    t.runs.faults.answer = 1;
+    expect(await t.stub.answerRun(pid, a.id, "x")).toMatchObject({ ok: false, status: 502 });
+
+    await updateRun(db, run.id, { status: "needs_you", question: "Which page?", questionKind: "ask" });
+    t.faults.projectRead = 1;
+    expect(await t.stub.answerRun(pid, a.id, "The cart page")).toEqual({ ok: true });
+    expect((await getRun(db, run.id))?.status).toBe("queued");
+  });
+
+  test("a retry note that can't be delivered is delivered on a later pump", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const item = await t.existing("failed");
+    const first = await createRun(db, item, { attempt: 1, budgetUsd: 5, branch: "phil/x" });
+    await updateRun(db, first.id, { status: "failed" });
+    t.runs.faults.nudge = 1;
+
+    expect(await t.stub.retryBuild(pid, item.id, "Use the cart page")).toEqual({ ok: true });
+    const [, second] = await t.runsOf(item.id);
+    expect(t.runs.of("nudge")).toHaveLength(1);
+
+    await t.stub.pumpBuilds(pid);
+    await t.stub.pumpBuilds(pid);
+    expect(t.runs.of("nudge").map((c) => [c.runId, c.args])).toEqual([
+      [second.id, ["Use the cart page", "user"]],
+      [second.id, ["Use the cart page", "user"]],
+    ]);
+  });
+
+  test("ticket closed when the stop can't reach the run: stopped in the database, item dropped, stop retried", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const a = await t.existing("ready");
+    const b = await t.existing("ready");
+    await t.stub.requestBuild(pid, a.id);
+    await t.stub.requestBuild(pid, b.id);
+    const [runA] = await t.runsOf(a.id);
+    t.runs.faults.stop = 1;
+
+    await t.send(t.event("closed", a.externalId));
+
+    // Fail closed: the run is ended where the agent will see it (it pushes and opens nothing after this).
+    expect(await getRun(db, runA.id)).toMatchObject({ status: "stopped", outcome: "Ticket closed" });
+    expect((await t.item(a.externalId))?.state).toBe("dropped");
+    expect(await t.alarmAt()).toBe(t.clock.t + 60_000);
+
+    // The next pump stops it for real, and with the slot free B starts.
+    t.advance(60_000);
+    await t.alarm();
+    expect(t.runs.of("stop").map((c) => [c.runId, c.args])).toEqual([
+      [runA.id, ["closed"]],
+      [runA.id, ["closed"]],
+    ]);
+    expect((await t.runsOf(b.id))[0]?.status).toBe("running");
+    expect((await t.item(a.externalId))?.state).toBe("dropped");
+  });
+
+  test("a queued run whose item was dropped is ended, not started", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const resumable = await t.existing("dropped");
+    const run = await createRun(db, resumable, { attempt: 1, budgetUsd: 5, branch: "phil/x" });
+    await updateRun(db, run.id, { status: "queued", startedAt: t.clock.t });
+    const never = await t.existing("dropped");
+    const unstarted = await createRun(db, never, { attempt: 1, budgetUsd: 5, branch: "phil/y" });
+
+    await t.stub.pumpBuilds(pid);
+
+    expect(t.runs.of("start")).toEqual([]);
+    expect(t.runs.of("stop")).toEqual([{ runId: run.id, call: "stop", args: ["dropped"] }]);
+    expect(await getRun(db, unstarted.id)).toMatchObject({ status: "stopped", outcome: "The item was dropped" });
+    expect((await t.item(never.externalId))?.state).toBe("dropped");
+  });
+});
+
+describe("ProjectAgent with the real RunAgent", { timeout: 30_000 }, () => {
+  test("ready → start → ticket closed → finish → runFinished → the next item starts", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const sandbox = new FakeSandbox();
+    sandbox.script(SWEEP_COMMAND, {});
+    // Far ahead, so the run agents' alarms don't fire on their own; the test runs them.
+    const FUTURE = Date.now() + 365 * 24 * 3600_000;
+    RunAgent.testDefaults = { sandbox: () => sandbox, now: () => FUTURE };
+    try {
+      await runInDurableObject(t.stub, (agent: ProjectAgent) => {
+        agent.hooks = { ...agent.hooks, runAgent: undefined };
+      });
+      const a = await t.existing("ready");
+      const b = await t.existing("ready");
+      await t.stub.requestBuild(pid, a.id);
+      await t.stub.requestBuild(pid, b.id);
+      const [runA] = await t.runsOf(a.id);
+      expect(runA.status).toBe("running");
+      expect(await t.runsOf(b.id)).toEqual([]);
+
+      await t.send(t.event("closed", a.externalId));
+      expect((await t.item(a.externalId))?.state).toBe("dropped");
+
+      // A's agent finishes up: the run ends stopped, its sandbox goes, and it tells the project.
+      expect(await runDurableObjectAlarm(env.RUN_AGENT.getByName(runA.id))).toBe(true);
+      expect(await getRun(db, runA.id)).toMatchObject({ status: "stopped", outcome: "Ticket closed" });
+      expect((await t.item(a.externalId))?.state).toBe("dropped");
+      expect(sandbox.destroyed).toBe(true);
+      expect(sandbox.execs.some((e) => e.command.includes("git push"))).toBe(false);
+
+      const [runB] = await t.runsOf(b.id);
+      expect(runB).toMatchObject({ status: "running", attempt: 1 });
+      expect((await t.item(b.externalId))?.state).toBe("building");
+    } finally {
+      RunAgent.testDefaults = undefined;
+    }
   });
 });
 

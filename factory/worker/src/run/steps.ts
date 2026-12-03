@@ -48,6 +48,8 @@
 //   commitSha, pushTarget, pushed, pushBranch, pushSha, pr   the pr step's progress
 //   pausing, pauseFed, resumeRequested  a pause's progress; started again before it was applied (run-agent.ts)
 //   holdsSlot                         the run holds the project's build slot (run-agent.ts)
+//   starting, startFed                a start not yet fully written; its feed line went (run-agent.ts)
+//   stopKill                          stopped: finishing up kills the agent first (run-agent.ts)
 //   ending, prCommented, prFeed       the ending's progress (run-agent.ts)
 import {
   type Item,
@@ -57,6 +59,7 @@ import {
   type RunStage,
   appendEvent,
   appendRunEvent,
+  getItem,
   getRun,
   listEvents,
   updateRun,
@@ -100,7 +103,7 @@ export type Pause = { status: "needs_you" | "held"; kind: "ask" | "budget" | nul
  */
 export type Relaunch = { round: number; fresh: boolean };
 
-type RoundBrief = { notes: string[]; feedback: string | null };
+type RoundBrief = { notes: Note[]; feedback: string | null };
 
 /** What a step needs from the run agent. */
 export type RunHost = {
@@ -117,6 +120,8 @@ export type RunHost = {
   end(ctx: StepCtx, status: "failed" | "pr_open", outcome: string): Promise<void>;
   /** Pauses the run (not an ending): it gives up the project's slot and waits; its sandbox sleeps. */
   pause(p: Pause): Promise<void>;
+  /** Ends the run stopped, leaving the item alone: it must not go on (see stillWanted). */
+  abandon(outcome: string): Promise<void>;
 };
 
 /** The question a refused budget asks. */
@@ -497,6 +502,7 @@ async function pr(h: RunHost, ctx: StepCtx): Promise<void> {
       strong,
     });
     const base = await h.github.defaultBranch(project.repo);
+    if (!(await stillWanted(h, ctx))) return;
     // Stopped during the lookups: no PR. From this check to the request nothing is awaited.
     if (ended(h)) return;
     const opened = await h.github.openPullRequest(project.repo, {
@@ -537,6 +543,7 @@ async function commitAndPush(h: RunHost, ctx: StepCtx, message: string): Promise
   }
 
   const branch = await pushTarget(h, ctx);
+  if (!(await stillWanted(h, ctx))) return;
   // The outbound handler allows a push only while pushBranch is set, and only one creating that branch
   // at pushSha. A stop revokes both; once stopped, they're never set again.
   if (ended(h)) return;
@@ -592,6 +599,23 @@ async function stopAgent(h: RunHost, run: Run, sandbox: SandboxClient): Promise<
     await feed(h, run, "error", `Leftover processes: ${tail(`${sweep.stdout} ${sweep.stderr}`.trim(), STDERR_CHARS)}`);
     throw new RunFailure("Couldn't stop the agent's processes");
   }
+}
+
+/**
+ * Read fresh before the push and before the PR: whether the run may still go on. Its stop can be lost
+ * (the project couldn't reach the agent), so the database is the backstop: a run the project stopped
+ * there, or whose item was dropped (ticket closed or unlabelled) or is no longer building, is abandoned.
+ */
+async function stillWanted(h: RunHost, { run, item }: StepCtx): Promise<boolean> {
+  const fresh = await getRun(h.db, run.id);
+  if (fresh && (fresh.status === "stopped" || fresh.status === "failed")) {
+    await h.abandon(fresh.outcome ?? "Stopped");
+    return false;
+  }
+  const current = await getItem(h.db, item.id);
+  if (current?.state === "building") return true;
+  await h.abandon(current?.state === "dropped" ? "Ticket closed or its phil label removed" : "The item is no longer being built");
+  return false;
 }
 
 /** A path from the agent's tree for an outcome: relative to it, printable ASCII only, capped. */
@@ -716,10 +740,10 @@ function roundBrief(h: RunHost, relaunch: Relaunch | undefined): RoundBrief {
     h.kv.put("nudgeFeed", true);
   }
   const all = notes(h);
-  const shown = (ns: Note[]) => ns.map((n) => (n.from === "ticket" ? `(from the ticket) ${n.text}` : n.text));
-  const unseen = shown(all.slice(h.kv.get<number>("notesDelivered") ?? 0));
+  // Who said what stays with each note: piPrompt keeps the ticket's apart, as untrusted data.
+  const unseen = all.slice(h.kv.get<number>("notesDelivered") ?? 0);
   let brief: RoundBrief;
-  if (relaunch?.fresh) brief = { notes: shown(all), feedback: null };
+  if (relaunch?.fresh) brief = { notes: all, feedback: null };
   else if (relaunch) {
     const before = h.kv.get<RoundBrief>("roundBrief") ?? { notes: [], feedback: null };
     brief = { notes: [...before.notes, ...unseen], feedback: before.feedback };

@@ -72,6 +72,9 @@ import type { Ticket, TicketAdapter, TicketEvent } from "./tickets/types";
 
 /** How long after the last waking event the alarm waits before running an item. */
 export const COALESCE_MS = 120_000;
+// A failed build pump is retried from the alarm after this, doubling each time in a row, up to the max.
+const PUMP_RETRY_MS = 60_000;
+const PUMP_RETRY_MAX_MS = 30 * 60_000;
 const PHIL_LABEL = "phil";
 const ACTIVE_STATES: ReadonlySet<Item["state"]> = new Set(["triaging", "checking", "waiting"]);
 const ERROR_CHARS = 500;
@@ -185,38 +188,47 @@ export class ProjectAgent extends DurableObject<Env> {
    * rescanned and filled if free.
    */
   runFinished(projectId: string): Promise<void> {
-    return this.serial(() => builds.pumpBuilds(this.builds(), projectId));
+    return this.onBuilds(projectId, (d) => builds.pumpBuilds(d, projectId));
   }
 
   /** Fills the build slot if it is free. */
   pumpBuilds(projectId: string): Promise<void> {
-    return this.serial(() => builds.pumpBuilds(this.builds(), projectId));
+    return this.onBuilds(projectId, (d) => builds.pumpBuilds(d, projectId));
   }
 
   /** Start build: queues a ready item and fills the slot. */
   requestBuild(projectId: string, itemId: string): Promise<builds.BuildResult> {
-    return this.serial(() => builds.requestBuild(this.builds(), projectId, itemId));
+    return this.onBuilds(projectId, (d) => builds.requestBuild(d, projectId, itemId));
   }
 
   /** Retry: a new attempt of a failed, stopped or budget-paused build, or of a closed PR. */
   retryBuild(projectId: string, itemId: string, note: string | null): Promise<builds.BuildResult> {
-    return this.serial(() => builds.retryBuild(this.builds(), projectId, itemId, note));
+    return this.onBuilds(projectId, (d) => builds.retryBuild(d, projectId, itemId, note));
   }
 
   answerRun(projectId: string, itemId: string, text: string): Promise<builds.BuildResult> {
-    return this.serial(() => builds.answerRun(this.builds(), projectId, itemId, text));
+    return this.onBuilds(projectId, (d) => builds.answerRun(d, projectId, itemId, text));
   }
 
   nudgeRun(projectId: string, itemId: string, text: string): Promise<builds.BuildResult> {
-    return this.serial(() => builds.nudgeRun(this.builds(), projectId, itemId, text));
+    return this.onBuilds(projectId, (d) => builds.nudgeRun(d, projectId, itemId, text));
   }
 
   stopRun(projectId: string, itemId: string): Promise<builds.BuildResult> {
-    return this.serial(() => builds.stopRun(this.builds(), projectId, itemId));
+    return this.onBuilds(projectId, (d) => builds.stopRun(d, projectId, itemId));
   }
 
   raiseRunBudget(projectId: string, itemId: string, usd: number): Promise<builds.BuildResult> {
-    return this.serial(() => builds.raiseRunBudget(this.builds(), projectId, itemId, usd));
+    return this.onBuilds(projectId, (d) => builds.raiseRunBudget(d, projectId, itemId, usd));
+  }
+
+  // A build call on the serial chain. The project is recorded first: the alarm that retries a failed
+  // pump finds it through storage.
+  private onBuilds<T>(projectId: string, fn: (d: builds.BuildDeps) => Promise<T>): Promise<T> {
+    return this.serial(async () => {
+      await this.ctx.storage.put("projectId", projectId);
+      return fn(this.builds());
+    });
   }
 
   /** Runs every item whose wait has passed, then arms the alarm for the next one. */
@@ -282,7 +294,34 @@ export class ProjectAgent extends DurableObject<Env> {
       runAgent: this.hooks.runAgent ?? ((runId) => this.env.RUN_AGENT.getByName(runId)),
       github: () => this.hooks.github ?? githubPrClient(this.env),
       storage: this.ctx.storage,
+      retryLater: () => this.retryPumpLater(),
+      settled: () => this.pumpSettled(),
     };
+  }
+
+  // Something in a pump failed (a start, a stop, a note): pump again from the alarm, PUMP_RETRY_MS
+  // later, doubling each time in a row up to PUMP_RETRY_MAX_MS. A retry already due later is kept.
+  private async retryPumpLater(): Promise<void> {
+    const storage = this.ctx.storage;
+    const now = this.now();
+    const at = await storage.get<number>("pumpRetryAt");
+    if (at !== undefined && at > now) return;
+    const retries = (await storage.get<number>("pumpRetries")) ?? 0;
+    await storage.put("pumpRetries", retries + 1);
+    await storage.put("pumpRetryAt", now + Math.min(PUMP_RETRY_MS * 2 ** retries, PUMP_RETRY_MAX_MS));
+    await this.armAlarm();
+  }
+
+  private async pumpSettled(): Promise<void> {
+    const storage = this.ctx.storage;
+    if ((await storage.get<number>("pumpRetryAt")) === undefined && (await storage.get<number>("pumpRetries")) === undefined) return;
+    await storage.delete(["pumpRetryAt", "pumpRetries"]);
+    await this.armAlarm();
+  }
+
+  private async armAlarm(): Promise<void> {
+    const projectId = await this.ctx.storage.get<string>("projectId");
+    if (projectId) await this.scheduleNext(projectId);
   }
 
   // Linear knows the app user; GitHub comment authors are numeric user IDs and only the bot slug is
@@ -345,7 +384,10 @@ export class ProjectAgent extends DurableObject<Env> {
       case "commented":
       case "edited":
         if (item && ACTIVE_STATES.has(item.state)) await this.wake(item, paused);
-        else if (item?.state === "building") await builds.nudgeFromTicket(this.builds(), item, await this.ticketNews(project, item, event));
+        else if (item?.state === "building") {
+          const news = await this.ticketNews(project, item, event);
+          if (news !== null) await builds.nudgeFromTicket(this.builds(), item, news);
+        }
         break;
       case "mention":
         // While paused a mention is only logged: no model call, no reply.
@@ -390,16 +432,17 @@ export class ProjectAgent extends DurableObject<Env> {
     await this.drop(item, "unlabeled");
   }
 
-  // What a building item's run hears of a ticket comment (its text) or edit (the ticket's new title and
-  // description, read again since the event carries neither). builds.ts cuts it short.
-  private async ticketNews(project: Project, item: Item, event: TicketEvent): Promise<string> {
-    if (event.kind === "commented") return event.commentBody ?? "";
+  // What a building item's run hears of a ticket comment (its text, cut short; nothing for an empty
+  // one) or edit (the ticket's new title and the start of its description, read again since the event
+  // carries neither).
+  private async ticketNews(project: Project, item: Item, event: TicketEvent): Promise<string | null> {
+    if (event.kind === "commented") return builds.ticketCommentNudge(event.commentBody);
     try {
       const ticket = await (await this.adapter(project)).getTicket(item.externalId);
-      return `The ticket was edited. Title: ${ticket.title}\n\n${ticket.body}`;
+      return builds.ticketEditNudge(ticket.title, ticket.body);
     } catch (err) {
       console.error("build.ticket_read_failed", { itemId: item.id, error: errorMessage(err) });
-      return "The ticket was edited (Phil couldn't read its new text).";
+      return "Ticket edited (Phil couldn't read its new text).";
     }
   }
 
@@ -473,7 +516,11 @@ export class ProjectAgent extends DurableObject<Env> {
       return this.reply(project, item, item.externalId, statusComment(item, await itemAttention(db, item)));
     }
     // A recheck during a build: the comment reaches the run like an edit would. Readiness isn't rerun.
-    if (item.state === "building") return builds.nudgeFromTicket(this.builds(), item, event.commentBody ?? "");
+    if (item.state === "building") {
+      const news = builds.ticketCommentNudge(event.commentBody);
+      if (news !== null) await builds.nudgeFromTicket(this.builds(), item, news);
+      return;
+    }
     if (item.state === "ready") {
       await setItem(db, item.id, { state: "checking" });
       await appendEvent(db, item.id, "recheck_requested", { from: "ready" });
@@ -644,15 +691,19 @@ export class ProjectAgent extends DurableObject<Env> {
       "SELECT MIN(pending_since) AS next FROM items WHERE project_id = ? AND pending_since IS NOT NULL",
       [projectId],
     );
-    if (row?.next == null) {
-      await this.ctx.storage.deleteAlarm();
-      return;
+    // A pump to retry (see retryPumpLater) shares the alarm with intake.
+    const retryAt = await this.ctx.storage.get<number>("pumpRetryAt");
+    let next: number | undefined;
+    if (row?.next != null) {
+      // An item still overdue here is one the alarm couldn't settle (its bookkeeping failed). Try again
+      // after another wait rather than at once, so a broken database can't spin the alarm.
+      const at = row.next + COALESCE_MS;
+      const now = this.now();
+      next = at > now ? at : now + COALESCE_MS;
     }
-    // An item still overdue here is one the alarm couldn't settle (its bookkeeping failed). Try again
-    // after another wait rather than at once, so a broken database can't spin the alarm.
-    const at = row.next + COALESCE_MS;
-    const now = this.now();
-    await this.ctx.storage.setAlarm(at > now ? at : now + COALESCE_MS);
+    if (retryAt !== undefined && (next === undefined || retryAt < next)) next = retryAt;
+    if (next === undefined) await this.ctx.storage.deleteAlarm();
+    else await this.ctx.storage.setAlarm(next);
   }
 
   private async isParked(itemId: string): Promise<boolean> {
@@ -714,9 +765,25 @@ export class ProjectAgent extends DurableObject<Env> {
     const db = this.db;
     const projectId = await this.ctx.storage.get<string>("projectId");
     if (!projectId) return;
+    const retryAt = await this.ctx.storage.get<number>("pumpRetryAt");
+    if (retryAt !== undefined && retryAt <= this.now()) {
+      // A pump that failed earlier: try it again (it sets the next retry, with backoff, or clears it).
+      await this.ctx.storage.delete("pumpRetryAt");
+      try {
+        await builds.pumpBuilds(this.builds(), projectId);
+      } catch (err) {
+        console.error("build.pump_retry_failed", { projectId, error: errorMessage(err) });
+        await this.retryPumpLater();
+      }
+    }
     const project = await getProject(db, projectId);
-    // Paused: pending items keep their pending_since; unpausing reschedules.
-    if (!project || project.status === "paused") return;
+    // Paused: pending items keep their pending_since; unpausing reschedules. A pump retry stays armed
+    // (a paused project's pump still retries its stops).
+    if (!project || project.status === "paused") {
+      const at = await this.ctx.storage.get<number>("pumpRetryAt");
+      if (at !== undefined) await this.ctx.storage.setAlarm(at);
+      return;
+    }
 
     const due = await db.all<{ id: string }>(
       "SELECT id FROM items WHERE project_id = ? AND pending_since IS NOT NULL AND pending_since <= ? ORDER BY pending_since",

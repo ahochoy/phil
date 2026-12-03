@@ -11,11 +11,19 @@ export function idleRunAgents() {
     async start(runId: string) {
       started.push(runId);
     },
-    async answer() {},
-    async nudge() {},
+    async answer() {
+      return { ok: true } as const;
+    },
+    async nudge() {
+      return { ok: true } as const;
+    },
     async stop() {},
-    async raiseBudget() {},
-    async hold() {},
+    async raiseBudget() {
+      return { ok: true } as const;
+    },
+    async hold() {
+      return { ok: true } as const;
+    },
     async release() {},
   });
   return { started, stub };

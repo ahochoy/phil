@@ -9,6 +9,9 @@
 // comment and feed line on a PR, destroys the sandbox (a retry starts from a fresh one), and calls
 // onFinished once so the project can start its next build. Once a run is finishing, no step moves it
 // elsewhere (next() refuses), except a PR that opened meanwhile, which always ends it as pr_open.
+// A stop runs nothing in the sandbox itself: finishing up kills the agent first. A dropped item is
+// never brought back by an ending, and a run whose item was dropped (or that was stopped in the
+// database) is stopped before it pushes or opens a PR (steps.ts re-checks both).
 //
 // Status routing at each alarm: running steps on; failed, stopped and pr_open (set from outside) go
 // straight to finishing up; needs_you, held and queued wait, with no alarm, until start() is called
@@ -31,7 +34,19 @@
 // It also answers what the sandbox's outbound handler needs: the repo, the registries, the current round
 // token and push branch, the budget left, and recording a model call Pi made.
 import { DurableObject } from "cloudflare:workers";
-import { type Item, type Project, type Run, getItem, getProject, getRun, philCommentIds, recordModelCall, registryHosts, setItem, updateRun } from "../db/repo";
+import {
+  type Item,
+  type Project,
+  type Run,
+  getItem,
+  getProject,
+  getRun,
+  philCommentIds,
+  recordModelCall,
+  registryHosts,
+  setItemStateUnlessDropped,
+  updateRun,
+} from "../db/repo";
 import { type SqlDb, d1Sql } from "../db/sql";
 import type { Env } from "../env";
 import * as judgeModule from "../judge/judge";
@@ -40,6 +55,7 @@ import { describeError } from "../model/client";
 import { adapterFor } from "../project-agent";
 import type { TicketAdapter } from "../tickets/types";
 import { SWEEP_COMMAND, killGroup } from "./commands";
+import { ACCEPTED, type RunReply, STOP_OUTCOMES, type StopReason, refused } from "./contract";
 import { type PrClient, githubPrClient } from "./github-pr";
 import type { AgentCallUsage } from "./outbound";
 import { recoverLostSandbox } from "./recovery";
@@ -70,9 +86,6 @@ export type RunOutboundState = {
   budgetLeftUsd: number;
 };
 
-/** Why a run is stopped. "retry": a new attempt replaces it (the item is the new attempt's). */
-export type StopReason = "user" | "closed" | "unlabeled" | "retry";
-
 /** How a run ended, recorded before finish applies it. `item` is the item's state for a stop by the user. */
 type Ending = { status: Run["status"]; outcome: string; endedAt: number; stageTimes?: Run["stageTimes"]; item?: "stopped" };
 
@@ -83,13 +96,8 @@ const MAX_RETRIES = 20;
 const SLOW_RETRY_MS = 3600_000;
 const OUTCOME_CHARS = 500;
 const LOST = "Phil lost track of this run";
+const NOT_STARTED = "This run hasn't started";
 const TERMINAL: ReadonlySet<Run["status"]> = new Set(["failed", "stopped", "pr_open"]);
-export const STOP_OUTCOMES: Record<StopReason, string> = {
-  user: "Stopped by you",
-  closed: "Ticket closed",
-  unlabeled: "Label removed",
-  retry: "Replaced by a new attempt",
-};
 const SWEEP_TIMEOUT_S = 60;
 
 /** The run's stage times with its current stage closed at `at` (if it is open). */
@@ -111,8 +119,14 @@ function prEnding(pr: { number: number }, endedAt: number): Ending {
 }
 
 export class RunAgent extends DurableObject<Env> {
+  /**
+   * Test seam: the hooks every RunAgent made from now on starts with, for tests where the project
+   * creates the runs (so no test holds a run's stub before it starts). Production leaves it unset.
+   */
+  static testDefaults: RunHooks | undefined;
+
   // Test seams.
-  hooks: RunHooks = {};
+  hooks: RunHooks = { ...RunAgent.testDefaults };
 
   private get db(): SqlDb {
     return this.hooks.db ?? d1Sql(this.env.DB);
@@ -130,73 +144,100 @@ export class RunAgent extends DurableObject<Env> {
    * Starts the run: marks it running (and its item building) and schedules the first step now. Called
    * again on a queued run (answered, budget raised, released), it resumes at the step that paused. A
    * running run is left as it is.
+   *
+   * The alarm is armed before anything is written (kv `starting` says a start is due): if a write
+   * fails, or the call is lost, the alarm completes the start, so a run can't hold the slot with
+   * nothing scheduled.
    */
   async start(runId: string): Promise<void> {
-    if (this.kv.get<Step>("step") !== undefined) {
+    if (this.kv.get<Step>("step") === undefined) {
+      this.kv.put("runId", runId);
+      this.kv.put("notes", [] satisfies Note[]);
+      this.kv.put("starting", "fresh");
+      this.kv.put("step", "setup" satisfies Step);
+    } else {
       if (this.ended()) return;
-      const run = await this.run();
-      if (run.status !== "queued") return;
-      await updateRun(this.db, run.id, { status: "running", question: null, questionKind: null });
-      await setItem(this.db, run.itemId, { state: "building" });
-      this.kv.put("holdsSlot", true);
-      const step = this.kv.get<Step>("step") as Step;
-      // Answered (or released) while the pause was still being applied: applyPause arms the alarm.
-      if (step === "pause") this.kv.put("resumeRequested", true);
-      else await this.next(step);
-      return;
+      if (!this.kv.get<string>("starting")) {
+        const run = await this.run();
+        if (run.status !== "queued") return;
+        this.kv.put("starting", "resume");
+      }
     }
-    this.kv.put("runId", runId);
-    const run = await this.run();
-    const now = this.now();
-    await updateRun(this.db, runId, { status: "running", startedAt: now, stage: "setup", stageTimes: { setup: { start: now } } });
-    await setItem(this.db, run.itemId, { state: "building" });
-    await feed(this.host(), run, "phil", `Stage: ${STAGE_NAMES.setup}`);
-    this.kv.put("notes", [] satisfies Note[]);
     this.kv.put("holdsSlot", true);
-    await this.next("setup");
+    // Answered (or released) while the pause was still being applied: applyPause arms the alarm.
+    if (this.kv.get<Step>("step") === "pause") this.kv.put("resumeRequested", true);
+    else await this.ctx.storage.setAlarm(this.now());
+    await this.applyStart();
+  }
+
+  // The writes of a start (kv `starting`), each safe to repeat: the run running, its item building
+  // (unless dropped meanwhile), and on a first start its first stage and feed line.
+  private async applyStart(): Promise<void> {
+    const how = this.kv.get<"fresh" | "resume">("starting");
+    if (!how) return;
+    const run = await this.run();
+    if (how === "fresh") {
+      const now = this.now();
+      if (run.status === "queued") await updateRun(this.db, run.id, { status: "running", startedAt: now, stage: "setup", stageTimes: { setup: { start: now } } });
+      if (!this.kv.get<boolean>("startFed")) {
+        await feed(this.host(), run, "phil", `Stage: ${STAGE_NAMES.setup}`);
+        this.kv.put("startFed", true);
+      }
+    } else if (run.status === "queued") {
+      await updateRun(this.db, run.id, { status: "running", question: null, questionKind: null });
+    }
+    await setItemStateUnlessDropped(this.db, run.itemId, "building");
+    this.kv.delete("starting");
   }
 
   // ---------- From the user (or the ticket) ----------
+  // A refusal comes back as a reply for the user; an error thrown here is a fault.
 
   /** The answer to the run's question: it joins the notes and the run is queued to resume. */
-  async answer(text: string): Promise<void> {
+  async answer(text: string): Promise<RunReply> {
+    if (!this.started()) return refused(NOT_STARTED);
     const run = await this.run();
-    if (this.ended() || run.status !== "needs_you" || run.questionKind !== "ask") throw new Error("This run isn't waiting for an answer");
+    if (this.ended() || run.status !== "needs_you" || run.questionKind !== "ask") return refused("This run isn't waiting for an answer");
     this.kv.put("notes", [...(this.kv.get<Note[]>("notes") ?? []), { from: "user", text } satisfies Note]);
     await updateRun(this.db, run.id, { status: "queued", question: null, questionKind: null });
     await feed(this.host(), run, "user", `You answered: ${text}`);
+    return ACCEPTED;
   }
 
   /**
    * Direction for the agent: delivered at its next round (never mid-round). A nudge from the ticket
    * (an edit or comment) is marked as such in prompts, where it is untrusted.
    */
-  async nudge(text: string, from: Note["from"]): Promise<void> {
-    this.requireStarted();
-    if (this.ended()) return;
+  async nudge(text: string, from: Note["from"]): Promise<RunReply> {
+    if (!this.started()) return refused(NOT_STARTED);
+    if (this.ended()) return ACCEPTED;
     this.kv.put("nudges", [...(this.kv.get<Note[]>("nudges") ?? []), { from, text } satisfies Note]);
     const run = await this.run();
     await updateRun(this.db, run.id, { nudges: (this.kv.get<Note[]>("nudges") ?? []).map((n) => n.text) });
     await feed(this.host(), run, from, from === "user" ? `Nudge from you: ${text}` : `Ticket updated: ${text}`);
+    return ACCEPTED;
   }
 
   /** Raises the budget of a run paused on it (above what it has spent) and queues it to resume. */
-  async raiseBudget(usd: number): Promise<void> {
+  async raiseBudget(usd: number): Promise<RunReply> {
+    if (!this.started()) return refused(NOT_STARTED);
     const run = await this.run();
-    if (this.ended() || run.status !== "needs_you" || run.questionKind !== "budget") throw new Error("This run isn't waiting on its budget");
-    if (!Number.isFinite(usd) || usd <= run.spentUsd) throw new Error(`The budget must be more than the $${run.spentUsd.toFixed(2)} already spent`);
+    if (this.ended() || run.status !== "needs_you" || run.questionKind !== "budget") return refused("This run isn't waiting on its budget");
+    if (!Number.isFinite(usd) || usd <= run.spentUsd) return refused(`The budget must be more than the $${run.spentUsd.toFixed(2)} already spent`);
     await updateRun(this.db, run.id, { budgetUsd: usd, status: "queued", question: null, questionKind: null });
     await feed(this.host(), run, "user", `Budget raised to $${usd.toFixed(2)}`);
+    return ACCEPTED;
   }
 
   /** The project was paused: a running build holds at its next round boundary. */
-  async hold(): Promise<void> {
-    this.requireStarted();
-    if (this.ended() || this.kv.get<boolean>("hold")) return;
+  async hold(): Promise<RunReply> {
+    if (!this.started()) return refused(NOT_STARTED);
+    if (this.ended() || this.kv.get<boolean>("hold")) return ACCEPTED;
     const run = await this.run();
-    if (run.status !== "running") return;
+    if (run.status !== "running") return ACCEPTED;
     this.kv.put("hold", true);
     await feed(this.host(), run, "phil", "Project paused; holding after this round");
+    return ACCEPTED;
   }
 
   /** The project was resumed: a held run is queued again (a hold not yet taken effect is dropped). */
@@ -208,9 +249,10 @@ export class RunAgent extends DurableObject<Env> {
   }
 
   /**
-   * Stops the run: no grant stays live (so no push and no model call from here on), Pi and every agent
-   * process are killed now, and finishing up (next alarm) destroys the sandbox and frees the slot. A
-   * run whose PR is already open isn't stopped: it ends pr_open.
+   * Stops the run: no grant stays live (so no push and no model call from here on), and finishing up
+   * (armed for now) kills Pi and every agent process, destroys the sandbox and frees the slot. It runs
+   * nothing in the sandbox itself, so the project waiting on it isn't held up. A run whose PR is
+   * already open isn't stopped: it ends pr_open.
    */
   async stop(reason: StopReason): Promise<void> {
     const step = this.kv.get<Step>("step");
@@ -219,20 +261,7 @@ export class RunAgent extends DurableObject<Env> {
     this.revokeGrants();
     this.kv.put("ending", { status: "stopped", outcome: STOP_OUTCOMES[reason], endedAt: this.now(), ...(reason === "user" ? { item: "stopped" } : {}) } satisfies Ending);
     this.kv.put("step", "finish" satisfies Step);
-    const pgid = this.kv.get<number>("piPgid");
-    this.kv.delete("piPgid");
-    try {
-      const run = await this.run();
-      // A paused or queued run has nothing running, and its sandbox may be asleep: left for finish.
-      if (run.status === "running") {
-        const sandbox = this.sandbox(run.id);
-        if (pgid !== undefined) await sandbox.exec(killGroup(pgid), { cwd: "/", timeoutS: 30, login: false });
-        await sandbox.exec(SWEEP_COMMAND, { cwd: "/", timeoutS: SWEEP_TIMEOUT_S, login: false });
-      }
-    } catch (err) {
-      // For Phil's developers: finishing up destroys the sandbox anyway.
-      console.error("run.stop_kill_failed", { runId: this.kv.get<string>("runId"), error: describeError(err) });
-    }
+    this.kv.put("stopKill", true);
     await this.ctx.storage.setAlarm(this.now());
   }
 
@@ -317,6 +346,11 @@ export class RunAgent extends DurableObject<Env> {
     const item = run && (await getItem(this.db, run.itemId));
     const project = run && (await getProject(this.db, run.projectId));
     if (!run || !item || !project) return this.missing(runId, run, item);
+    if (this.kv.get<string>("starting") && !this.ended()) {
+      // A start whose writes didn't all go through: complete it, then step on with the run as it is now.
+      await this.applyStart();
+      return this.advance();
+    }
     const ctx: StepCtx = { run, item, project, sandbox: this.sandbox(run.id) };
     if (step !== "pause" && step !== "finish") {
       if (TERMINAL.has(run.status)) {
@@ -442,7 +476,7 @@ export class RunAgent extends DurableObject<Env> {
       } else {
         await updateRun(this.db, run.id, { status: "failed", outcome: LOST, endedAt: now, stageTimes: closeStage(run, now) });
       }
-      if (item) await setItem(this.db, item.id, { state: pr ? "pr_open" : "failed" });
+      if (item) await setItemStateUnlessDropped(this.db, item.id, pr ? "pr_open" : "failed");
     }
     if (run) await this.releaseSlot(run);
     this.kv.put("step", "done" satisfies Step);
@@ -456,6 +490,12 @@ export class RunAgent extends DurableObject<Env> {
     const host = this.host();
     const ending = this.kv.get<Ending>("ending");
     const pr = this.kv.get<{ number: number; url: string }>("pr");
+    if (this.kv.get<boolean>("stopKill")) {
+      // Stopped: Pi and every agent process go before anything else (the run's status still says
+      // whether it was running; a paused run's sandbox is asleep and isn't woken for this).
+      if (run.status === "running") await this.killAgent(run, sandbox);
+      this.kv.delete("stopKill");
+    }
     if (ending) {
       await updateRun(this.db, run.id, {
         status: ending.status,
@@ -468,9 +508,10 @@ export class RunAgent extends DurableObject<Env> {
         ...(ending.status === "pr_open" && pr ? { prNumber: pr.number, prUrl: pr.url, draft: item.path === "high_risk" } : {}),
       });
       // A run stopped because the ticket closed or lost its label (the project drops the item), or
-      // replaced by a retry (the item is the new attempt's): the item is left alone.
+      // replaced by a retry (the item is the new attempt's): the item is left alone. A dropped item
+      // stays dropped whatever the ending.
       const itemState = ending.status === "failed" || ending.status === "pr_open" ? ending.status : ending.item;
-      if (itemState) await setItem(this.db, item.id, { state: itemState });
+      if (itemState) await setItemStateUnlessDropped(this.db, item.id, itemState);
     }
     if (ending?.status === "pr_open") {
       if (pr && !this.kv.get<boolean>("prCommented")) {
@@ -517,6 +558,32 @@ export class RunAgent extends DurableObject<Env> {
     return ended({ kv: this.kv });
   }
 
+  private started(): boolean {
+    return this.kv.get<string>("runId") !== undefined;
+  }
+
+  // Kills Pi's process group and sweeps every agent process. Best effort: the sandbox is destroyed next.
+  private async killAgent(run: Run, sandbox: SandboxClient): Promise<void> {
+    const pgid = this.kv.get<number>("piPgid");
+    try {
+      if (pgid !== undefined) await sandbox.exec(killGroup(pgid), { cwd: "/", timeoutS: 30, login: false });
+      this.kv.delete("piPgid");
+      await sandbox.exec(SWEEP_COMMAND, { cwd: "/", timeoutS: SWEEP_TIMEOUT_S, login: false });
+    } catch (err) {
+      console.error("run.stop_kill_failed", { runId: run.id, error: describeError(err) });
+    }
+  }
+
+  // The run must not go on (its item was dropped, or it was stopped in the database because its agent
+  // couldn't be reached): it ends stopped, with no push or PR from here, and the item left alone.
+  private async abandon(outcome: string): Promise<void> {
+    if (this.ended()) return;
+    this.revokeGrants();
+    this.kv.put("ending", { status: "stopped", outcome, endedAt: this.now() } satisfies Ending);
+    this.kv.put("step", "finish" satisfies Step);
+    await this.ctx.storage.setAlarm(this.now());
+  }
+
   private async destroySandbox(runId: string, sandbox: SandboxClient = this.sandbox(runId)): Promise<void> {
     try {
       await sandbox.destroy();
@@ -554,6 +621,7 @@ export class RunAgent extends DurableObject<Env> {
       next: (step: Step, delayMs?: number) => this.next(step, delayMs),
       end: (ctx: StepCtx, status: "failed" | "pr_open", outcome: string) => this.end(ctx, status, outcome),
       pause: (p: Pause) => this.pause(p),
+      abandon: (outcome: string) => this.abandon(outcome),
     };
   }
 
@@ -573,10 +641,10 @@ export class RunAgent extends DurableObject<Env> {
     return this.hooks.sandbox ? this.hooks.sandbox() : sandboxFor(this.env, runId);
   }
 
-  /** The run's ID; throws for a run agent that was never started (answer, nudge, budget, hold). */
+  /** The run's ID; throws for a run agent that was never started. */
   private requireStarted(): string {
     const runId = this.kv.get<string>("runId");
-    if (!runId) throw new Error("This run hasn't started");
+    if (!runId) throw new Error(NOT_STARTED);
     return runId;
   }
 

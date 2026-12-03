@@ -3,13 +3,23 @@
 // sandbox sleeps), and nor does a queued one. The ProjectAgent calls these on its serial chain; the
 // RunAgent (one per run) does the building and calls the project's runFinished when it gives the slot up.
 //
-// pumpBuilds fills a free slot: first a queued run (answered, budget raised or released, oldest
-// first; also a run whose agent couldn't be reached to start it), else the oldest item queued to build,
-// as a new run. A paused project starts nothing.
+// pumpBuilds, in order:
+//   1. retries stops that couldn't reach their run (see "Failing closed" below)
+//   2. fills a free slot, unless the project is paused or a stop is still pending: first a queued run (answered, budget raised or
+//      released, oldest first; also a run whose agent couldn't be reached to start it), else the oldest
+//      item queued to build, as a new run. A queued run whose item is no longer building is ended, not
+//      started. The first start that fails ends the pump there (no more items turned into runs).
+//   3. delivers retry notes not yet delivered to their started run
+// Anything that failed asks the ProjectAgent for another pump later (retryLater, with backoff); a pump
+// with nothing failing clears that (settled).
 //
-// Errors from a RunAgent never break the serial chain: the ticket's events and the pump log them and
-// carry on. What the user asks for (build, retry, answer, nudge, stop, budget) gets a BuildResult the
-// API turns into a status.
+// Failing closed: a stop that can't reach its run (closed ticket, Stop, a dropped item) ends the run
+// in the database at once, which the RunAgent sees before it pushes or opens a PR, and the stop is
+// retried on later pumps so its sandbox goes too.
+//
+// Errors from a RunAgent never break the serial chain. What the user asks for (build, retry, answer,
+// nudge, stop, budget) gets a BuildResult: a run's refusal is a 409, a run agent that can't be reached
+// a 502.
 import {
   type Item,
   type Project,
@@ -21,28 +31,30 @@ import {
   createRun,
   getItem,
   getProject,
+  getRun,
   latestRun,
   listProjectRuns,
   listRuns,
   nextQueuedItem,
   setItem,
+  setItemStateUnlessDropped,
   updateRun,
 } from "./db/repo";
 import type { SqlDb } from "./db/sql";
 import type { Note } from "./judge/judge";
 import { describeError } from "./model/client";
+import { type RunReply, STOP_OUTCOMES, type StopReason } from "./run/contract";
 import type { PrClient } from "./run/github-pr";
-import { STOP_OUTCOMES, type StopReason } from "./run/run-agent";
 import { branchFor } from "./run/steps";
 
-/** What the project asks of a run's agent (the RunAgent's RPCs). */
+/** What the project asks of a run's agent (the RunAgent's RPCs). Refusals come back as replies. */
 export interface RunAgentStub {
   start(runId: string): Promise<void>;
-  answer(text: string): Promise<void>;
-  nudge(text: string, from: Note["from"]): Promise<void>;
+  answer(text: string): Promise<RunReply>;
+  nudge(text: string, from: Note["from"]): Promise<RunReply>;
   stop(reason: StopReason): Promise<void>;
-  raiseBudget(usd: number): Promise<void>;
-  hold(): Promise<void>;
+  raiseBudget(usd: number): Promise<RunReply>;
+  hold(): Promise<RunReply>;
   release(): Promise<void>;
 }
 
@@ -54,18 +66,25 @@ export type BuildDeps = {
   now: () => number;
   runAgent: (runId: string) => RunAgentStub;
   github: () => PrClient;
-  // The ProjectAgent's storage: a retry's note waits here until its run has started.
+  // The ProjectAgent's storage: retry notes and stops waiting to be delivered.
   storage: DurableObjectStorage;
+  // Something failed: pump again later (the ProjectAgent's alarm, with backoff).
+  retryLater: () => Promise<void>;
+  // Nothing failed: no pump is due for a retry.
+  settled: () => Promise<void>;
 };
 
 // A run that hasn't ended: it may be building, waiting (on the user, its budget or the slot) or held.
 const LIVE: ReadonlySet<RunStatus> = new Set(["queued", "running", "needs_you", "held"]);
 // Ticket text is untrusted: what reaches the agent from the ticket is kept short.
 export const TICKET_NUDGE_CHARS = 500;
-// New runs one pump may try to start when their agents can't be reached; the rest wait for the next pump.
+const EDIT_TITLE_CHARS = 100;
+const EDIT_BODY_CHARS = 450;
+// New runs one pump may make when their agents start but don't take the slot.
 const MAX_NEW_RUNS_PER_PUMP = 3;
 
-const retryNoteKey = (itemId: string) => `retryNote:${itemId}`;
+const RETRY_NOTE = "retryNote:";
+const PENDING_STOP = "pendingStop:";
 
 function ok(): BuildResult {
   return { ok: true };
@@ -75,6 +94,8 @@ function refuse(status: 404 | 409 | 502, error: string): BuildResult {
   return { ok: false, status, error };
 }
 
+const UNREACHABLE = "Phil couldn't reach this build. Try again in a moment.";
+
 // For Phil's developers.
 function logFailure(event: string, detail: Record<string, unknown>, err: unknown): void {
   console.error(event, { ...detail, error: describeError(err) });
@@ -82,46 +103,52 @@ function logFailure(event: string, detail: Record<string, unknown>, err: unknown
 
 // ---------- The slot ----------
 
-/** Fills the project's build slot if it is free and the project isn't paused. */
+/** Retries pending stops, fills the build slot if it is free, and delivers pending retry notes. */
 export async function pumpBuilds(d: BuildDeps, projectId: string): Promise<void> {
   const project = await getProject(d.db, projectId);
-  if (!project || project.status === "paused") return;
-  if (await activeRun(d.db, projectId)) return;
-  for (const run of await listProjectRuns(d.db, projectId, ["queued"])) {
-    if (await startRun(d, run)) return;
+  if (!project) return;
+  // A run whose stop hasn't reached it may still be building: nothing new starts beside it.
+  let failed = await retryPendingStops(d);
+  if (!failed && project.status !== "paused" && !(await activeRun(d.db, projectId))) {
+    if (await fillSlot(d, project)) failed = true;
   }
-  for (let i = 0; i < MAX_NEW_RUNS_PER_PUMP; i++) {
-    const item = await nextQueuedItem(d.db, projectId);
-    if (!item) return;
-    if (await startRun(d, await newRun(d, project, item))) return;
-  }
+  if (await deliverRetryNotes(d)) failed = true;
+  if (failed) await d.retryLater();
+  else await d.settled();
 }
 
-// Starts (or resumes) a run; true once the project has a run building. A run's first start delivers
-// the note its retry carried.
-async function startRun(d: BuildDeps, run: Run): Promise<boolean> {
+// True if a start failed.
+async function fillSlot(d: BuildDeps, project: Project): Promise<boolean> {
+  for (const run of await listProjectRuns(d.db, project.id, ["queued"])) {
+    const item = await getItem(d.db, run.itemId);
+    if (item?.state !== "building") {
+      // Its ticket was closed or unlabelled (or the item moved on): it must not build.
+      await endRun(d, run, "dropped");
+      continue;
+    }
+    const started = await startRun(d, run);
+    if (started !== "idle") return started === "failed";
+  }
+  for (let i = 0; i < MAX_NEW_RUNS_PER_PUMP; i++) {
+    const item = await nextQueuedItem(d.db, project.id);
+    if (!item) return false;
+    const started = await startRun(d, await newRun(d, project, item));
+    if (started !== "idle") return started === "failed";
+  }
+  return false;
+}
+
+// "started" once the project has a run building; "failed" if the agent couldn't be reached (the run
+// stays queued for the next pump); "idle" if the agent answered but the run isn't running (one that
+// ended already).
+async function startRun(d: BuildDeps, run: Run): Promise<"started" | "failed" | "idle"> {
   try {
     await d.runAgent(run.id).start(run.id);
   } catch (err) {
-    // The run stays queued; the next pump tries it again.
     logFailure("build.start_failed", { runId: run.id }, err);
-    return (await activeRun(d.db, run.projectId)) !== null;
+    return (await activeRun(d.db, run.projectId)) ? "started" : "failed";
   }
-  if (run.startedAt === null) {
-    try {
-      await deliverRetryNote(d, run);
-    } catch (err) {
-      logFailure("build.retry_note_failed", { runId: run.id }, err);
-    }
-  }
-  return (await activeRun(d.db, run.projectId)) !== null;
-}
-
-async function deliverRetryNote(d: BuildDeps, run: Run): Promise<void> {
-  const note = await d.storage.get<string>(retryNoteKey(run.itemId));
-  if (note === undefined) return;
-  await d.runAgent(run.id).nudge(note, "user");
-  await d.storage.delete(retryNoteKey(run.itemId));
+  return (await activeRun(d.db, run.projectId)) ? "started" : "idle";
 }
 
 // The item's next attempt. Its branch is phil/<key>, or phil/<key>-<attempt> once an earlier attempt
@@ -142,6 +169,72 @@ export async function queueBuild(d: BuildDeps, item: Item): Promise<void> {
   await setItem(d.db, item.id, { buildQueuedAt: item.buildQueuedAt ?? d.now() });
 }
 
+// A retry's note goes to the new run as the user's first nudge, once that run has started; until it is
+// delivered it waits in storage. True if a delivery failed.
+async function deliverRetryNotes(d: BuildDeps): Promise<boolean> {
+  let failed = false;
+  for (const [key, note] of await d.storage.list<string>({ prefix: RETRY_NOTE })) {
+    const run = await latestRun(d.db, key.slice(RETRY_NOTE.length));
+    if (!run || !LIVE.has(run.status)) {
+      await d.storage.delete(key); // its run ended before it started: nothing to tell
+      continue;
+    }
+    if (run.startedAt === null) continue;
+    try {
+      const reply = await d.runAgent(run.id).nudge(note, "user");
+      if (!reply.ok) continue; // not started on its side yet: next pump
+      await d.storage.delete(key);
+    } catch (err) {
+      logFailure("build.retry_note_failed", { runId: run.id }, err);
+      failed = true;
+    }
+  }
+  return failed;
+}
+
+// ---------- Failing closed ----------
+
+// Ends a live run for this reason. One whose agent never started is ended in the database; any other
+// is stopped by its agent, and if that can't be reached, ended in the database (the agent checks it
+// before pushing and before opening a PR) with the stop retried on later pumps.
+async function endRun(d: BuildDeps, run: Run, reason: StopReason): Promise<void> {
+  if (run.startedAt === null) {
+    await endInDatabase(d, run, reason);
+    return;
+  }
+  try {
+    await d.runAgent(run.id).stop(reason);
+    await d.storage.delete(PENDING_STOP + run.id);
+  } catch (err) {
+    logFailure("build.stop_failed", { runId: run.id, reason }, err);
+    await endInDatabase(d, run, reason);
+    await d.storage.put(PENDING_STOP + run.id, reason);
+    await d.retryLater();
+  }
+}
+
+async function endInDatabase(d: BuildDeps, run: Run, reason: StopReason): Promise<void> {
+  const fresh = await getRun(d.db, run.id);
+  if (fresh && LIVE.has(fresh.status)) await updateRun(d.db, run.id, { status: "stopped", outcome: STOP_OUTCOMES[reason], endedAt: d.now() });
+  if (reason === "user") await setItemStateUnlessDropped(d.db, run.itemId, "stopped");
+}
+
+// True if a stop still can't reach its run.
+async function retryPendingStops(d: BuildDeps): Promise<boolean> {
+  let failed = false;
+  for (const [key, reason] of await d.storage.list<StopReason>({ prefix: PENDING_STOP })) {
+    const runId = key.slice(PENDING_STOP.length);
+    try {
+      await d.runAgent(runId).stop(reason);
+      await d.storage.delete(key);
+    } catch (err) {
+      logFailure("build.stop_retry_failed", { runId, reason }, err);
+      failed = true;
+    }
+  }
+  return failed;
+}
+
 // ---------- What the user asks for ----------
 
 /** Start build: queues a ready item (one that was ready before builds started on their own). */
@@ -150,7 +243,7 @@ export async function requestBuild(d: BuildDeps, projectId: string, itemId: stri
   if (!item || item.projectId !== projectId) return refuse(404, "No such item");
   if (item.state !== "ready") return refuse(409, "Only a ready item can be built");
   await queueBuild(d, item);
-  await pumpBuilds(d, projectId);
+  await pumpQuietly(d, projectId);
   return ok();
 }
 
@@ -170,19 +263,12 @@ export async function retryBuild(d: BuildDeps, projectId: string, itemId: string
   } else if (item.state !== "failed" && item.state !== "stopped" && !budgetPaused) {
     return refuse(409, "Only a failed or stopped build, one waiting on its budget, or a closed pull request can be retried");
   }
-  if (budgetPaused && latest) {
-    try {
-      await d.runAgent(latest.id).stop("retry");
-    } catch (err) {
-      logFailure("build.retry_stop_failed", { runId: latest.id }, err);
-      return refuse(502, "Phil couldn't stop the build waiting on its budget. Try again.");
-    }
-  }
+  if (budgetPaused && latest) await endRun(d, latest, "retry");
   await setItem(d.db, item.id, { state: "ready", buildQueuedAt: d.now() });
-  if (note) await d.storage.put(retryNoteKey(item.id), note);
-  else await d.storage.delete(retryNoteKey(item.id));
+  if (note) await d.storage.put(RETRY_NOTE + item.id, note);
+  else await d.storage.delete(RETRY_NOTE + item.id);
   await appendEvent(d.db, item.id, "retry_requested", { note });
-  await pumpBuilds(d, projectId);
+  await pumpQuietly(d, projectId);
   return ok();
 }
 
@@ -217,36 +303,49 @@ export function raiseRunBudget(d: BuildDeps, projectId: string, itemId: string, 
   return callRun(d, projectId, itemId, (agent) => agent.raiseBudget(usd), true);
 }
 
-/** Stops the item's run, running or paused. A running one frees the slot when it has finished up. */
+/** Stops the item's run, running or paused (failing closed if its agent can't be reached). */
 export async function stopRun(d: BuildDeps, projectId: string, itemId: string): Promise<BuildResult> {
   const found = await liveRun(d, projectId, itemId);
   if ("refused" in found) return found.refused;
-  try {
-    await stopLiveRun(d, found.run, "user");
-  } catch (err) {
-    return refuse(409, errorText(err));
-  }
+  await endRun(d, found.run, "user");
   return ok();
 }
 
-// Calls the RunAgent of the item's live run. Its refusals ("This run isn't waiting for an answer") are
-// the user's to read, so they come back as a 409.
+// Calls the RunAgent of the item's live run: its refusal is a 409, an error a 502. The pump after a
+// change that went through doesn't decide the result: it is retried on its own if it fails.
 async function callRun(
   d: BuildDeps,
   projectId: string,
   itemId: string,
-  call: (agent: RunAgentStub) => Promise<void>,
+  call: (agent: RunAgentStub) => Promise<RunReply>,
   pump: boolean,
 ): Promise<BuildResult> {
   const found = await liveRun(d, projectId, itemId);
   if ("refused" in found) return found.refused;
+  let reply: RunReply;
   try {
-    await call(d.runAgent(found.run.id));
+    reply = await call(d.runAgent(found.run.id));
   } catch (err) {
-    return refuse(409, errorText(err));
+    logFailure("build.call_failed", { runId: found.run.id }, err);
+    return refuse(502, UNREACHABLE);
   }
-  if (pump) await pumpBuilds(d, projectId);
+  if (!reply.ok) return refuse(409, reply.refused);
+  if (pump) await pumpQuietly(d, projectId);
   return ok();
+}
+
+// A pump after the user's change went through: a failure is logged and retried later, not returned.
+async function pumpQuietly(d: BuildDeps, projectId: string): Promise<void> {
+  try {
+    await pumpBuilds(d, projectId);
+  } catch (err) {
+    logFailure("build.pump_failed", { projectId }, err);
+    try {
+      await d.retryLater();
+    } catch {
+      // The storage is failing too; the next event or runFinished pumps again.
+    }
+  }
 }
 
 async function liveRun(d: BuildDeps, projectId: string, itemId: string): Promise<{ run: Run } | { refused: BuildResult }> {
@@ -257,32 +356,24 @@ async function liveRun(d: BuildDeps, projectId: string, itemId: string): Promise
   return { run };
 }
 
-// A run whose agent never started (its start failed) has nothing to stop: it is ended here, so no
-// pump starts it later. Any other run is stopped by its agent.
-async function stopLiveRun(d: BuildDeps, run: Run, reason: StopReason): Promise<void> {
-  if (run.startedAt === null) {
-    await updateRun(d.db, run.id, { status: "stopped", outcome: STOP_OUTCOMES[reason], endedAt: d.now() });
-    if (reason === "user") await setItem(d.db, run.itemId, { state: "stopped" });
-    return;
-  }
-  await d.runAgent(run.id).stop(reason);
-}
-
-function errorText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
 // ---------- The ticket, during a build ----------
 
 /** The ticket was closed or lost the phil label: the item's run stops, pushing nothing. */
 export async function stopForTicket(d: BuildDeps, item: Item, reason: "closed" | "unlabeled"): Promise<void> {
   const run = await latestRun(d.db, item.id);
-  if (!run || !LIVE.has(run.status)) return;
-  try {
-    await stopLiveRun(d, run, reason);
-  } catch (err) {
-    logFailure("build.ticket_stop_failed", { runId: run.id, reason }, err);
-  }
+  if (run && LIVE.has(run.status)) await endRun(d, run, reason);
+}
+
+/** What a ticket comment tells a building item's run: its text, cut short. None for an empty comment. */
+export function ticketCommentNudge(body: string | undefined): string | null {
+  const text = (body ?? "").trim();
+  return text === "" ? null : text.slice(0, TICKET_NUDGE_CHARS);
+}
+
+/** What a ticket edit tells a building item's run: the new title and the start of the description. */
+export function ticketEditNudge(title: string, body: string): string {
+  const cut = body.length > EDIT_BODY_CHARS;
+  return `Ticket edited. New title: ${title.slice(0, EDIT_TITLE_CHARS)}\n\n${body.slice(0, EDIT_BODY_CHARS)}${cut ? "\n[description truncated]" : ""}`;
 }
 
 /** A ticket edit or comment reaches the item's run at its next round, marked as from the ticket. */
@@ -290,7 +381,8 @@ export async function nudgeFromTicket(d: BuildDeps, item: Item, text: string): P
   const run = await latestRun(d.db, item.id);
   if (!run || !LIVE.has(run.status)) return;
   try {
-    await d.runAgent(run.id).nudge(text.slice(0, TICKET_NUDGE_CHARS), "ticket");
+    const reply = await d.runAgent(run.id).nudge(text, "ticket");
+    if (!reply.ok) console.error("build.ticket_nudge_refused", { runId: run.id, reason: reply.refused });
   } catch (err) {
     logFailure("build.ticket_nudge_failed", { runId: run.id }, err);
   }
@@ -302,7 +394,8 @@ export async function nudgeFromTicket(d: BuildDeps, item: Item, text: string): P
 export async function holdBuilds(d: BuildDeps, projectId: string): Promise<void> {
   for (const run of await listProjectRuns(d.db, projectId, ["running"])) {
     try {
-      await d.runAgent(run.id).hold();
+      const reply = await d.runAgent(run.id).hold();
+      if (!reply.ok) console.error("build.hold_refused", { runId: run.id, reason: reply.refused });
     } catch (err) {
       logFailure("build.hold_failed", { runId: run.id }, err);
     }

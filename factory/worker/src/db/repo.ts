@@ -430,6 +430,14 @@ export async function setItem(db: SqlDb, id: string, patch: Partial<Item>): Prom
   await db.run(`UPDATE items SET ${sets.join(", ")} WHERE id = ?`, params);
 }
 
+/**
+ * Sets a build's item state, unless the item was dropped meanwhile (its ticket closed or lost the phil
+ * label): a run that ends after that must not bring the item back.
+ */
+export async function setItemStateUnlessDropped(db: SqlDb, id: string, state: ItemState): Promise<void> {
+  await db.run("UPDATE items SET state = ?, updated_at = ? WHERE id = ? AND state != 'dropped'", [state, Date.now(), id]);
+}
+
 // ---------- Events and usage ----------
 
 export async function appendEvent(
