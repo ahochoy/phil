@@ -11,7 +11,7 @@
 //   launch   round N: (held here if the project was paused) deliver pending nudges into the notes,
 //            write the prompt and the script, grant a fresh round token, start Pi detached as the agent
 //            in its own process group
-//   wait     every 5 s: read round N's exit file; then revoke the token, kill Pi's group, read its log,
+//   wait     every 5 s: feed Pi's new log lines; read round N's exit file; then revoke the token, kill Pi's group, read its log,
 //            kill every agent process and snapshot the sandbox (the state a resumed run needs); a round
 //            refused for budget pauses (and later runs again); held here if the project was paused
 //   review   run the check (as the agent, own process group), kill every agent process, refuse a
@@ -45,6 +45,7 @@
 //   snapshotRound, recovering         the round the snapshot holds; a recovery under way (recovery.ts)
 //   hold                              the project is paused: hold at the next round boundary
 //   transcript:<N>                    round N's Pi log (first 1 MiB)
+//   piLog                             how much of the current round's log the feed has, and has seen
 //   treeSha, concerns                 the reviewed tree; concerns for the PR body
 //   commitSha, pushTarget, pushed, pushBranch, pushSha, pr   the pr step's progress
 //   pausing, pauseFed, resumeRequested  a pause's progress; started again before it was applied (run-agent.ts)
@@ -85,7 +86,7 @@ import {
   shellQuote,
 } from "./commands";
 import { type PrCheck, type PrClient, githubSafe, prBody } from "./github-pr";
-import { parsePiLog } from "./pi-log";
+import { parsePiLog, settledFeed } from "./pi-log";
 import type { ExecResult, SandboxClient } from "./sandbox";
 
 export type Step = "setup" | "plan" | "install" | "launch" | "wait" | "review" | "pr" | "pause" | "finish" | "done";
@@ -339,6 +340,8 @@ async function launch(h: RunHost, { run, project, sandbox }: StepCtx): Promise<v
     commitBrief(h, brief);
     h.kv.delete("relaunch");
     h.kv.delete("piPgid");
+    // Pi's script starts the round's log afresh (a round run again too).
+    h.kv.delete("piLog");
     h.kv.put("launchedRound", round);
     const started = await sh(sandbox, piLaunch(round), { cwd: REPO_DIR, timeoutS: 30 });
     if (started.exitCode !== 0) throw new RunFailure(`Coding agent didn't start (exit ${started.exitCode})`);
@@ -361,16 +364,21 @@ async function wait(h: RunHost, { run, sandbox }: StepCtx): Promise<void> {
   const exit = await readAsAgent(sandbox, paths.exit);
   if (exit === null || exit.trim() === "") {
     const startedAt = h.kv.get<number>("roundStartedAt") ?? h.now();
-    if (h.now() - startedAt <= ROUND_TIMEOUT_MS) return h.next("wait", POLL_MS);
+    if (h.now() - startedAt <= ROUND_TIMEOUT_MS) {
+      await followLog(h, run, sandbox);
+      return h.next("wait", POLL_MS);
+    }
     await endRound(h, sandbox, run.round);
-    await keepTranscript(h, run, (await readAsAgent(sandbox, paths.events)) ?? "");
+    const partial = (await readAsAgent(sandbox, paths.events)) ?? "";
+    await keepTranscript(h, run, partial);
+    await feedRest(h, run, partial);
     throw new RunFailure("Coding agent timed out");
   }
   await endRound(h, sandbox, run.round);
   const jsonl = (await readAsAgent(sandbox, paths.events)) ?? "";
   await keepTranscript(h, run, jsonl);
   const result = parsePiLog(jsonl);
-  for (const line of result.feed) await feed(h, run, "agent", line);
+  await feedRest(h, run, jsonl);
   const budget = result.ok ? null : await budgetRefused(h, run, result.error);
   if (!result.ok && budget === null) throw new RunFailure(`Coding agent failed: ${result.error}`);
   // Between rounds: no agent process left, then what a resumed run needs is saved.
@@ -384,6 +392,42 @@ async function wait(h: RunHost, { run, sandbox }: StepCtx): Promise<void> {
   await enterStage(h, run, "review");
   if (h.kv.get<boolean>("hold")) return h.pause({ status: "held", kind: null, question: null, resume: "review" });
   await h.next("review");
+}
+
+/** How far into round `round`'s log the feed has got (bytes), and how much of it was seen (kv piLog). */
+type LogProgress = { round: number; fed: number; seen: number };
+
+function logProgress(h: RunHost, round: number): LogProgress {
+  const stored = h.kv.get<LogProgress>("piLog");
+  return stored?.round === round ? stored : { round, fed: 0, seen: 0 };
+}
+
+const byteLength = (text: string) => new TextEncoder().encode(text).byteLength;
+
+/**
+ * While Pi works: the log past what the feed has (read as the agent, like the round's end reads it),
+ * its settled lines into the feed, and the run marked active when the log grew even with no line to
+ * show. The progress is stored only after the lines are written: a crash between repeats a line,
+ * never loses one.
+ */
+async function followLog(h: RunHost, run: Run, sandbox: SandboxClient): Promise<void> {
+  const progress = logProgress(h, run.round);
+  const read = await sh(sandbox, `${AS_AGENT} tail -c +${progress.fed + 1} -- ${piPaths(run.round).events}`, { cwd: "/" });
+  if (read.exitCode !== 0 || read.stdout === "") return;
+  const seen = progress.fed + byteLength(read.stdout);
+  const { feed: lines, consumed } = settledFeed(read.stdout);
+  for (const line of lines) await feed(h, run, "agent", line);
+  if (lines.length === 0 && seen > progress.seen) await updateRun(h.db, run.id, { lastActivityAt: Date.now() });
+  h.kv.put("piLog", { round: run.round, fed: progress.fed + byteLength(read.stdout.slice(0, consumed)), seen: Math.max(seen, progress.seen) } satisfies LogProgress);
+}
+
+/** At the round's end: the feed lines of the log past what followLog already fed. */
+async function feedRest(h: RunHost, run: Run, jsonl: string): Promise<void> {
+  const progress = logProgress(h, run.round);
+  const bytes = new TextEncoder().encode(jsonl);
+  const rest = new TextDecoder().decode(bytes.subarray(Math.min(progress.fed, bytes.byteLength)));
+  for (const line of parsePiLog(rest).feed) await feed(h, run, "agent", line);
+  h.kv.put("piLog", { round: run.round, fed: bytes.byteLength, seen: bytes.byteLength } satisfies LogProgress);
 }
 
 /**

@@ -76,6 +76,35 @@ function exitCodeOf(result: unknown): number | null {
   return null;
 }
 
+/**
+ * The feed lines of a log still being written: only its complete lines, and only up to the first bash
+ * call whose result hasn't come yet (so its line, written later, carries the exit code). `consumed` is
+ * how many characters of `chunk` that covers; the rest is read again next time.
+ */
+export function settledFeed(chunk: string): { feed: string[]; consumed: number } {
+  const complete = chunk.lastIndexOf("\n") + 1;
+  const open = new Map<string, number>();
+  let pos = 0;
+  while (pos < complete) {
+    const end = chunk.indexOf("\n", pos);
+    let event: unknown = null;
+    try {
+      event = JSON.parse(chunk.slice(pos, end));
+    } catch {
+      // Not an event: skipped, as parsePiLog skips it.
+    }
+    if (isObject(event)) {
+      const id = str(event.toolCallId);
+      const args = isObject(event.args) ? event.args : {};
+      if (event.type === "tool_execution_start" && id && BASH_TOOLS.has(str(event.toolName) ?? "") && str(args.command) !== null) open.set(id, pos);
+      else if (event.type === "tool_execution_end" && id) open.delete(id);
+    }
+    pos = end + 1;
+  }
+  const consumed = Math.min(complete, ...open.values());
+  return { feed: parsePiLog(chunk.slice(0, consumed)).feed, consumed };
+}
+
 export function parsePiLog(jsonl: string): PiRound {
   const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0 };
   const feed: string[] = [];

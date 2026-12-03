@@ -1,8 +1,27 @@
 import { describe, expect, it } from "vitest";
-import { parsePiLog } from "../../src/run/pi-log";
+import { parsePiLog, settledFeed } from "../../src/run/pi-log";
 import okEdit from "../fixtures/pi/ok-edit.jsonl?raw";
 import allErrors from "../fixtures/pi/all-errors.jsonl?raw";
 import garbage from "../fixtures/pi/garbage.jsonl?raw";
+
+describe("settledFeed", () => {
+  const lines = okEdit.split("\n").filter((l) => l.trim() !== "");
+  const upTo = (n: number) => `${lines.slice(0, n).join("\n")}\n`;
+
+  it("reads complete lines only, and stops before a bash call without its result", () => {
+    // Through the edit, then the bash start, then half of the bash end.
+    const chunk = `${upTo(12)}${lines[12].slice(0, 20)}`;
+    const { feed, consumed } = settledFeed(chunk);
+    expect(feed).toEqual(["Edited src/a.ts"]);
+    expect(consumed).toBe(upTo(11).length);
+    // The rest, read again later from where it stopped, gives the bash line with its exit code.
+    expect(settledFeed(okEdit.slice(consumed)).feed).toEqual(["Ran npm test (exit 1)"]);
+  });
+
+  it("a whole log is consumed whole", () => {
+    expect(settledFeed(okEdit)).toEqual({ feed: ["Edited src/a.ts", "Ran npm test (exit 1)"], consumed: okEdit.lastIndexOf("\n") + 1 });
+  });
+});
 
 describe("parsePiLog", () => {
   it("ok-edit gives ok, feed lines and summed usage", () => {

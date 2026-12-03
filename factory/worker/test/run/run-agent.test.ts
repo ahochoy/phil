@@ -1,7 +1,20 @@
 import { applyD1Migrations, runDurableObjectAlarm, runInDurableObject, type D1Migration } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, test } from "vitest";
-import { type Path, type Run, appendEvent, createProject, createRun, getItem, getRun, listRunEvents, setItem, updateRun, upsertItem } from "../../src/db/repo";
+import {
+  type Path,
+  type Run,
+  appendEvent,
+  createProject,
+  createRun,
+  getItem,
+  getRun,
+  listRunEvents,
+  setItem,
+  summarizeRun,
+  updateRun,
+  upsertItem,
+} from "../../src/db/repo";
 import { type SqlDb, d1Sql } from "../../src/db/sql";
 import { BudgetReachedError, type Note, type Plan, type Review } from "../../src/judge/judge";
 import { AS_AGENT, BASE_GIT, ISOLATED_GIT, SWEEP_COMMAND, inOwnGroup } from "../../src/run/commands";
@@ -149,6 +162,7 @@ async function setup(opts: Opts = {}) {
   sandbox.files.set("/workspace/repo/package.json", '{"name":"r","scripts":{"test":"vitest"}}');
   const logs = opts.logs ?? {};
   const catAsAgent = `${AS_AGENT} cat -- `;
+  const tailAsAgent = `${AS_AGENT} tail -c +`;
   sandbox
     .script("rm -rf /workspace/repo /workspace/base.git", {})
     .script(`${BASE_GIT} rev-parse HEAD`, { stdout: `${BASE}\n` })
@@ -157,6 +171,12 @@ async function setup(opts: Opts = {}) {
     .script(catAsAgent, (command, _o, box) => {
       const content = box.files.get(command.slice(catAsAgent.length));
       return content === undefined ? { exitCode: 1, stderr: "No such file or directory" } : { stdout: content };
+    })
+    .script(tailAsAgent, (command, _o, box) => {
+      const [, from, path] = /^(\d+) -- (.+)$/.exec(command.slice(tailAsAgent.length)) ?? [];
+      const content = box.files.get(path);
+      if (content === undefined) return { exitCode: 1, stderr: "No such file or directory" };
+      return { stdout: new TextDecoder().decode(new TextEncoder().encode(content).slice(Number(from) - 1)) };
     })
     .script(`${AS_AGENT} ls -A`, { stdout: "package.json\nsrc\n" })
     .script(inOwnGroup("npm ci", 600), {})
@@ -601,6 +621,97 @@ describe("RunAgent", { timeout: 30_000 }, () => {
     expect(t.commands()).toContain(`kill -KILL -- -${PI_PGID} 2>/dev/null || true`);
     expect(t.commands()).toContain("rm -f -- /opt/phil/round-1.sh");
     expect(await t.storage("roundToken")).toBeUndefined();
+  });
+
+  describe("the feed during a round", () => {
+    const okLines = okEdit.split("\n").filter((l) => l.trim() !== "");
+    // Through the edit's end; then the test run's start; then the rest.
+    const part1 = `${okLines.slice(0, 11).join("\n")}\n`;
+    const part2 = `${okLines[11]}\n`;
+    const rest = `${okLines.slice(12).join("\n")}\n`;
+    const LOG = "/tmp/pi/round-1.jsonl";
+    const launched = async (t: Awaited<ReturnType<typeof setup>>) => {
+      for (let i = 0; i < 20 && t.launches().length === 0; i++) await t.alarm();
+      expect(t.launches()).toHaveLength(1);
+    };
+
+    test("Pi's lines reach the feed while it works; a command shows once it has its exit code", async () => {
+      const t = await setup({ logs: { 1: "hang" } });
+      await launched(t);
+
+      t.sandbox.files.set(LOG, part1);
+      await t.alarm();
+      expect(await t.feed()).toContain("Edited src/a.ts");
+      expect((await t.current()).status).toBe("running");
+
+      // The test run started but hasn't ended: its line waits for the exit code.
+      t.sandbox.files.set(LOG, part1 + part2);
+      await t.alarm();
+      expect((await t.feed()).some((l) => l.startsWith("Ran npm test"))).toBe(false);
+
+      t.sandbox.files.set(LOG, part1 + part2 + rest);
+      t.sandbox.files.set("/tmp/pi/round-1.exit", "0\n");
+      await t.drive();
+
+      const lines = await t.feed();
+      expect(lines.filter((l) => l === "Edited src/a.ts")).toHaveLength(1);
+      expect(lines.filter((l) => l === "Ran npm test (exit 1)")).toHaveLength(1);
+      expectInOrder(lines, ["Coding agent started (round 1)", "Edited src/a.ts", "Ran npm test (exit 1)", "Stage: Review"]);
+      expect((await t.current()).status).toBe("pr_open");
+    });
+
+    test("a crash while writing the round's lines loses none of them", async () => {
+      const t = await setup({ logs: { 1: "hang" } });
+      await launched(t);
+      t.sandbox.files.set(LOG, part1 + part2 + rest);
+      // The feed line fails once, and so does the record of the failure: the poll runs again.
+      t.dbFaults.push((sql, params) => sql.startsWith("INSERT INTO run_events") && params[4] === "Edited src/a.ts");
+      t.dbFaults.push((sql) => sql.startsWith("INSERT INTO run_events"));
+      await t.alarm();
+      await t.alarm();
+      expect(t.dbFaults).toEqual([]);
+
+      t.sandbox.files.set("/tmp/pi/round-1.exit", "0\n");
+      await t.drive();
+
+      const lines = await t.feed();
+      expect(lines.filter((l) => l === "Edited src/a.ts")).toHaveLength(1);
+      expect(lines.filter((l) => l === "Ran npm test (exit 1)")).toHaveLength(1);
+      expect((await t.current()).status).toBe("pr_open");
+    });
+
+    test("model calls still held when a round ends keep counting against the budget", async () => {
+      const t = await setup({ logs: { 1: "hang" } });
+      await launched(t);
+      const held = { late: { usd: 0.4, expiresAt: t.clock.t + 600_000 } };
+      await runInDurableObject(t.stub, (_a: RunAgent, state) => state.storage.kv.put("modelCalls", held));
+      t.sandbox.files.set(LOG, okEdit);
+      t.sandbox.files.set("/tmp/pi/round-1.exit", "0\n");
+      await t.alarm();
+      expect(await t.storage("roundToken")).toBeUndefined();
+      expect(await t.storage("modelCalls")).toEqual(held);
+    });
+
+    test("a long round whose log keeps growing without feed lines is not stuck; a silent one is", async () => {
+      const t = await setup({ logs: { 1: "hang" } });
+      await launched(t);
+      const longAgo = Date.now() - 10 * 60_000;
+      await updateRun(db, t.run.id, { lastActivityAt: longAgo });
+
+      t.sandbox.files.set(LOG, '{"type":"turn_start"}\n{"type":"message_start","message":{"role":"assistant"}}\n');
+      const before = Date.now();
+      await t.alarm();
+      const grown = await t.current();
+      expect(grown.lastActivityAt).toBeGreaterThanOrEqual(before);
+      expect(summarizeRun(grown, Date.now()).stuck).toBe(false);
+
+      // Nothing new: the last activity stays where it was.
+      await updateRun(db, t.run.id, { lastActivityAt: longAgo });
+      await t.alarm();
+      const quiet = await t.current();
+      expect(quiet.lastActivityAt).toBe(longAgo);
+      expect(summarizeRun(quiet, Date.now()).stuck).toBe(true);
+    });
   });
 
   test("a failed clone fails the run", async () => {
