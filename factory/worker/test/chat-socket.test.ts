@@ -5,7 +5,7 @@ import { createChat, createProject, getItemByExternal, listEvents, setItem, upse
 import { d1Sql } from "../src/db/sql";
 import { readiness } from "../src/judge/judge";
 import { COALESCE_MS, type ProjectAgent } from "../src/project-agent";
-import type { Ticket, TicketAdapter } from "../src/tickets/types";
+import type { PlanningOptions, Ticket, TicketAdapter } from "../src/tickets/types";
 import { type Scripted, ScriptedChatModel } from "./support/fake-chat-model";
 
 const db = d1Sql(env.DB);
@@ -26,6 +26,7 @@ function ticket(n: number): Ticket {
     state: "open",
     author: "alice",
     comments: [],
+    planning: { status: null, priority: null, estimate: null, dueDate: null, project: null, milestone: null, cycle: null, updatedAt: "" },
   };
 }
 
@@ -59,6 +60,15 @@ class FakeAdapter implements TicketAdapter {
     return ticket(Number(externalId.replace("id-", "")));
   }
   async removeLabel(): Promise<void> {
+    throw new Error("not used");
+  }
+  async findTicket(): Promise<Ticket | null> {
+    throw new Error("not used");
+  }
+  async listTickets(): Promise<Ticket[]> {
+    throw new Error("not used");
+  }
+  async listPlanning(): Promise<PlanningOptions> {
     throw new Error("not used");
   }
 }

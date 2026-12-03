@@ -19,7 +19,7 @@ import { type SqlDb, d1Sql } from "../src/db/sql";
 import type { Env } from "../src/env";
 import { JudgeError, type MentionIntent, type Readiness, type Triage } from "../src/judge/judge";
 import { COALESCE_MS, type ProjectAgent, adapterFor } from "../src/project-agent";
-import type { Ticket, TicketAdapter, TicketEvent } from "../src/tickets/types";
+import type { PlanningOptions, Ticket, TicketAdapter, TicketEvent } from "../src/tickets/types";
 
 const db = d1Sql(env.DB);
 
@@ -49,6 +49,7 @@ class FakeAdapter implements TicketAdapter {
       state: "open",
       author: "alice",
       comments: [],
+      planning: { status: null, priority: null, estimate: null, dueDate: null, project: null, milestone: null, cycle: null, updatedAt: "" },
     };
     Object.assign(ticket, overrides);
     this.tickets.set(externalId, ticket);
@@ -78,6 +79,15 @@ class FakeAdapter implements TicketAdapter {
     throw new Error("not used");
   }
   async removeLabel(): Promise<void> {
+    throw new Error("not used");
+  }
+  async findTicket(): Promise<Ticket | null> {
+    throw new Error("not used");
+  }
+  async listTickets(): Promise<Ticket[]> {
+    throw new Error("not used");
+  }
+  async listPlanning(): Promise<PlanningOptions> {
     throw new Error("not used");
   }
 }

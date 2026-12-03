@@ -1,6 +1,16 @@
 import type { Env } from "../env";
 import { isMention } from "./mention";
-import { BadSignatureError, type Ticket, type TicketAdapter, type TicketComment, type TicketEvent } from "./types";
+import {
+  BadSignatureError,
+  listLimit,
+  type PlanningOptions,
+  type Priority,
+  type Ticket,
+  type TicketAdapter,
+  type TicketComment,
+  type TicketEvent,
+  type TicketFilters,
+} from "./types";
 
 export { BadSignatureError };
 
@@ -343,17 +353,42 @@ type GqlIssue = {
   title: string;
   description?: string | null;
   url: string;
-  state?: { type?: string } | null;
+  state?: { name?: string; type?: string } | null;
   labels?: { nodes: Array<{ name: string }> };
   team?: { id: string } | null;
-  project?: { id: string } | null;
+  project?: { id: string; name?: string } | null;
   creator?: { name?: string | null; displayName?: string | null } | null;
+  priority?: number | null;
+  estimate?: number | null;
+  dueDate?: string | null;
+  updatedAt?: string;
+  projectMilestone?: { id: string; name: string } | null;
+  cycle?: { id: string; number: number; name?: string | null } | null;
   comments?: {
     nodes: Array<{ id: string; body: string; createdAt: string; user?: { id: string; guest?: boolean } | null; botActor?: { id: string } | null }>;
   };
 };
 
-const ISSUE_FIELDS = `id identifier title description url state { type } labels { nodes { name } } team { id } project { id } creator { name displayName }`;
+const ISSUE_FIELDS =
+  `id identifier title description url labels { nodes { name } } team { id } creator { name displayName } ` +
+  `priority estimate dueDate updatedAt state { name type } project { id name } projectMilestone { id name } cycle { id number name }`;
+// Issue keys as people write them (ENG-12). Linear's issue(id:) takes one in place of the UUID.
+const ISSUE_KEY = /^[A-Za-z][A-Za-z0-9_]*-\d+$/;
+
+type GqlCycle = { id: string; number: number; name?: string | null; startsAt: string; endsAt: string; isActive: boolean };
+type GqlProject = { id: string; name: string; completedAt?: string | null; canceledAt?: string | null; projectMilestones?: { nodes: Array<{ id: string; name: string }> } };
+
+const PROJECT_FIELDS = `id name completedAt canceledAt projectMilestones { nodes { id name } }`;
+// Cycles that haven't ended: the current one and those to come. The filter travels as a variable.
+const CYCLE_FIELDS = `cycles(first: 20, filter: $cycleFilter) { nodes { id number name startsAt endsAt isActive } }`;
+const TEAM_PLANNING_QUERY = `query($teamId: String!, $cycleFilter: CycleFilter) { team(id: $teamId) { projects(first: 100) { nodes { ${PROJECT_FIELDS} } } ${CYCLE_FIELDS} labels(first: 250) { nodes { name } } } }`;
+const PROJECT_PLANNING_QUERY = `query($teamId: String!, $projectId: String!, $cycleFilter: CycleFilter) { project(id: $projectId) { ${PROJECT_FIELDS} } team(id: $teamId) { ${CYCLE_FIELDS} labels(first: 250) { nodes { name } } } }`;
+const UPCOMING_CYCLES = 3;
+
+// Urgent first and "no priority" (0) last; Linear can only order by update or creation time.
+const priorityRank = (p: Priority | null) => (p === null || p === 0 ? 5 : p);
+const cycleName = (c: { number: number; name?: string | null }) => c.name || `Cycle ${c.number}`;
+const asPriority = (p: number | null | undefined): Priority | null => (p === 0 || p === 1 || p === 2 || p === 3 || p === 4 ? p : null);
 // User.guest (Boolean!): a guest is limited to some teams and isn't one of the workspace's people.
 const COMMENT_FIELDS = `comments(first: 100) { nodes { id body createdAt user { id guest } botActor { id } } }`;
 
@@ -373,14 +408,18 @@ export function linearAdapter(
   if (projectId !== undefined && !UUID.test(projectId)) throw new Error("invalid project id");
 
   /** Every value travels as a GraphQL variable; query text is constant, so nothing can be injected into it. */
-  async function gql<T>(query: string, variables: Record<string, unknown>, what: string): Promise<T> {
+  async function gqlResult<T>(query: string, variables: Record<string, unknown>, what: string): Promise<{ data?: T | null; errors?: Array<{ message?: string }> }> {
     const response = await fetchImpl(`${API}/graphql`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${accessToken}` },
       body: JSON.stringify({ query, variables }),
     });
     if (!response.ok) throw new Error(`Linear ${what} failed: ${response.status}`);
-    const result = (await response.json()) as { data?: T; errors?: unknown[] };
+    return (await response.json()) as { data?: T | null; errors?: Array<{ message?: string }> };
+  }
+
+  async function gql<T>(query: string, variables: Record<string, unknown>, what: string): Promise<T> {
+    const result = await gqlResult<T>(query, variables, what);
     if (result.errors?.length || !result.data) throw new Error(`Linear ${what} failed: graphql error`);
     return result.data;
   }
@@ -424,7 +463,39 @@ export function linearAdapter(
     state: CLOSED_TYPES.has(issue.state?.type ?? "") ? "closed" : "open",
     author: issue.creator?.name || issue.creator?.displayName || "unknown",
     comments: (issue.comments?.nodes ?? []).map(toComment),
+    planning: {
+      status: issue.state?.name ?? null,
+      priority: asPriority(issue.priority),
+      estimate: issue.estimate ?? null,
+      dueDate: issue.dueDate ?? null,
+      project: issue.project ? { id: issue.project.id, name: issue.project.name ?? "" } : null,
+      milestone: issue.projectMilestone ? { id: issue.projectMilestone.id, name: issue.projectMilestone.name } : null,
+      cycle: issue.cycle ? { id: issue.cycle.id, name: cycleName(issue.cycle), number: issue.cycle.number } : null,
+      updatedAt: issue.updatedAt ?? "",
+    },
   });
+
+  /**
+   * The list filter for TicketFilters, inside the scope filter. Null when the filters ask for another
+   * project than the one this Phil project is scoped to, which can match nothing in scope.
+   */
+  function listFilter(filters: TicketFilters): Record<string, unknown> | null {
+    const extra: Record<string, unknown> = {};
+    if (filters.status !== undefined) extra.state = { type: { nin: [...CLOSED_TYPES] }, name: { eqIgnoreCase: filters.status } };
+    if (filters.priority !== undefined) extra.priority = { eq: filters.priority };
+    if (filters.projectId !== undefined) {
+      if (projectId !== undefined && filters.projectId !== projectId) return null;
+      if (projectId === undefined) extra.project = filters.projectId === "none" ? { null: true } : { id: { eq: filters.projectId } };
+    }
+    if (filters.cycleId !== undefined) {
+      extra.cycle =
+        filters.cycleId === "current" ? { isActive: { eq: true } } : filters.cycleId === "none" ? { null: true } : { id: { eq: filters.cycleId } };
+    }
+    if (filters.milestoneId !== undefined) extra.projectMilestone = { id: { eq: filters.milestoneId } };
+    if (filters.label !== undefined) extra.labels = { some: { name: { eqIgnoreCase: filters.label } } };
+    if (filters.dueBefore !== undefined) extra.dueDate = { lt: filters.dueBefore };
+    return scopeFilter(extra);
+  }
 
   async function labelId(name: string, create: boolean): Promise<string | null> {
     const found = await gql<{ team: { labels: { nodes: Array<{ id: string; name: string }> } } }>(
@@ -508,6 +579,72 @@ export function linearAdapter(
       const lid = await labelId(label, false);
       if (!lid) return; // label does not exist, so it is already gone
       await gql(`mutation($id: String!, $labelId: String!) { issueRemoveLabel(id: $id, labelId: $labelId) { success } }`, { id: externalId, labelId: lid }, "remove label");
+    },
+
+    async findTicket(key) {
+      const trimmed = key.trim();
+      if (!ISSUE_KEY.test(trimmed)) return null;
+      const result = await gqlResult<{ issue: GqlIssue | null }>(
+        `query($id: String!) { issue(id: $id) { ${ISSUE_FIELDS} ${COMMENT_FIELDS} } }`,
+        { id: trimmed.toUpperCase() },
+        "find issue",
+      );
+      const issue = result.data?.issue;
+      if (!issue) {
+        // Linear answers an unknown key with an "Entity not found" error rather than a null issue.
+        const notFound = !result.errors?.length || result.errors.every((e) => /not found/i.test(e.message ?? ""));
+        if (notFound) return null;
+        throw new Error("Linear find issue failed: graphql error");
+      }
+      return inScope(issue) ? toTicket(issue) : null;
+    },
+
+    async listTickets(filters) {
+      const filter = listFilter(filters);
+      if (!filter) return [];
+      const data = await gql<{ issues: { nodes: GqlIssue[] } }>(
+        `query($first: Int!, $filter: IssueFilter) { issues(first: $first, filter: $filter, orderBy: updatedAt) { nodes { ${ISSUE_FIELDS} } } }`,
+        { first: listLimit(filters.limit), filter },
+        "list issues",
+      );
+      const tickets = data.issues.nodes.filter(inScope).map(toTicket);
+      // Array.sort is stable, so tickets of equal priority keep Linear's most-recently-updated order.
+      if (filters.sort === "priority") tickets.sort((a, b) => priorityRank(a.planning.priority) - priorityRank(b.planning.priority));
+      return tickets;
+    },
+
+    async listPlanning(): Promise<PlanningOptions> {
+      const cycleFilter = { endsAt: { gt: new Date().toISOString() } };
+      type Data = { project?: GqlProject | null; team: { projects?: { nodes: GqlProject[] }; cycles: { nodes: GqlCycle[] }; labels: { nodes: Array<{ name: string }> } } };
+      // A project-scoped Phil project asks for its own project directly, so it never sees the team's others.
+      const data =
+        projectId !== undefined
+          ? await gql<Data>(PROJECT_PLANNING_QUERY, { teamId, projectId, cycleFilter }, "list planning")
+          : await gql<Data>(TEAM_PLANNING_QUERY, { teamId, cycleFilter }, "list planning");
+      const projects =
+        projectId !== undefined
+          ? data.project && data.project.id === projectId
+            ? [data.project]
+            : []
+          : (data.team.projects?.nodes ?? []).filter((p) => !p.completedAt && !p.canceledAt);
+
+      const cycles = [...data.team.cycles.nodes].sort((a, b) => a.number - b.number);
+      const current = cycles.find((c) => c.isActive);
+      const upcoming = cycles.filter((c) => !c.isActive).slice(0, UPCOMING_CYCLES);
+
+      return {
+        projects: projects.map((p) => ({ id: p.id, name: p.name, milestones: (p.projectMilestones?.nodes ?? []).map((m) => ({ id: m.id, name: m.name })) })),
+        cycles: [...(current ? [current] : []), ...upcoming].map((c) => ({
+          id: c.id,
+          name: cycleName(c),
+          number: c.number,
+          startsAt: c.startsAt,
+          endsAt: c.endsAt,
+          current: c.isActive,
+        })),
+        milestones: [],
+        labels: [...new Set(data.team.labels.nodes.map((l) => l.name))],
+      };
     },
   };
 }

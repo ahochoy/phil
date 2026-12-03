@@ -8,7 +8,7 @@ import { d1Sql } from "../../src/db/sql";
 import type { Env } from "../../src/env";
 import { PostFailedError, runIntake, type IntakeDeps } from "../../src/graphs/intake";
 import { JudgeError, type JudgeDeps, type Readiness, type Triage, ticketText } from "../../src/judge/judge";
-import type { Ticket, TicketAdapter } from "../../src/tickets/types";
+import type { PlanningOptions, Ticket, TicketAdapter } from "../../src/tickets/types";
 
 const db = d1Sql(env.DB);
 const PHIL = "phil-bot";
@@ -68,6 +68,15 @@ class FakeAdapter implements TicketAdapter {
     throw new Error("not used");
   }
   async removeLabel(): Promise<void> {
+    throw new Error("not used");
+  }
+  async findTicket(): Promise<Ticket | null> {
+    throw new Error("not used");
+  }
+  async listTickets(): Promise<Ticket[]> {
+    throw new Error("not used");
+  }
+  async listPlanning(): Promise<PlanningOptions> {
     throw new Error("not used");
   }
 }
@@ -130,6 +139,7 @@ async function setup(judge: ReturnType<typeof fakeJudge>["judge"], ticketOverrid
     state: "open",
     author: "alice",
     comments: [],
+    planning: { status: null, priority: null, estimate: null, dueDate: null, project: null, milestone: null, cycle: null, updatedAt: "" },
     ...ticketOverrides,
   };
   const adapter = new FakeAdapter(ticket);

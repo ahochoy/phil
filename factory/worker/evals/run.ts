@@ -117,6 +117,7 @@ async function main(): Promise<void> {
       state: "open",
       author: "unknown",
       comments: c.ticket.comments.map((comment) => ({ ...comment, trusted: comment.trusted ?? true })),
+      planning: { status: null, priority: null, estimate: null, dueDate: null, project: null, milestone: null, cycle: null, updatedAt: "" },
     };
     const deps: JudgeDeps = { env, db, project, tag: { item: `eval:${c.id}` } };
     const row: Row = { c };

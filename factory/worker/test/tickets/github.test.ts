@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, test } from "vitest";
 import type { Env } from "../../src/env";
 import { clearInstallationTokenCache, githubAdapter, parseGithubWebhook } from "../../src/tickets/github";
-import { BadSignatureError, MissingDeliveryError } from "../../src/tickets/types";
+import { BadSignatureError, MissingDeliveryError, UnsupportedError } from "../../src/tickets/types";
 import issueCommentMention from "../fixtures/github/issue_comment_mention.json";
 import issueCommentOnPr from "../fixtures/github/issue_comment_on_pr.json";
 import issueCommentOtherBot from "../fixtures/github/issue_comment_other_bot.json";
@@ -413,7 +413,73 @@ describe("githubAdapter", () => {
       state: "open",
       author: "octo-reporter",
       comments: [],
+      planning: { status: "open", priority: null, estimate: null, dueDate: null, project: null, milestone: null, cycle: null, updatedAt: "" },
     });
+  });
+
+  test("github listTickets rejects a priority filter with UnsupportedError", async () => {
+    const { pkcs8Pem } = await makeKey();
+    const { calls, impl } = makeFetch((c) =>
+      c.url.pathname === "/repos/acme/widgets/issues"
+        ? [
+            issueJson(1, { milestone: { number: 3, title: "v1.2" }, updated_at: "2026-12-01T10:00:00Z" }),
+            issueJson(2, { pull_request: {} }),
+          ]
+        : undefined,
+    );
+    const adapter = githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl);
+    await expect(adapter.listTickets({ priority: 1 })).rejects.toThrow(UnsupportedError);
+    await expect(adapter.listTickets({ priority: 1 })).rejects.toThrow("priority isn't available on GitHub");
+    for (const filters of [{ status: "x" }, { projectId: "p" }, { cycleId: "current" }, { dueBefore: "2026-12-31" }] as const) {
+      await expect(adapter.listTickets(filters)).rejects.toThrow(`${Object.keys(filters)[0]} isn't available on GitHub`);
+    }
+    expect(apiCalls(calls)).toHaveLength(0);
+
+    const tickets = await adapter.listTickets({ milestoneId: "3", label: "needs info", sort: "priority", limit: 99 });
+    const list = apiCalls(calls)[0];
+    expect(Object.fromEntries(list.url.searchParams)).toEqual({ state: "open", sort: "updated", per_page: "50", milestone: "3", labels: "needs info" });
+    expect(tickets.map((t) => t.externalId)).toEqual(["1"]);
+    expect(tickets[0].planning).toEqual({
+      status: "open",
+      priority: null,
+      estimate: null,
+      dueDate: null,
+      project: null,
+      milestone: { id: "3", name: "v1.2" },
+      cycle: null,
+      updatedAt: "2026-12-01T10:00:00Z",
+    });
+    await expect(adapter.listTickets({ milestoneId: "3&state=closed" })).rejects.toThrow("invalid milestone");
+  });
+
+  test("github findTicket accepts #12 and refuses other/repo#12", async () => {
+    const { pkcs8Pem } = await makeKey();
+    const { calls, impl } = makeFetch((c) => {
+      if (c.url.pathname === "/repos/acme/widgets/issues/12") return issueJson(12);
+      if (c.url.pathname === "/repos/acme/widgets/issues/12/comments") return [];
+      if (c.url.pathname === "/repos/acme/widgets/issues/13") return new Response("{}", { status: 404 });
+      if (c.url.pathname === "/repos/acme/widgets/issues/14") return issueJson(14, { pull_request: {} });
+      return undefined;
+    });
+    const adapter = githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl);
+    for (const key of ["#12", "12", "acme/widgets#12", "Acme/Widgets#12"]) expect((await adapter.findTicket(key))?.externalKey).toBe("acme/widgets#12");
+    const before = apiCalls(calls).length;
+    for (const key of ["other/repo#12", "#12a", "", "../x#12", "#"]) expect(await adapter.findTicket(key)).toBeNull();
+    expect(apiCalls(calls)).toHaveLength(before);
+    expect(await adapter.findTicket("#13")).toBeNull();
+    expect(await adapter.findTicket("#14")).toBeNull();
+  });
+
+  test("github listPlanning lists open milestones and labels", async () => {
+    const { pkcs8Pem } = await makeKey();
+    const { calls, impl } = makeFetch((c) => {
+      if (c.url.pathname === "/repos/acme/widgets/milestones") return [{ number: 3, title: "v1.2" }];
+      if (c.url.pathname === "/repos/acme/widgets/labels") return [{ name: "bug" }, { name: "phil" }];
+      return undefined;
+    });
+    const planning = await githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl).listPlanning();
+    expect(planning).toEqual({ projects: [], cycles: [], milestones: [{ id: "3", name: "v1.2" }], labels: ["bug", "phil"] });
+    expect(calls.find((c) => c.url.pathname === "/repos/acme/widgets/milestones")!.url.searchParams.get("state")).toBe("open");
   });
 
   test("a ticket's author is the issue's user login, or unknown without one", async () => {

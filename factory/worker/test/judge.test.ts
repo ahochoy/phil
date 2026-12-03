@@ -53,6 +53,7 @@ function makeTicket(overrides: Partial<Ticket> = {}): Ticket {
     state: "open",
     author: "alice",
     comments: [],
+    planning: { status: null, priority: null, estimate: null, dueDate: null, project: null, milestone: null, cycle: null, updatedAt: "" },
     ...overrides,
   };
 }

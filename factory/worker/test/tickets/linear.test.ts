@@ -421,8 +421,148 @@ describe("linearAdapter", () => {
       state: "open",
       author: "Ada Lovelace",
       comments: [],
+      planning: { status: null, priority: null, estimate: null, dueDate: null, project: { id: PROJECT, name: "" }, milestone: null, cycle: null, updatedAt: "" },
     });
     expect(call.json!.query).toContain("creator { name displayName }");
+  });
+
+  test("linear getTicket returns planning fields", async () => {
+    const node = issueNode(1, {
+      priority: 2,
+      estimate: 3,
+      dueDate: "2026-12-20",
+      updatedAt: "2026-12-01T10:00:00Z",
+      state: { name: "In Progress", type: "started" },
+      project: { id: PROJECT, name: "Checkout" },
+      projectMilestone: { id: "m-1", name: "Beta" },
+      cycle: { id: "cy-1", number: 7, name: null },
+    });
+    const { calls, impl } = makeFetch(() => ({ data: { issue: node } }));
+    const ticket = await adapterFor(impl).getTicket(ISSUE);
+    expect(ticket.planning).toEqual({
+      status: "In Progress",
+      priority: 2,
+      estimate: 3,
+      dueDate: "2026-12-20",
+      project: { id: PROJECT, name: "Checkout" },
+      milestone: { id: "m-1", name: "Beta" },
+      cycle: { id: "cy-1", name: "Cycle 7", number: 7 },
+      updatedAt: "2026-12-01T10:00:00Z",
+    });
+    const query = gqlCalls(calls)[0].json!.query;
+    for (const field of ["priority", "estimate", "dueDate", "updatedAt", "state { name type }", "project { id name }", "projectMilestone { id name }", "cycle { id number name }"]) {
+      expect(query).toContain(field);
+    }
+  });
+
+  test("linear findTicket by key returns null out of scope", async () => {
+    const { calls, impl } = makeFetch(() => ({ data: { issue: issueNode(4, { team: { id: OTHER_TEAM } }) } }));
+    const adapter = adapterFor(impl);
+    expect(await adapter.findTicket("ENG-4")).toBeNull();
+    const call = gqlCalls(calls)[0];
+    expect(call.json!.variables).toEqual({ id: "ENG-4" });
+    expect(call.json!.query).not.toContain("ENG-4");
+
+    const inScope = makeFetch(() => ({ data: { issue: issueNode(4) } }));
+    expect((await adapterFor(inScope.impl).findTicket("eng-4"))?.externalKey).toBe("ENG-4");
+
+    // Linear answers an unknown key with an "Entity not found" error; a malformed key never reaches Linear.
+    const missing = makeFetch(() => ({ errors: [{ message: "Entity not found: Issue" }] }));
+    expect(await adapterFor(missing.impl).findTicket("ENG-999")).toBeNull();
+    const bad = makeFetch();
+    for (const key of ["", "ENG", "ENG-", 'ENG-1") { x', "12"]) expect(await adapterFor(bad.impl).findTicket(key)).toBeNull();
+    expect(bad.calls).toHaveLength(0);
+  });
+
+  test("linear listTickets passes filters as variables and sorts by priority", async () => {
+    const nodes = [issueNode(1, { priority: 0 }), issueNode(2, { priority: 2 }), issueNode(3, { priority: 1 }), issueNode(4, { team: { id: OTHER_TEAM }, priority: 1 })];
+    const { calls, impl } = makeFetch(() => ({ data: { issues: { nodes } } }));
+    const tickets = await adapterFor(impl).listTickets({ priority: 1, cycleId: "current", label: "bug", sort: "priority" });
+    const call = gqlCalls(calls)[0];
+    expect(call.json!.variables.first).toBe(20);
+    expect(call.json!.variables.filter).toEqual({
+      team: { id: { eq: TEAM } },
+      project: { id: { eq: PROJECT } },
+      state: { type: { nin: ["completed", "canceled"] } },
+      priority: { eq: 1 },
+      cycle: { isActive: { eq: true } },
+      labels: { some: { name: { eqIgnoreCase: "bug" } } },
+    });
+    expect(call.json!.query).not.toContain("bug");
+    expect(tickets.map((t) => t.planning.priority)).toEqual([1, 2, 0]);
+  });
+
+  test("linear listTickets maps the other filters and caps the limit", async () => {
+    const { calls, impl } = makeFetch(() => ({ data: { issues: { nodes: [] } } }));
+    const adapter = adapterFor(impl, { teamId: TEAM });
+    await adapter.listTickets({ status: "In Review", projectId: "none", cycleId: "none", milestoneId: "m-1", dueBefore: "2026-12-31", limit: 500 });
+    await adapter.listTickets({ projectId: PROJECT, cycleId: "cy-1" });
+    const [first, second] = gqlCalls(calls);
+    expect(first.json!.variables.first).toBe(50);
+    expect(first.json!.variables.filter).toEqual({
+      team: { id: { eq: TEAM } },
+      state: { type: { nin: ["completed", "canceled"] }, name: { eqIgnoreCase: "In Review" } },
+      project: { null: true },
+      cycle: { null: true },
+      projectMilestone: { id: { eq: "m-1" } },
+      dueDate: { lt: "2026-12-31" },
+    });
+    expect(second.json!.variables.filter).toMatchObject({ project: { id: { eq: PROJECT } }, cycle: { id: { eq: "cy-1" } } });
+
+    // A project-scoped Phil project never lists another project's tickets.
+    const scoped = makeFetch(() => ({ data: { issues: { nodes: [] } } }));
+    expect(await adapterFor(scoped.impl).listTickets({ projectId: "none" })).toEqual([]);
+    expect(scoped.calls).toHaveLength(0);
+  });
+
+  test("linear listPlanning for a project-scoped project lists only that project", async () => {
+    const { calls, impl } = makeFetch(() => ({
+      data: {
+        project: { id: PROJECT, name: "Checkout", completedAt: null, canceledAt: null, projectMilestones: { nodes: [{ id: "m-1", name: "Beta" }] } },
+        team: {
+          cycles: {
+            nodes: [
+              { id: "cy-9", number: 9, name: null, startsAt: "2027-01-25T00:00:00Z", endsAt: "2027-02-08T00:00:00Z", isActive: false },
+              { id: "cy-7", number: 7, name: "Sprint 7", startsAt: "2026-11-30T00:00:00Z", endsAt: "2026-12-14T00:00:00Z", isActive: true },
+              { id: "cy-8", number: 8, name: null, startsAt: "2026-12-14T00:00:00Z", endsAt: "2026-12-28T00:00:00Z", isActive: false },
+              { id: "cy-10", number: 10, name: null, startsAt: "2027-02-08T00:00:00Z", endsAt: "2027-02-22T00:00:00Z", isActive: false },
+              { id: "cy-11", number: 11, name: null, startsAt: "2027-02-22T00:00:00Z", endsAt: "2027-03-08T00:00:00Z", isActive: false },
+            ],
+          },
+          labels: { nodes: [{ name: "bug" }, { name: "phil" }] },
+        },
+      },
+    }));
+    const planning = await adapterFor(impl).listPlanning();
+    expect(planning.projects).toEqual([{ id: PROJECT, name: "Checkout", milestones: [{ id: "m-1", name: "Beta" }] }]);
+    expect(planning.cycles.map((c) => [c.number, c.name, c.current])).toEqual([
+      [7, "Sprint 7", true],
+      [8, "Cycle 8", false],
+      [9, "Cycle 9", false],
+      [10, "Cycle 10", false],
+    ]);
+    expect(planning.milestones).toEqual([]);
+    expect(planning.labels).toEqual(["bug", "phil"]);
+    const call = gqlCalls(calls)[0];
+    expect(call.json!.variables).toMatchObject({ teamId: TEAM, projectId: PROJECT });
+    expect(call.json!.query).not.toContain("projects(");
+  });
+
+  test("linear listPlanning for a team lists its open projects with their milestones", async () => {
+    const project = (id: string, extra: Record<string, unknown> = {}) => ({ id, name: id, completedAt: null, canceledAt: null, projectMilestones: { nodes: [] }, ...extra });
+    const { calls, impl } = makeFetch(() => ({
+      data: {
+        team: {
+          projects: { nodes: [project("p-open"), project("p-done", { completedAt: "2026-11-01T00:00:00Z" }), project("p-cancelled", { canceledAt: "2026-11-01T00:00:00Z" })] },
+          cycles: { nodes: [] },
+          labels: { nodes: [] },
+        },
+      },
+    }));
+    const planning = await adapterFor(impl, { teamId: TEAM }).listPlanning();
+    expect(planning.projects).toEqual([{ id: "p-open", name: "p-open", milestones: [] }]);
+    expect(planning.cycles).toEqual([]);
+    expect(gqlCalls(calls)[0].json!.variables).toEqual({ teamId: TEAM, cycleFilter: { endsAt: { gt: expect.any(String) } } });
   });
 
   test("a ticket's author is the creator's name, then display name, then unknown", async () => {

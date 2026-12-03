@@ -1,6 +1,16 @@
 import type { Env } from "../env";
 import { isMention } from "./mention";
-import { BadSignatureError, MissingDeliveryError, type Ticket, type TicketAdapter, type TicketComment, type TicketEvent } from "./types";
+import {
+  BadSignatureError,
+  listLimit,
+  MissingDeliveryError,
+  UnsupportedError,
+  type Ticket,
+  type TicketAdapter,
+  type TicketComment,
+  type TicketEvent,
+  type TicketFilters,
+} from "./types";
 
 export { BadSignatureError, MissingDeliveryError };
 
@@ -179,7 +189,14 @@ type GhIssueFull = GhIssue & {
   state: string;
   repository_url?: string;
   labels?: Array<string | { name?: string }>;
+  milestone?: { number: number; title: string } | null;
+  updated_at?: string;
 };
+
+// Filters GitHub issues have no counterpart for, in the order they are checked.
+const UNSUPPORTED_FILTERS = ["priority", "status", "projectId", "cycleId", "dueBefore"] as const satisfies ReadonlyArray<keyof TicketFilters>;
+// `#12`, `12`, or `owner/repo#12`.
+const ISSUE_KEY = /^(?:([\w.-]+\/[\w.-]+))?#?(\d+)$/;
 
 type GhComment = { id: number; body: string; created_at: string; user: { id: number; type: string }; author_association?: string };
 
@@ -244,6 +261,16 @@ export function githubAdapter(env: Env, repo: string, fetchImpl: typeof fetch = 
     state: issue.state === "closed" ? "closed" : "open",
     author: issue.user?.login || "unknown",
     comments,
+    planning: {
+      status: issue.state ?? null,
+      priority: null,
+      estimate: null,
+      dueDate: null,
+      project: null,
+      milestone: issue.milestone ? { id: String(issue.milestone.number), name: issue.milestone.title } : null,
+      cycle: null,
+      updatedAt: issue.updated_at ?? "",
+    },
   });
 
   const toComment = (c: GhComment): TicketComment => ({
@@ -303,6 +330,48 @@ export function githubAdapter(env: Env, repo: string, fetchImpl: typeof fetch = 
       const response = await api(`/repos/${repo}/issues/${externalId}/labels/${encodeURIComponent(label)}`, { method: "DELETE" });
       if (response.status === 404) return; // already gone
       await expectOk(response, "remove label");
+    },
+
+    async findTicket(key) {
+      const match = ISSUE_KEY.exec(key.trim());
+      // Another repo's issue is out of scope, even if the installation could read it.
+      if (!match || (match[1] !== undefined && match[1].toLowerCase() !== repo.toLowerCase())) return null;
+      const number = match[2];
+      const response = await api(`/repos/${repo}/issues/${number}`);
+      if (response.status === 404 || response.status === 410) return null;
+      const issue = (await (await expectOk(response, "get issue")).json()) as GhIssueFull;
+      if (issue.pull_request) return null;
+      if (issue.repository_url !== undefined && !issue.repository_url.toLowerCase().endsWith(`/repos/${repo}`.toLowerCase())) return null;
+      const comments = (await (await expectOk(await api(`/repos/${repo}/issues/${number}/comments?per_page=100`), "list comments")).json()) as GhComment[];
+      return toTicket(issue, comments.map(toComment));
+    },
+
+    async listTickets(filters) {
+      for (const name of UNSUPPORTED_FILTERS) {
+        if (filters[name] !== undefined) throw new UnsupportedError(`${name} isn't available on GitHub`);
+      }
+      // GitHub has no priority, so "priority" falls back to the most-recently-updated order.
+      const params = new URLSearchParams({ state: "open", sort: "updated", per_page: String(listLimit(filters.limit)) });
+      if (filters.milestoneId !== undefined) {
+        if (!/^\d+$/.test(filters.milestoneId)) throw new Error("invalid milestone");
+        params.set("milestone", filters.milestoneId);
+      }
+      if (filters.label !== undefined) params.set("labels", filters.label);
+      const issues = (await (await expectOk(await api(`/repos/${repo}/issues?${params}`), "list issues")).json()) as GhIssueFull[];
+      return withoutPullRequests(issues);
+    },
+
+    async listPlanning() {
+      const milestones = (await (
+        await expectOk(await api(`/repos/${repo}/milestones?state=open&per_page=100`), "list milestones")
+      ).json()) as Array<{ number: number; title: string }>;
+      const labels = (await (await expectOk(await api(`/repos/${repo}/labels?per_page=100`), "list labels")).json()) as Array<{ name: string }>;
+      return {
+        projects: [],
+        cycles: [],
+        milestones: milestones.map((m) => ({ id: String(m.number), name: m.title })),
+        labels: labels.map((l) => l.name),
+      };
     },
   };
 }

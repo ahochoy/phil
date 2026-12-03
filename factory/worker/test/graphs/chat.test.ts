@@ -17,7 +17,7 @@ import { d1Sql } from "../../src/db/sql";
 import type { Env } from "../../src/env";
 import { type ChatDeps, type ChatOutput, chatHistory, runChatTurn } from "../../src/graphs/chat";
 import type { JudgeDeps, Match } from "../../src/judge/judge";
-import type { Ticket, TicketAdapter } from "../../src/tickets/types";
+import type { PlanningOptions, Ticket, TicketAdapter } from "../../src/tickets/types";
 import { FAKE_USAGE, type Scripted, ScriptedChatModel } from "../support/fake-chat-model";
 
 const db = d1Sql(env.DB);
@@ -50,6 +50,7 @@ function ticket(n: number, overrides: Partial<Ticket> = {}): Ticket {
     state: "open",
     author: "alice",
     comments: [],
+    planning: { status: null, priority: null, estimate: null, dueDate: null, project: null, milestone: null, cycle: null, updatedAt: "" },
     ...overrides,
   };
 }
@@ -94,6 +95,15 @@ class FakeAdapter implements TicketAdapter {
     throw new Error("not used");
   }
   async removeLabel(): Promise<void> {
+    throw new Error("not used");
+  }
+  async findTicket(): Promise<Ticket | null> {
+    throw new Error("not used");
+  }
+  async listTickets(): Promise<Ticket[]> {
+    throw new Error("not used");
+  }
+  async listPlanning(): Promise<PlanningOptions> {
     throw new Error("not used");
   }
 }
