@@ -31,7 +31,8 @@ async function parse(source: "github" | "linear", request: Request, env: Env): P
   // A Comment webhook carries only the issue ID; the unscoped, read-only lookup finds its team and
   // project for routing. Writes stay in the project's scoped adapter.
   const resolveIssue = async (issueId: string) => linearIssueRef(env, await linearAccessToken(env), issueId);
-  const event = await parseLinearWebhook(request, secret, env.LINEAR_APP_USER_ID, resolveIssue);
+  const handles = env.LINEAR_APP_HANDLE ? [env.LINEAR_APP_HANDLE] : [];
+  const event = await parseLinearWebhook(request, secret, env.LINEAR_APP_USER_ID, resolveIssue, handles);
   // The parser leaves the actor untrusted; a non-guest person in the workspace is trusted after a lookup.
   // Phil's own events skip it (the loop guard drops them first). A failed token request is untrusted too.
   if (!event || event.actor.isPhil) return event;

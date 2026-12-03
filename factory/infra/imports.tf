@@ -5,8 +5,3 @@ import {
   to = cloudflare_ai_gateway.default
   id = "${var.account_id}/default"
 }
-
-import {
-  to = cloudflare_secrets_store.default
-  id = "${var.account_id}/${var.secrets_store_id}"
-}

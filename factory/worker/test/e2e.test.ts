@@ -116,21 +116,26 @@ async function seedProject(input: Pick<Project, "sourceKind" | "sourceRef">): Pr
 type ToolReply = Record<string, unknown>;
 
 /**
- * AI Gateway's OpenRouter route. Each request is answered with an OpenAI-format chat completion whose
- * tool call is the one the request forces (withStructuredOutput, method functionCalling), its
- * arguments chosen by `answer` from the tool name and the request's messages.
+ * AI Gateway's OpenRouter route. Each request must ask for a JSON-schema reply (withStructuredOutput,
+ * method jsonSchema) with no forced tool call, and must make OpenRouter route only to providers that
+ * honour it (provider.require_parameters). It is answered with an OpenAI-format chat completion whose
+ * content is the JSON reply, chosen by `answer` from the schema name and the request's messages.
  */
 function gatewayRoute(answer: (tool: string, userText: string) => ToolReply) {
   const calls: string[] = [];
   const route = async (request: Request) => {
     const body = (await request.json()) as {
       model: string;
-      tools?: { function: { name: string } }[];
-      tool_choice?: { function?: { name?: string } };
+      tools?: unknown[];
+      tool_choice?: unknown;
+      response_format?: { type?: string; json_schema?: { name?: string } };
+      provider?: { require_parameters?: boolean };
       messages: { role: string; content: unknown }[];
     };
-    const tool = body.tool_choice?.function?.name ?? body.tools?.[0]?.function.name;
-    if (!tool) throw new Error("model request without a forced tool");
+    if (body.tools !== undefined || body.tool_choice !== undefined) throw new Error("model request forces a tool");
+    if (body.provider?.require_parameters !== true) throw new Error("model request without provider.require_parameters");
+    const tool = body.response_format?.type === "json_schema" ? body.response_format.json_schema?.name : undefined;
+    if (!tool) throw new Error("model request without a JSON-schema response format");
     calls.push(tool);
     const user = body.messages.filter((m) => m.role === "user").map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)));
     return Response.json({
@@ -141,12 +146,8 @@ function gatewayRoute(answer: (tool: string, userText: string) => ToolReply) {
       choices: [
         {
           index: 0,
-          message: {
-            role: "assistant",
-            content: null,
-            tool_calls: [{ id: `call_${calls.length}`, type: "function", function: { name: tool, arguments: JSON.stringify(answer(tool, user.join("\n"))) } }],
-          },
-          finish_reason: "tool_calls",
+          message: { role: "assistant", content: JSON.stringify(answer(tool, user.join("\n"))) },
+          finish_reason: "stop",
         },
       ],
       usage: { prompt_tokens: 1200, completion_tokens: 80, total_tokens: 1280, cost: 0.0021 },

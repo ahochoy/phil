@@ -40,13 +40,28 @@ export async function makeChatModel(
       baseURL: `https://gateway.ai.cloudflare.com/v1/${env.ACCOUNT_ID}/${env.AI_GATEWAY_ID}/openrouter/v1`,
       defaultHeaders,
     },
-    // Asks OpenRouter to return usage.cost on every response.
-    modelKwargs: { usage: { include: true } },
+    // Asks OpenRouter to return usage.cost on every response, and to route only to providers that
+    // support every parameter sent (the judge's JSON-schema response_format in particular).
+    modelKwargs: { usage: { include: true }, provider: { require_parameters: true } },
     // A hung call would hold the project's serial chain (chat and webhooks), so each call is bounded:
     // 90 s per attempt, and at most 2 retries (LangChain's default is 6, with backoff).
     timeout: MODEL_TIMEOUT_MS,
     maxRetries: MODEL_MAX_RETRIES,
   });
+}
+
+/**
+ * An error's message, plus the provider's own reason when OpenRouter supplies one. OpenRouter answers
+ * a provider failure with a bare "Provider returned error" and keeps the provider's body in
+ * error.metadata.raw; without it, a 400 can't be diagnosed. The raw body carries no key.
+ */
+export function describeError(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err);
+  const body = (err as { error?: { metadata?: { raw?: unknown; provider_name?: unknown } } } | null)?.error;
+  const raw = body?.metadata?.raw;
+  if (typeof raw !== "string" || raw === "") return message;
+  const provider = typeof body?.metadata?.provider_name === "string" ? `${body.metadata.provider_name}: ` : "";
+  return `${message} (${provider}${raw})`;
 }
 
 export type Usage = {

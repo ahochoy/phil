@@ -1,7 +1,7 @@
 import { AIMessage, HumanMessage } from "@langchain/core/messages";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { Env } from "../../src/env";
-import { DEFAULT_MODELS, makeChatModel, modelFor, streamReply, usageFrom } from "../../src/model/client";
+import { DEFAULT_MODELS, describeError, makeChatModel, modelFor, streamReply, usageFrom } from "../../src/model/client";
 import { PRICES } from "../../src/model/prices";
 
 const secret = (value: string) => ({ get: async () => value }) as unknown as SecretsStoreSecret;
@@ -191,5 +191,27 @@ describe("usageFrom", () => {
     const usage = usageFrom(message);
     expect(usage.costUsd).toBeCloseTo(500 * 1e-7 + 300 * 1e-8 + 200 * 1.25e-7 + 100 * 5e-7, 12);
     expect(usage.cacheWriteTokens).toBe(200);
+  });
+});
+
+describe("describeError", () => {
+  test("adds the provider's own message that OpenRouter keeps in error.metadata.raw", () => {
+    const err = Object.assign(new Error("400 Provider returned error"), {
+      status: 400,
+      error: {
+        message: "Provider returned error",
+        code: 400,
+        metadata: { provider_name: "Anthropic", raw: '{"type":"error","error":{"message":"tool_choice not allowed"}}' },
+      },
+    });
+    expect(describeError(err)).toBe(
+      '400 Provider returned error (Anthropic: {"type":"error","error":{"message":"tool_choice not allowed"}})',
+    );
+  });
+
+  test("is the plain message for any other error", () => {
+    expect(describeError(new Error("GitHub get issue failed: 502"))).toBe("GitHub get issue failed: 502");
+    expect(describeError("boom")).toBe("boom");
+    expect(describeError(Object.assign(new Error("429"), { error: { metadata: { raw: 42 } } }))).toBe("429");
   });
 });

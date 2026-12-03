@@ -18,6 +18,7 @@ export default defineConfig(async () => {
             ACCESS_AUD: "test-access-aud",
             GITHUB_APP_SLUG: "phil-test",
             LINEAR_APP_USER_ID: "44444444-4444-4444-8444-444444444444",
+            LINEAR_APP_HANDLE: "philtestapp",
             LINEAR_CLIENT_ID: "test-linear-client",
           },
         },

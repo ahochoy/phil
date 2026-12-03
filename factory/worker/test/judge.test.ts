@@ -470,13 +470,7 @@ describe("gateway wiring", () => {
           {
             index: 0,
             finish_reason: "stop",
-            message: {
-              role: "assistant",
-              content: null,
-              tool_calls: [
-                { id: "t1", type: "function", function: { name: "classify_mention", arguments: JSON.stringify({ intent: "status" }) } },
-              ],
-            },
+            message: { role: "assistant", content: JSON.stringify({ intent: "status" }) },
           },
         ],
         usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12, cost: 0.0001 },
@@ -491,6 +485,13 @@ describe("gateway wiring", () => {
     expect(await classifyMention(deps, "@phil status?")).toEqual({ intent: "status" });
     expect(sent).toHaveLength(1);
     expect(sent[0].headers.get("cf-aig-collect-log-payload")).toBe("false");
+    // A JSON-schema reply, not a forced tool call: some providers (Sonnet 5.5 on Google Vertex) reject
+    // a forced tool_choice, and require_parameters keeps OpenRouter off providers without the format.
+    const body = (await sent[0].json()) as Record<string, unknown>;
+    expect(body.tool_choice).toBeUndefined();
+    expect(body.tools).toBeUndefined();
+    expect(body.response_format).toMatchObject({ type: "json_schema", json_schema: { name: "classify_mention" } });
+    expect(body.provider).toEqual({ require_parameters: true });
     expect(JSON.parse(sent[0].headers.get("cf-aig-metadata") ?? "")).toEqual({ item: itemId, step: "classify_mention" });
     const calls = await db.all<{ cost_usd: number }>("SELECT cost_usd FROM model_calls WHERE item_id = ?", [itemId]);
     expect(calls).toEqual([{ cost_usd: 0.0001 }]);

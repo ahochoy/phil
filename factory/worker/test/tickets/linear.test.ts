@@ -101,6 +101,15 @@ describe("parseLinearWebhook", () => {
     });
   });
 
+  test("a mention by the app user's display name is a mention (how Linear writes an app mention in the body)", async () => {
+    const payload = { ...commentMention, data: { ...commentMention.data, body: "@philsoftwarefactory can you take a look at this?" } };
+    const event = await parseLinearWebhook(await webhook(payload), SECRET, APP_USER, resolver(), ["philsoftwarefactory"]);
+    expect(event?.kind).toBe("mention");
+    // Without the handle it reads as an ordinary comment: `@phil` must be a whole word.
+    const plain = await parseLinearWebhook(await webhook(payload, { delivery: "delivery-2" }), SECRET, APP_USER, resolver());
+    expect(plain?.kind).toBe("commented");
+  });
+
   test("a mention of the app user by id in bodyData is a mention", async () => {
     const event = await parseLinearWebhook(await webhook(commentMentionById), SECRET, APP_USER, resolver());
     expect(event?.kind).toBe("mention");

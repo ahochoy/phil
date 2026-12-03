@@ -47,6 +47,7 @@ import type { Env } from "./env";
 import { type ChatDeps, type ChatHistory, type ConfirmCard, type FiledItem, chatHistory, runChatTurn } from "./graphs/chat";
 import { runIntake } from "./graphs/intake";
 import * as judgeModule from "./judge/judge";
+import { describeError } from "./model/client";
 import { githubAdapter } from "./tickets/github";
 import { linearAccessToken, linearAdapter } from "./tickets/linear";
 import type { TicketAdapter, TicketEvent } from "./tickets/types";
@@ -92,7 +93,7 @@ const RETRY_DELAYS_MS = [2, 4, 8, 16, 32].map((minutes) => minutes * 60_000);
 const ERROR_RUN_RESETS = new Set(["asked", "ready", "check_failed", "unparked"]);
 
 function errorMessage(err: unknown): string {
-  return (err instanceof Error ? err.message : String(err)).slice(0, ERROR_CHARS);
+  return describeError(err).slice(0, ERROR_CHARS);
 }
 
 const MAX_CHAT_TEXT = 20_000;

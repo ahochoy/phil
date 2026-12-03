@@ -49,16 +49,18 @@ resource "cloudflare_ai_gateway" "default" {
 }
 
 # ---------------------------------------------------------------------------
-# Secrets Store (already exists; adopted through imports.tf)
+# Secrets Store
 # ---------------------------------------------------------------------------
 
-resource "cloudflare_secrets_store" "default" {
-  account_id = var.account_id
-  name       = "default_secrets_store"
+# The store itself is not managed here: there is one per account during the beta, and its
+# ID comes in as var.secrets_store_id. Provider 5.29.0 fails every apply on an adopted store
+# ("inconsistent result after apply" on `force`, even with ignore_changes), which blocks the
+# secrets below. This block drops it from state without deleting it from the account.
+removed {
+  from = cloudflare_secrets_store.default
 
-  # Adopted from the existing account: never destroy it from Terraform.
   lifecycle {
-    prevent_destroy = true
+    destroy = false
   }
 }
 
@@ -79,7 +81,7 @@ resource "cloudflare_secrets_store_secret" "factory" {
   for_each = toset(keys(local.secret_values))
 
   account_id = var.account_id
-  store_id   = cloudflare_secrets_store.default.id
+  store_id   = var.secrets_store_id
   name       = each.key
   value      = local.secret_values[each.key]
   scopes     = ["workers"]

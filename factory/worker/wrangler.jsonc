@@ -17,7 +17,7 @@
     "run_worker_first": ["/api/*", "/webhooks/*"]
   },
   "d1_databases": [
-    { "binding": "DB", "database_name": "phil-factory", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations" }
+    { "binding": "DB", "database_name": "phil-factory", "database_id": "d95395b6-5eb2-4251-9dbe-aa634bc1586e", "migrations_dir": "migrations" }
   ],
   "durable_objects": {
     "bindings": [{ "name": "PROJECT_AGENT", "class_name": "ProjectAgent" }]
@@ -35,12 +35,13 @@
   "vars": {
     "ACCOUNT_ID": "4e6c42ace583b6bc90ce1c949a2c1adb",
     "AI_GATEWAY_ID": "default",
-    "GITHUB_APP_ID": "",
-    "GITHUB_APP_SLUG": "",
-    "LINEAR_CLIENT_ID": "",
-    "LINEAR_APP_USER_ID": "",
-    "ACCESS_TEAM_DOMAIN": "",
-    "ACCESS_AUD": ""
+    "GITHUB_APP_ID": "6028617",
+    "GITHUB_APP_SLUG": "phil-software-factory",
+    "LINEAR_CLIENT_ID": "c9d152cee08bfc703a534182ac0e3944",
+    "LINEAR_APP_USER_ID": "05a794ed-37eb-43bb-866e-899255190a80",
+    "LINEAR_APP_HANDLE": "philsoftwarefactory",
+    "ACCESS_TEAM_DOMAIN": "ahochoy-dev.cloudflareaccess.com",
+    "ACCESS_AUD": "3d2d7d050a015caaee1759363a3a2f354aaf7683778cd3806d0b6334c6a0da41"
   },
   "observability": { "enabled": true }
 }

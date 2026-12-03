@@ -221,7 +221,10 @@ type Call<T> = {
 async function judge<T>(deps: JudgeDeps, call: Call<T>): Promise<T> {
   const modelName = modelFor(call.step, deps.project.settings);
   const model = await (deps.model ? deps.model(call.step) : defaultModel(deps, call.step, modelName));
-  const runnable = model.withStructuredOutput(call.reply, { name: call.name, includeRaw: true, method: "functionCalling" });
+  // A JSON-schema reply, not a forced tool call: some routes reject a forced tool_choice (Sonnet 5.5 on
+  // Google Vertex answers 400), and makeChatModel's require_parameters keeps OpenRouter on providers
+  // that honour response_format.
+  const runnable = model.withStructuredOutput(call.reply, { name: call.name, includeRaw: true, method: "jsonSchema" });
   const messages = [
     // The static prompt is the cache prefix; cache_control marks it for Anthropic models on OpenRouter.
     new SystemMessage({ content: [{ type: "text", text: call.prompt, cache_control: { type: "ephemeral" } }] }),

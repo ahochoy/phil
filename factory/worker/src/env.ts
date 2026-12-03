@@ -17,6 +17,8 @@ interface AppEnv {
   GITHUB_APP_SLUG: string;
   LINEAR_CLIENT_ID: string;
   LINEAR_APP_USER_ID: string;
+  // The app user's display name, the handle Linear writes for a mention of the app (`@<handle>`).
+  LINEAR_APP_HANDLE: string;
   ACCESS_TEAM_DOMAIN: string;
   ACCESS_AUD: string;
 }

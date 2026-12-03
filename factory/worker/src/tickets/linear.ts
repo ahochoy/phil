@@ -88,12 +88,16 @@ export type ResolveIssue = (issueId: string) => Promise<{ teamId: string; projec
 /**
  * Verifies and maps a Linear webhook to a TicketEvent. Returns null for events Phil does not act on.
  * Throws BadSignatureError on a bad or missing signature, a stale timestamp, or a missing delivery id.
+ * `appHandles` are the app user's mention handles: Linear writes a mention of the app in the comment
+ * body as `@<display name>` (for example `@philsoftwarefactory`), and the Comment webhook carries no
+ * bodyData, so the handle is how such a mention is recognised.
  */
 export async function parseLinearWebhook(
   request: Request,
   secret: string,
   appUserId: string,
   resolveIssue?: ResolveIssue,
+  appHandles: string[] = [],
 ): Promise<TicketEvent | null> {
   if (!appUserId) throw new Error("LINEAR_APP_USER_ID is not configured");
   const raw = await request.arrayBuffer();
@@ -145,7 +149,7 @@ export async function parseLinearWebhook(
       title = resolved.title;
     }
     const body = typeof data.body === "string" ? data.body : "";
-    const mentioned = isMention(body, ["phil"]) || bodyDataMentions(data.bodyData, appUserId);
+    const mentioned = isMention(body, ["phil", ...appHandles]) || bodyDataMentions(data.bodyData, appUserId);
     return {
       deliveryId,
       kind: mentioned ? "mention" : "commented",

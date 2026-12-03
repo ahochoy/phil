@@ -344,6 +344,31 @@ describe("webhook routes", () => {
     expect(lookups[0].query).not.toContain(guest);
   });
 
+  test("a Linear mention by the app's handle (LINEAR_APP_HANDLE) is parsed as a mention", async () => {
+    const team = crypto.randomUUID();
+    const project = await seedProject("linear", team);
+    const { item } = await upsertItem(db, project.id, {
+      kind: "linear",
+      externalId: ISSUE,
+      externalKey: "ENG-123",
+      externalUrl: "https://linear.app/acme/issue/ENG-123",
+      title: "Crash on empty input",
+    });
+    const guest = crypto.randomUUID();
+    mockLinear({ team: { id: team }, project: null }, { guest: true, active: true, app: false });
+    // Linear writes an app mention as its display name; a guest's mention is the cheapest observable
+    // proof that it parsed as a mention (an ordinary comment from a guest leaves no event).
+    const payload = {
+      ...commentMention,
+      actor: { ...commentMention.actor, id: guest },
+      data: { ...commentMention.data, userId: guest, body: "@philtestapp can you take a look?" },
+    };
+
+    expect((await linear(payload)).status).toBe(202);
+    const events = await eventually(() => listEvents(db, item.id), (found) => found.length > 0);
+    expect(events.map((e) => e.kind)).toEqual(["untrusted_mention"]);
+  });
+
   test("a Linear integration's event is untrusted, with no user lookup", async () => {
     const team = crypto.randomUUID();
     const project = await seedProject("linear", team);

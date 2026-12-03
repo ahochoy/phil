@@ -5,7 +5,7 @@ output "d1_database_id" {
 
 output "secrets_store_id" {
   description = "Goes in every store_id under secrets_store_secrets in worker/wrangler.jsonc."
-  value       = cloudflare_secrets_store.default.id
+  value       = var.secrets_store_id
 }
 
 output "ai_gateway_id" {
