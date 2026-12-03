@@ -96,6 +96,42 @@ test("a cancelled row is not applied", async () => {
   expect(adapter.updates).toEqual([]);
 });
 
+test("two Applies at once write each row once", async () => {
+  const chatId = crypto.randomUUID();
+  const adapter = new FakeTicketAdapter();
+  adapter.tickets = [linearTicket(1)];
+  const rows = await proposeChanges(db, chatId, [row(1, "priority", "Urgent")], [{ priority: 1 }]);
+  const deps = { db, adapter, pickUp, chatId, projectId: project.id, sourceKind: "linear" as const };
+
+  const [a, b] = await Promise.all([applyRows(deps, rows), applyRows(deps, rows)]);
+  expect(adapter.updates).toHaveLength(1);
+  expect([...a, ...b].map((r) => r.status)).toEqual(["applied", "applied"]);
+  const events = await db.all<{ detail_json: string }>("SELECT detail_json FROM item_events WHERE kind = 'ticket_changed' AND detail_json LIKE ?", [
+    `%${chatId}%`,
+  ]);
+  expect(events).toHaveLength(1);
+});
+
+test("a Cancel that lands before the claim means no write", async () => {
+  const chatId = crypto.randomUUID();
+  const adapter = new FakeTicketAdapter();
+  adapter.tickets = [linearTicket(1)];
+  const rows = await proposeChanges(db, chatId, [row(1, "priority", "Urgent")], [{ priority: 1 }]);
+  // The rows are read, then the Cancel lands before the row is claimed.
+  const realAll = db.all.bind(db);
+  const racing = {
+    ...db,
+    all: async <T>(sql: string, params: unknown[]): Promise<T[]> => {
+      const read = await realAll<T>(sql, params);
+      if (sql.includes("id IN")) await cancelPending(db, chatId);
+      return read;
+    },
+  };
+  const after = await applyRows({ db: racing, adapter, pickUp, chatId, projectId: project.id, sourceKind: "linear" }, rows);
+  expect(after.map((r) => r.status)).toEqual(["cancelled"]);
+  expect(adapter.updates).toEqual([]);
+});
+
 test("rows from another chat are not applied", async () => {
   const adapter = new FakeTicketAdapter();
   adapter.tickets = [linearTicket(1)];

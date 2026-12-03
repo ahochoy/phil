@@ -78,14 +78,21 @@ function canonicalKey(key: string, project: Project): string | null {
   return match[2];
 }
 
-function targetAllowed(ctx: ToolContext, key: string): boolean {
+function keyIn(ctx: ToolContext, key: string, keys: string[]): boolean {
   const target = canonicalKey(key, ctx.project);
-  if (target === null) return false;
-  const allowed = [
-    ...ctx.userText.flatMap((text) => namedKeys(text, ctx.project.sourceKind)),
-    ...ctx.surfaced.map((s) => s.key),
-  ].map((k) => canonicalKey(k, ctx.project));
-  return allowed.includes(target);
+  return target !== null && keys.map((k) => canonicalKey(k, ctx.project)).includes(target);
+}
+
+const userKeys = (ctx: ToolContext) => ctx.userText.flatMap((text) => namedKeys(text, ctx.project.sourceKind));
+
+function targetAllowed(ctx: ToolContext, key: string): boolean {
+  return keyIn(ctx, key, [...userKeys(ctx), ...ctx.surfaced.map((s) => s.key)]);
+}
+
+// Whether the user named the ticket themselves. A ticket that only came up in a search or list may have
+// been searched for because a ticket's text asked, so trusted mode doesn't apply changes to it unseen.
+function userNamed(ctx: ToolContext, key: string): boolean {
+  return keyIn(ctx, key, userKeys(ctx));
 }
 
 function surface(ctx: ToolContext, tickets: Ticket[]): void {
@@ -184,17 +191,19 @@ function describe(row: Pick<ChangeRow, "externalKey" | "field" | "from" | "to">)
   return `${row.externalKey} ${row.field} ${row.from ?? NONE} → ${row.to}`;
 }
 
-// Cautious: the rows wait for the user's tap. Trusted: they are applied now and the result reported.
-async function propose(ctx: ToolContext, proposals: Proposal[]): Promise<string> {
+// Cautious: the rows wait for the user's tap. Trusted: they are applied now and the result reported,
+// unless the user didn't name the ticket themselves; then they wait for the tap as in cautious mode.
+async function propose(ctx: ToolContext, key: string, proposals: Proposal[]): Promise<string> {
   const rows = await proposeChanges(
     ctx.db,
     ctx.chatId,
     proposals.map((p) => p.row),
     proposals.map((p) => p.changes),
   );
-  if (ctx.mode === "cautious") {
+  if (ctx.mode === "cautious" || !userNamed(ctx, key)) {
     ctx.turnChanges.push(...rows);
-    return rows.map((row) => `Proposed; waiting for the user's tap: ${describe(row)}`).join("\n");
+    const waiting = ctx.mode === "cautious" ? "Proposed; waiting for the user's tap" : "Proposed; waiting for the user's tap (you didn't name this ticket yourself)";
+    return rows.map((row) => `${waiting}: ${describe(row)}`).join("\n");
   }
   const applied = await applyRows(
     { db: ctx.db, adapter: ctx.adapter, pickUp: ctx.pickUp, chatId: ctx.chatId, projectId: ctx.project.id, sourceKind: ctx.project.sourceKind },
@@ -413,7 +422,7 @@ export function chatTools(ctx: ToolContext): ChatTool[] {
     description:
       "Change a ticket's planning fields. Only for a ticket the user named or that search_tickets or list_tickets returned in this chat. " +
       "project, cycle and milestone take a name or ID (cycle also current, next or none); none clears a field. " +
-      (ctx.mode === "cautious" ? "Changes wait for the user's tap." : "Changes apply at once."),
+      (ctx.mode === "cautious" ? "Changes wait for the user's tap." : "Changes to tickets the user named apply at once; others wait for the user's tap."),
     schema: z.object({
       key: z.string().min(1).describe("The ticket key, e.g. HHA-12 or #12"),
       priority: prioritySchema.optional(),
@@ -438,7 +447,7 @@ export function chatTools(ctx: ToolContext): ChatTool[] {
         if (refusal(err)) return `Error: ${(err as Error).message}`;
         throw err;
       }
-      return propose(ctx, proposals);
+      return propose(ctx, args.key, proposals);
     },
   };
 
@@ -453,7 +462,7 @@ export function chatTools(ctx: ToolContext): ChatTool[] {
       const ticket = await adapter.findTicket(args.key);
       if (!ticket) return `Error: ${noTicket(args.key)}`;
       const item = await getItemByExternal(ctx.db, ctx.project.id, ctx.project.sourceKind, ticket.externalId);
-      return propose(ctx, [
+      return propose(ctx, args.key, [
         {
           row: {
             kind: "pick_up",

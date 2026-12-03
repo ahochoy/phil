@@ -109,8 +109,8 @@ export type ApplyDeps = { db: SqlDb; adapter: TicketAdapter; pickUp: PickUp; cha
 /**
  * Applies the given rows of this chat in the order they were proposed and returns them as they now
  * stand. Pending and failed rows run (so Apply again retries a failure); applied and cancelled rows are
- * left alone. Rows are re-read from the table, so a caller's stale copy can't run a row twice or run
- * another chat's row. Each success is recorded as a ticket_changed event, against the ticket's item
+ * left alone. Rows are re-read from the table and each is claimed atomically before its write, so a
+ * caller's stale copy, a second Apply at the same time or another chat can't run a row twice. Each success is recorded as a ticket_changed event, against the ticket's item
  * when there is one.
  */
 export async function applyRows(deps: ApplyDeps, rows: ChangeRow[]): Promise<ChangeRow[]> {
@@ -123,12 +123,21 @@ export async function applyRows(deps: ApplyDeps, rows: ChangeRow[]): Promise<Cha
   );
   const out: ChangeRow[] = [];
   for (const row of current) {
-    if (row.status !== "pending" && row.status !== "failed") {
-      out.push(fromRow(row));
+    // Claimed before the write, in one status-conditional statement: of two Applies at once only one
+    // gets the row, and a Cancel that landed first (or a row applied meanwhile) is never written. The
+    // claim marks the row applied, so nothing else can take it while the adapter call runs.
+    const claimed = await db.first<{ id: string }>(
+      "UPDATE chat_changes SET status = 'applied', error = NULL, applied_at = ? WHERE id = ? AND status IN ('pending', 'failed') RETURNING id",
+      [Date.now(), row.id],
+    );
+    if (!claimed) {
+      const now = await db.first<Row>("SELECT * FROM chat_changes WHERE id = ?", [row.id]);
+      out.push(fromRow(now ?? row));
       continue;
     }
+
+    let to = row.to_value;
     try {
-      let to = row.to_value;
       if (row.kind === "pick_up") {
         const result = await deps.pickUp(await deps.adapter.getTicket(row.external_id));
         // Picking up an item that is already active changes nothing; the row says so.
@@ -136,23 +145,26 @@ export async function applyRows(deps: ApplyDeps, rows: ChangeRow[]): Promise<Cha
       } else {
         await deps.adapter.updateTicket(row.external_id, JSON.parse(row.changes_json) as TicketChanges);
       }
-      await db.run("UPDATE chat_changes SET status = 'applied', error = NULL, to_value = ?, applied_at = ? WHERE id = ?", [to, Date.now(), row.id]);
-      const item = await getItemByExternal(db, deps.projectId, deps.sourceKind, row.external_id);
-      await appendEvent(db, item?.id ?? null, "ticket_changed", {
-        chatId: deps.chatId,
-        externalKey: row.external_key,
-        field: row.field,
-        from: row.from_value,
-        to,
-      });
-      out.push(fromRow({ ...row, status: "applied", error: null, to_value: to }));
     } catch (err) {
       // The write may have landed before the error (Linear re-checks scope after updating); the row
-      // still reads failed, with the message, and Apply again would retry it.
+      // still reads failed, with the message, and Apply again would retry it. Only our claim is undone.
       const message = err instanceof Error ? err.message : String(err);
-      await db.run("UPDATE chat_changes SET status = 'failed', error = ? WHERE id = ?", [message, row.id]);
+      await db.run("UPDATE chat_changes SET status = 'failed', error = ?, applied_at = NULL WHERE id = ? AND status = 'applied'", [message, row.id]);
       out.push(fromRow({ ...row, status: "failed", error: message }));
+      continue;
     }
+
+    // The write is done, so nothing below may mark the row failed (that would invite a second write).
+    if (to !== row.to_value) await db.run("UPDATE chat_changes SET to_value = ? WHERE id = ?", [to, row.id]);
+    const item = await getItemByExternal(db, deps.projectId, deps.sourceKind, row.external_id);
+    await appendEvent(db, item?.id ?? null, "ticket_changed", {
+      chatId: deps.chatId,
+      externalKey: row.external_key,
+      field: row.field,
+      from: row.from_value,
+      to,
+    });
+    out.push(fromRow({ ...row, status: "applied", error: null, to_value: to }));
   }
   return out;
 }
