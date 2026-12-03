@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, test } from "vitest";
 import type { Env } from "../../src/env";
 import type { Plan } from "../../src/judge/judge";
-import { githubPrClient, prBody } from "../../src/run/github-pr";
+import { githubPrClient, githubSafe, prBody } from "../../src/run/github-pr";
 import { clearInstallationTokenCache } from "../../src/tickets/github";
 
 type Call = { method: string; url: URL; headers: Headers; body: unknown };
@@ -50,6 +50,20 @@ const PLAN: Plan = {
   question: null,
 };
 
+describe("githubSafe", () => {
+  test.each([
+    ["Fix #12 crash", "refs #12 crash"],
+    ["Closing ABC-1", "refs ABC-1"],
+    ["@team please", "@​team please"],
+    ["fixing: o/r#3", "refs: o/r#3"],
+    ["Completes HHA-4 and resolved https://x.test/1", "refs HHA-4 and refs https://x.test/1"],
+    ["CLOSED #9", "refs #9"],
+    ["Fix the crash in checkout", "Fix the crash in checkout"],
+  ])("%s", (input, expected) => {
+    expect(githubSafe(input)).toBe(expected);
+  });
+});
+
 describe("prBody", () => {
   test("prBody references ticket without closing keywords", () => {
     const body = prBody({
@@ -63,7 +77,7 @@ describe("prBody", () => {
       strong: false,
     });
     expect(body.split("\n")).toContain("Ticket: HHA-1 (https://linear.app/acme/issue/HHA-1)");
-    expect(body).not.toMatch(/\b(fix(e[sd])?|close[sd]?|resolve[sd]?)\b/i);
+    expect(body).not.toMatch(/\b(fix(e[sd]|ing)?|clos(e[sd]?|ing)|resolv(e[sd]?|ing)|complet(e[sd]?|ing))\b/i);
     expect(body).toContain("A gift-wrap checkbox shows at checkout");
     expect(body).toContain("The order records the choice");
     expect(body).toContain("⚠️ No test for the empty cart");

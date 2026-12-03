@@ -1,5 +1,6 @@
 // What Phil hands the coding agent (Pi) each round: the prompt, and the script that runs Pi detached.
 import type { Plan } from "../judge/judge";
+import { shellQuote } from "./commands";
 import { REPO_DIR } from "./sandbox";
 
 export const PI_DIR = "/tmp/pi";
@@ -29,11 +30,6 @@ export function piPrompt(plan: Plan, notes: string[], feedback: string | null): 
   return parts.join("\n\n");
 }
 
-/** A string as one single-quoted shell word. */
-export function shellQuote(text: string): string {
-  return `'${text.replace(/'/g, `'\\''`)}'`;
-}
-
 export const piPaths = (round: number) => ({
   prompt: `${PI_DIR}/prompt-${round}.txt`,
   script: `${PI_DIR}/round-${round}.sh`,
@@ -60,7 +56,11 @@ export function piScript(round: number, model: string, token: string, resume: bo
   ].join("\n");
 }
 
-/** The command that starts the round's script detached, so the exec returns at once. */
+/**
+ * The command that starts the round's script detached, so the exec returns at once, in a session and
+ * process group of its own. It prints that group's ID ($!: a background job of a non-interactive shell
+ * isn't a group leader, so setsid doesn't fork), which is killed when the round ends.
+ */
 export function piLaunch(round: number): string {
-  return `setsid nohup bash -lc ${shellQuote(`bash ${piPaths(round).script}`)} > /dev/null 2>&1 < /dev/null &`;
+  return `setsid nohup bash -lc ${shellQuote(`bash ${piPaths(round).script}`)} > /dev/null 2>&1 < /dev/null & echo $!`;
 }

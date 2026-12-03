@@ -2,8 +2,9 @@ import { applyD1Migrations, runDurableObjectAlarm, runInDurableObject, type D1Mi
 import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, test } from "vitest";
 import { type Path, type Run, appendEvent, createProject, createRun, getItem, getRun, listRunEvents, setItem, upsertItem } from "../../src/db/repo";
-import { d1Sql } from "../../src/db/sql";
+import { type SqlDb, d1Sql } from "../../src/db/sql";
 import type { Note, Plan, Review } from "../../src/judge/judge";
+import { ISOLATED_GIT, SWEEP_COMMAND } from "../../src/run/commands";
 import type { PrClient } from "../../src/run/github-pr";
 import type { RunAgent } from "../../src/run/run-agent";
 import type { Ticket } from "../../src/tickets/types";
@@ -15,6 +16,10 @@ import { FakeTicketAdapter, linearTicket } from "../support/fake-ticket-adapter"
 const db = d1Sql(env.DB);
 // Far enough ahead that no alarm the agent sets fires on its own; the tests step it with runDurableObjectAlarm.
 const FUTURE = Date.now() + 365 * 24 * 3600_000;
+const BASE = "b".repeat(40);
+const TREE = "a".repeat(40);
+const COMMIT = "c".repeat(40);
+const PI_PGID = 4242;
 
 beforeAll(async () => {
   const { TEST_MIGRATIONS } = env as unknown as { TEST_MIGRATIONS: D1Migration[] };
@@ -46,9 +51,22 @@ type Opts = {
   plan?: Partial<Plan>;
   logs?: Record<number, string>;
   existingBranches?: string[];
-  // A feed line whose write throws.
-  failFeed?: string;
+  title?: string;
 };
+
+type Fault = (sql: string, params: unknown[]) => boolean;
+
+// Throws once for the first fault that matches, removing it.
+function trip(faults: Fault[], sql: string, params: unknown[]): void {
+  const i = faults.findIndex((f) => f(sql, params));
+  if (i >= 0) {
+    faults.splice(i, 1);
+    throw new Error("injected fault");
+  }
+}
+
+// The write of an `error` feed line (the first thing fail() writes).
+const errorFeedLine: Fault = (sql, params) => sql.startsWith("INSERT INTO run_events") && params[3] === "error";
 
 async function setup(opts: Opts = {}) {
   const project = await createProject(db, {
@@ -62,7 +80,7 @@ async function setup(opts: Opts = {}) {
     policyMd: "",
     settings: { models: { build: "test/pi-model" } },
   });
-  const ticket: Ticket = linearTicket(1, { title: "Gift wrap" });
+  const ticket: Ticket = linearTicket(1, { title: opts.title ?? "Gift wrap" });
   const { item } = await upsertItem(db, project.id, {
     kind: "linear",
     externalId: ticket.externalId,
@@ -77,35 +95,69 @@ async function setup(opts: Opts = {}) {
   const adapter = new CommentingAdapter();
   adapter.tickets = [ticket];
 
+  // Faults injected into the agent's database calls, each thrown once.
+  const dbFaults: Fault[] = [];
+  const agentDb: SqlDb = {
+    ...db,
+    async first(sql, params) {
+      trip(dbFaults, sql, params);
+      return db.first(sql, params);
+    },
+    async run(sql, params) {
+      trip(dbFaults, sql, params);
+      return db.run(sql, params);
+    },
+    async batch(statements) {
+      for (const s of statements) trip(dbFaults, s.sql, s.params);
+      return db.batch(statements);
+    },
+  };
+  // Simulates a crash in the middle of a step: something throws, and the failure can't be recorded
+  // either (its first write fails), so the alarm is re-armed and the step replays.
+  const crashOnce = (fault: Fault) => dbFaults.push(fault, errorFeedLine);
+
   // What the agent's storage held at chosen moments, read from inside the scripted sandbox.
-  const seen = { tokens: [] as (string | null)[], scripts: [] as string[], pushBranch: [] as (string | null)[] };
+  const seen = { tokens: [] as (string | null)[], scripts: [] as string[], prompts: [] as string[], pushBranch: [] as (string | null)[] };
   let agentRef: RunAgent | null = null;
   const kv = () => (agentRef as unknown as { ctx: DurableObjectState }).ctx.storage.kv;
+  const crash = { launch: false };
 
   const sandbox = new FakeSandbox();
   sandbox.files.set("/workspace/repo/package.json", '{"name":"r","scripts":{"test":"vitest"}}');
   const logs = opts.logs ?? {};
   sandbox
-    .script("git clone", {})
+    .script("rm -rf /workspace/repo && git clone", {})
     .script("git checkout -b", {})
+    .script("git rev-parse HEAD", { stdout: `${BASE}\n` })
     .script("ls -A", { stdout: "package.json\nsrc\n" })
-    .script("npm ci", {})
+    .script("setsid bash -lc 'npm ci'", {})
     .script("setsid nohup", (command, _o, box) => {
       const round = Number(/round-(\d+)\.sh/.exec(command)?.[1]);
       seen.tokens.push(kv().get<string>("roundToken") ?? null);
       seen.scripts.push(box.files.get(`/tmp/pi/round-${round}.sh`) ?? "");
+      seen.prompts.push(box.files.get(`/tmp/pi/prompt-${round}.txt`) ?? "");
       const log = logs[round] ?? okEdit;
       if (log !== "hang") {
         box.files.set(`/tmp/pi/round-${round}.jsonl`, log);
         box.files.set(`/tmp/pi/round-${round}.exit`, "0\n");
       }
-      return {};
+      if (crash.launch) {
+        crash.launch = false;
+        throw new Error("connection lost after the launch");
+      }
+      return { stdout: `${PI_PGID}\n` };
     })
-    .script("npm test", { stdout: "2 passed" })
-    .script("git add -N . && git diff HEAD", { stdout: "diff --git a/src/a.ts b/src/a.ts\n+x\n" })
-    .script("git add -A", {})
-    .script("git branch -m", {})
-    .script("git push origin", () => {
+    .script("kill -KILL", {})
+    .script("setsid bash -lc 'npm test'", { stdout: "2 passed" })
+    .script("git add -A && git write-tree", { stdout: `${TREE}\n` })
+    .script(`git diff ${BASE} ${TREE}`, { stdout: "diff --git a/src/a.ts b/src/a.ts\n+x\n" })
+    .script(SWEEP_COMMAND, {})
+    .script("GIT_AUTHOR_NAME=phil", { stdout: `${COMMIT}\n` })
+    .script(`${ISOLATED_GIT} update-ref`, {})
+    .script("rm -rf /workspace/push", {})
+    .script(`${ISOLATED_GIT} fetch`, {})
+    .script(`${ISOLATED_GIT} rev-parse`, { stdout: `${COMMIT}\n${TREE}\n${BASE}\n` })
+    .script(`${ISOLATED_GIT} push`, () => {
       seen.pushBranch.push(kv().get<string>("pushBranch") ?? null);
       return {};
     })
@@ -129,6 +181,7 @@ async function setup(opts: Opts = {}) {
 
   const branches = new Set(opts.existingBranches ?? []);
   const prs: { repo: string; head: string; base: string; title: string; body: string; draft: boolean }[] = [];
+  const githubFaults = { defaultBranch: false };
   const github: PrClient = {
     async branchExists(_repo, branch) {
       return branches.has(branch);
@@ -141,6 +194,10 @@ async function setup(opts: Opts = {}) {
       return { state: "open", merged: false };
     },
     async defaultBranch() {
+      if (githubFaults.defaultBranch) {
+        githubFaults.defaultBranch = false;
+        throw new Error("GitHub repo lookup failed: 502");
+      }
       return "main";
     },
   };
@@ -156,13 +213,7 @@ async function setup(opts: Opts = {}) {
       github,
       adapter: async () => adapter,
       now: () => clock.t,
-      db: {
-        ...db,
-        async batch(statements) {
-          if (opts.failFeed && statements.some((s) => s.params.includes(opts.failFeed))) throw new Error("D1 unavailable");
-          return db.batch(statements);
-        },
-      },
+      db: agentDb,
       onFinished: async (projectId) => {
         finished.push(projectId);
       },
@@ -172,15 +223,41 @@ async function setup(opts: Opts = {}) {
 
   const alarm = () => runDurableObjectAlarm(stub);
   // Steps the agent until it schedules nothing more.
-  const drive = async (max = 60) => {
+  const drive = async (max = 80) => {
     for (let i = 0; i < max; i++) if (!(await alarm())) return;
     throw new Error("run did not settle");
   };
   const current = async () => (await getRun(db, run.id)) as Run;
   const feed = async () => (await listRunEvents(db, run.id)).map((e) => e.text);
+  const commands = () => sandbox.execs.map((e) => e.command);
   const launches = () => sandbox.execs.filter((e) => e.command.startsWith("setsid nohup"));
   const storage = <T>(key: string) => runInDurableObject(stub, (_a: RunAgent, state) => state.storage.kv.get<T>(key));
-  return { project, item, run, stub, sandbox, adapter, calls, prs, clock, finished, seen, alarm, drive, current, feed, launches, storage };
+  const alarmAt = () => runInDurableObject(stub, (_a: RunAgent, state) => state.storage.getAlarm());
+  return {
+    project,
+    item,
+    run,
+    stub,
+    sandbox,
+    adapter,
+    calls,
+    prs,
+    clock,
+    finished,
+    seen,
+    dbFaults,
+    crashOnce,
+    crash,
+    githubFaults,
+    alarm,
+    drive,
+    current,
+    feed,
+    commands,
+    launches,
+    storage,
+    alarmAt,
+  };
 }
 
 // `expected` appear in `lines` in this order (other lines may come between).
@@ -202,11 +279,16 @@ describe("RunAgent", { timeout: 30_000 }, () => {
     await t.drive();
 
     expectInOrder(await t.feed(), [
+      "Stage: Setup",
       "Branch phil/hha-1 created",
+      "Stage: Plan",
       "Plan ready: 2 acceptance criteria",
+      "Stage: Build",
       "Coding agent started (round 1)",
       "Edited src/a.ts",
+      "Stage: Review",
       "Check: npm test (exit 0)",
+      "Stage: PR",
       "PR #7 opened",
     ]);
     expect(t.adapter.comments).toEqual(["Started building.", "PR opened: https://github.com/o/r/pull/7"]);
@@ -218,37 +300,65 @@ describe("RunAgent", { timeout: 30_000 }, () => {
     }
     expect((await getItem(db, t.item.id))?.state).toBe("pr_open");
     expect(t.finished).toEqual([t.project.id]);
+    // Retries start from a fresh sandbox, so this one goes.
+    expect(t.sandbox.destroyed).toBe(true);
 
-    // Setup: clone from /workspace, the branch, the manifests and listing for the plan, then install.
-    const clone = t.sandbox.execs.find((e) => e.command.startsWith("git clone"))!;
-    expect(clone.command).toContain("https://github.com/o/r.git");
-    expect(clone.command).toContain("--depth 50");
+    // Setup: a fresh clone from /workspace, the branch, the manifests and listing for the plan, then install.
+    const clone = t.sandbox.execs.find((e) => e.command.includes("git clone"))!;
+    expect(clone.command).toBe("rm -rf /workspace/repo && git clone --depth 50 https://github.com/o/r.git /workspace/repo");
     expect(clone.cwd).toBe("/workspace");
     expect(t.calls.plan).toEqual([{ summary: "Gift wrap at checkout.", notes: [], files: ["package.json", "(top-level listing)"] }]);
-    expect(t.sandbox.execs.find((e) => e.command === "npm ci")?.timeoutS).toBe(600);
+    const install = t.sandbox.execs.find((e) => e.command.startsWith("setsid bash -lc 'npm ci'"))!;
+    expect(install.timeoutS).toBe(600);
+    // Install and the check run in their own process group, killed when they end.
+    expect(install.command).toBe("setsid bash -lc 'npm ci' < /dev/null & pid=$!; wait $pid; code=$?; kill -KILL -- -$pid 2>/dev/null; exit $code");
 
     // The round: a fresh token in storage while Pi runs, handed over only in the uploaded script.
     expect(t.launches()).toHaveLength(1);
     const [token] = t.seen.tokens;
     expect(token).toMatch(/^[0-9a-f]{32,}$/);
     expect(t.launches()[0].command).not.toContain(token as string);
-    expect(t.launches()[0].command).toMatch(/^setsid nohup bash -lc .* > \/dev\/null 2>&1 < \/dev\/null &$/);
+    expect(t.launches()[0].command).toMatch(/^setsid nohup bash -lc .* > \/dev\/null 2>&1 < \/dev\/null & echo \$!$/);
     expect(t.seen.scripts[0]).toContain(`OPENROUTER_API_KEY='${token}'`);
     expect(t.seen.scripts[0]).toContain("pi --mode json --provider openrouter --model 'test/pi-model'");
     expect(t.seen.scripts[0]).not.toContain("--continue");
-    expect(t.sandbox.files.get("/tmp/pi/prompt-1.txt")).toContain("A gift-wrap checkbox shows at checkout");
+    expect(t.seen.prompts[0]).toContain("A gift-wrap checkbox shows at checkout");
     expect(await t.storage("roundToken")).toBeUndefined();
     expect(await t.storage<{ jsonl: string }>("transcript:1")).toMatchObject({ jsonl: okEdit, truncated: false });
+    // Pi's process group is killed once its round ends, before the check.
+    const cmds = t.commands();
+    expect(cmds.indexOf(`kill -KILL -- -${PI_PGID} 2>/dev/null || true`)).toBeGreaterThan(cmds.findIndex((c) => c.startsWith("setsid nohup")));
+    expect(cmds.indexOf(`kill -KILL -- -${PI_PGID} 2>/dev/null || true`)).toBeLessThan(cmds.findIndex((c) => c.startsWith("setsid bash -lc 'npm test'")));
 
-    // The PR: committed as phil, pushed only while pushBranch is set, against the default branch.
-    expect(t.sandbox.execs.find((e) => e.command.startsWith("git add -A"))?.command).toContain("user.email=phil@users.noreply.github.com");
-    expect(t.sandbox.execs.find((e) => e.command.startsWith("git push"))?.command).toBe("git push origin 'phil/hha-1'");
+    // The reviewed tree is recorded, and the diff reviewed is of that tree against the cloned commit.
+    expect(cmds).toContain("git add -A && git write-tree");
+    expect(cmds).toContain(`git diff ${BASE} ${TREE}`);
+
+    // The PR: leftovers stopped first, the reviewed tree committed with plumbing, pushed from a fresh repo.
+    const sweep = cmds.indexOf(SWEEP_COMMAND);
+    const commit = cmds.findIndex((c) => c.startsWith("GIT_AUTHOR_NAME=phil"));
+    expect(sweep).toBeGreaterThanOrEqual(0);
+    expect(sweep).toBeLessThan(commit);
+    expect(cmds[commit]).toBe(
+      "GIT_AUTHOR_NAME=phil GIT_AUTHOR_EMAIL=phil@users.noreply.github.com GIT_COMMITTER_NAME=phil GIT_COMMITTER_EMAIL=phil@users.noreply.github.com " +
+        `${ISOLATED_GIT} commit-tree ${TREE} -p ${BASE} -m 'HHA-1: Gift wrap'`,
+    );
+    expect(cmds).toContain(`${ISOLATED_GIT} update-ref refs/phil/reviewed ${COMMIT}`);
+    expect(cmds).toContain(`rm -rf /workspace/push && ${ISOLATED_GIT} init -q /workspace/push`);
+    const push = t.sandbox.execs.find((e) => e.command.startsWith(`${ISOLATED_GIT} push`))!;
+    expect(push.command).toBe(`${ISOLATED_GIT} push https://github.com/o/r.git ${COMMIT}:refs/heads/phil/hha-1`);
+    expect(push.cwd).toBe("/workspace/push");
+    expect(t.sandbox.execs.find((e) => e.command.startsWith(`${ISOLATED_GIT} fetch`))).toMatchObject({
+      command: `${ISOLATED_GIT} fetch -q /workspace/repo refs/phil/reviewed`,
+      cwd: "/workspace/push",
+    });
+    expect(ISOLATED_GIT).toBe("GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c commit.gpgSign=false");
+    expect(cmds.some((c) => /git push origin|--force/.test(c))).toBe(false);
     expect(t.seen.pushBranch).toEqual(["phil/hha-1"]);
     expect(await t.storage("pushBranch")).toBeUndefined();
     expect(t.prs).toHaveLength(1);
     expect(t.prs[0]).toMatchObject({ repo: "o/r", head: "phil/hha-1", base: "main", title: "HHA-1: Gift wrap", draft: false });
     expect(t.prs[0].body).toContain("Ticket: HHA-1 (https://linear.app/acme/issue/HHA-1)");
-    expect(t.sandbox.destroyed).toBe(false);
   });
 
   test("revise loops up to 2 feedback rounds on full path then opens PR with concerns", async () => {
@@ -264,7 +374,7 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       [2, 3, false],
       [3, 3, false],
     ]);
-    expect(t.sandbox.files.get("/tmp/pi/prompt-2.txt")).toContain("Fix thing 1.");
+    expect(t.seen.prompts[1]).toContain("Fix thing 1.");
     expectInOrder(await t.feed(), ["Review: revise (round 1)", "Coding agent started (round 2)", "Review: revise (round 2)", "Coding agent started (round 3)", "PR #7 opened"]);
     expect((await t.current()).status).toBe("pr_open");
     expect(t.prs[0].body).toContain("⚠️ Concern 3");
@@ -309,12 +419,12 @@ describe("RunAgent", { timeout: 30_000 }, () => {
 
   test("install fails: check skipped, PR body says check not run", async () => {
     const t = await setup();
-    t.sandbox.scriptFirst("npm ci", { exitCode: 1, stderr: "ERESOLVE" });
+    t.sandbox.scriptFirst("setsid bash -lc 'npm ci'", { exitCode: 1, stderr: "ERESOLVE" });
 
     await t.drive();
 
     expect(await t.feed()).toContain("Install failed (exit 1); the check will be skipped");
-    expect(t.sandbox.execs.some((e) => e.command === "npm test")).toBe(false);
+    expect(t.commands().some((c) => c.includes("npm test"))).toBe(false);
     expect(t.calls.review[0].checkRan).toBe(false);
     expect((await t.current()).status).toBe("pr_open");
     expect(t.prs[0].body).toContain("The check was not run: install failed (exit 1)");
@@ -322,7 +432,7 @@ describe("RunAgent", { timeout: 30_000 }, () => {
 
   test("empty diff fails with No changes made", async () => {
     const t = await setup();
-    t.sandbox.scriptFirst("git add -N . && git diff HEAD", { stdout: "" });
+    t.sandbox.scriptFirst(`git diff ${BASE} ${TREE}`, { stdout: "" });
 
     await t.drive();
 
@@ -341,13 +451,14 @@ describe("RunAgent", { timeout: 30_000 }, () => {
     await t.drive();
 
     expect(await t.current()).toMatchObject({ status: "failed", outcome: "Coding agent timed out" });
-    expect(t.sandbox.execs.some((e) => e.command === "pkill -f '[p]i --mode json' || true")).toBe(true);
+    expect(t.commands()).toContain("pkill -f '[p]i --mode json' || true");
+    expect(t.commands()).toContain(`kill -KILL -- -${PI_PGID} 2>/dev/null || true`);
     expect(await t.storage("roundToken")).toBeUndefined();
   });
 
   test("a failed clone fails the run", async () => {
     const t = await setup();
-    t.sandbox.scriptFirst("git clone", { exitCode: 128, stderr: "fatal: repository not found" });
+    t.sandbox.scriptFirst("rm -rf /workspace/repo && git clone", { exitCode: 128, stderr: "fatal: repository not found" });
 
     await t.drive();
 
@@ -365,24 +476,134 @@ describe("RunAgent", { timeout: 30_000 }, () => {
     expect(t.launches()).toHaveLength(0);
   });
 
-  test("an error after the PR is recorded doesn't turn the run into a failure", async () => {
-    const t = await setup({ failFeed: "PR #7 opened" });
-
-    await t.drive();
-
-    expect(await t.current()).toMatchObject({ status: "pr_open", outcome: "PR #7 opened", prNumber: 7 });
-    expect((await getItem(db, t.item.id))?.state).toBe("pr_open");
-    expect(t.sandbox.destroyed).toBe(false);
-  });
-
   test("a branch that already exists on GitHub gets the next free suffix", async () => {
     const t = await setup({ existingBranches: ["phil/hha-1", "phil/hha-1-2"] });
 
     await t.drive();
 
-    expect(t.sandbox.execs.some((e) => e.command === "git branch -m 'phil/hha-1-3'")).toBe(true);
+    expect(t.commands()).toContain(`${ISOLATED_GIT} push https://github.com/o/r.git ${COMMIT}:refs/heads/phil/hha-1-3`);
     expect(t.seen.pushBranch).toEqual(["phil/hha-1-3"]);
     expect(t.prs[0].head).toBe("phil/hha-1-3");
     expect((await t.current()).branch).toBe("phil/hha-1-3");
+  });
+
+  test("a fetched tree that isn't the reviewed one fails the run without pushing", async () => {
+    const t = await setup();
+    t.sandbox.scriptFirst(`${ISOLATED_GIT} rev-parse`, { stdout: `${COMMIT}\n${"f".repeat(40)}\n${BASE}\n` });
+
+    await t.drive();
+
+    expect(await t.current()).toMatchObject({ status: "failed", outcome: "Reviewed code changed before push" });
+    expect(t.commands().some((c) => c.startsWith(`${ISOLATED_GIT} push`))).toBe(false);
+    expect(t.seen.pushBranch).toEqual([]);
+    expect(t.prs).toHaveLength(0);
+  });
+
+  test("leftover processes that can't be stopped fail the run before the commit", async () => {
+    const t = await setup();
+    t.sandbox.scriptFirst(SWEEP_COMMAND, { exitCode: 1, stdout: "survivors: 77" });
+
+    await t.drive();
+
+    expect(await t.current()).toMatchObject({ status: "failed", outcome: "Couldn't stop leftover processes before the push" });
+    expect(t.commands().some((c) => c.startsWith("GIT_AUTHOR_NAME=phil"))).toBe(false);
+  });
+
+  test("ticket text reaching GitHub is defused", async () => {
+    const t = await setup({ title: "Fix #12 crash @team" });
+
+    await t.drive();
+
+    expect(t.prs[0].title).toBe("HHA-1: refs #12 crash @​team");
+    expect(t.commands().find((c) => c.startsWith("GIT_AUTHOR_NAME=phil"))).toContain("-m 'HHA-1: refs #12 crash @​team'");
+  });
+
+  describe("replay after a crash mid-step", () => {
+    test("setup: re-clones from scratch and posts Started building once", async () => {
+      const t = await setup();
+      // Crash after the comment, when the stage moves on.
+      t.crashOnce((sql) => sql.startsWith("UPDATE runs SET stage"));
+
+      await t.drive();
+
+      expect(t.dbFaults).toEqual([]);
+      expect(t.commands().filter((c) => c.includes("git clone"))).toHaveLength(2);
+      expect(t.adapter.comments).toEqual(["Started building.", "PR opened: https://github.com/o/r/pull/7"]);
+      expect(t.launches()).toHaveLength(1);
+      expect((await t.current()).status).toBe("pr_open");
+    });
+
+    test("launch: a replay after Pi started doesn't start it again", async () => {
+      const t = await setup();
+      t.crash.launch = true;
+      t.dbFaults.push(errorFeedLine);
+
+      await t.drive();
+
+      expect(t.crash.launch).toBe(false);
+      expect(t.dbFaults).toEqual([]);
+      expect(t.launches()).toHaveLength(1);
+      expect(new Set(t.seen.tokens).size).toBe(1);
+      expect(await t.current()).toMatchObject({ status: "pr_open", round: 1 });
+      expect(t.prs).toHaveLength(1);
+    });
+
+    test("pr after the push: no second commit or push, one PR", async () => {
+      const t = await setup();
+      t.githubFaults.defaultBranch = true;
+      t.dbFaults.push(errorFeedLine);
+
+      await t.drive();
+
+      expect(t.githubFaults.defaultBranch).toBe(false);
+      expect(t.dbFaults).toEqual([]);
+      expect(t.commands().filter((c) => c.startsWith(`${ISOLATED_GIT} push`))).toHaveLength(1);
+      expect(t.commands().filter((c) => c.startsWith("GIT_AUTHOR_NAME=phil"))).toHaveLength(1);
+      expect(t.prs).toHaveLength(1);
+      expect((await t.current()).status).toBe("pr_open");
+      expect(t.adapter.comments).toHaveLength(2);
+    });
+
+    test("pr after the PR opened: never marked failed, one PR, one comment", async () => {
+      const t = await setup();
+      t.dbFaults.push((sql) => sql.startsWith("UPDATE runs SET pr_number"));
+
+      await t.drive();
+
+      expect(t.dbFaults).toEqual([]);
+      expect(t.prs).toHaveLength(1);
+      expect(await t.current()).toMatchObject({ status: "pr_open", prNumber: 7, outcome: "PR #7 opened" });
+      expect(t.adapter.comments).toEqual(["Started building.", "PR opened: https://github.com/o/r/pull/7"]);
+      expect(await t.feed()).not.toContain("Reviewed code changed before push");
+      expect(t.finished).toEqual([t.project.id]);
+    });
+
+    test("after the PR comment: comment and onFinished once, run stays pr_open", async () => {
+      const t = await setup();
+      t.dbFaults.push((sql, params) => sql.startsWith("INSERT INTO run_events") && params.includes("PR #7 opened"));
+
+      await t.drive();
+
+      expect(t.dbFaults).toEqual([]);
+      expect(await t.current()).toMatchObject({ status: "pr_open", outcome: "PR #7 opened", prNumber: 7 });
+      expect((await getItem(db, t.item.id))?.state).toBe("pr_open");
+      expect(t.adapter.comments).toEqual(["Started building.", "PR opened: https://github.com/o/r/pull/7"]);
+      expect(await t.feed()).toContain("PR #7 opened");
+      expect(t.finished).toEqual([t.project.id]);
+      expect(t.sandbox.destroyed).toBe(true);
+    });
+  });
+
+  test("an error outside a step re-arms the alarm instead of leaving the run stuck", async () => {
+    const t = await setup();
+    t.dbFaults.push((sql) => sql.startsWith("SELECT * FROM items"));
+
+    expect(await t.alarm()).toBe(true);
+    expect(t.dbFaults).toEqual([]);
+    expect(await t.alarmAt()).toBe(t.clock.t + 30_000);
+    expect((await t.current()).status).toBe("running");
+
+    await t.drive();
+    expect((await t.current()).status).toBe("pr_open");
   });
 });

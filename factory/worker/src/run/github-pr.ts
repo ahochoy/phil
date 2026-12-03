@@ -51,16 +51,22 @@ export function githubPrClient(env: Env, fetchImpl: typeof fetch = fetch): PrCli
   };
 }
 
-// GitHub's closing keywords (and Linear's magic words, the same three) only act when a reference follows:
-// `#12`, `owner/repo#12`, a key like `HHA-12`, or a URL. Model-written text that says "Fixes #12" would
-// close the ticket on merge, which is phase 3's call, so the keyword becomes the non-closing "refs".
+// GitHub's closing keywords and Linear's magic words (close, fix, resolve, complete, in every form) only
+// act when a reference follows: `#12`, `owner/repo#12`, a key like `HHA-12`, or a URL. Text that says
+// "Fixes #12" would close the ticket on merge, which is phase 3's call, so the keyword becomes the
+// non-closing "refs".
 const CLOSING_REFERENCE =
-  /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b(?=\s*:?\s*(?:[\w.-]+\/[\w.-]+)?#\d+|\s*:?\s*[A-Za-z][A-Za-z0-9]*-\d+\b|\s*:?\s*https?:\/\/)/gi;
+  /\b(?:clos(?:e[sd]?|ing)|fix(?:e[sd]|ing)?|resolv(?:e[sd]?|ing)|complet(?:e[sd]?|ing))\b(?=\s*:?\s*(?:(?:[\w.-]+\/[\w.-]+)?#\d+|[A-Za-z][A-Za-z0-9]*-\d+\b|https?:\/\/))/gi;
 
-/** Model-written text made safe for the PR body: no closing keywords, no @mentions that would notify. */
-function safe(text: string): string {
+/**
+ * Ticket- or model-written text made safe for GitHub (commit message, PR title, PR body): no closing
+ * keyword before a reference, and no @mention that would notify someone.
+ */
+export function githubSafe(text: string): string {
   return text.replace(CLOSING_REFERENCE, "refs").replace(/@(?=[A-Za-z0-9])/g, "@​");
 }
+
+const safe = githubSafe;
 
 export type PrCheck = {
   ran: boolean;
@@ -87,7 +93,7 @@ export function prBody(input: {
   const { check } = input;
   const command = check.command ? `\`${safe(check.command)}\`` : "The check";
   const checkLine = !check.ran
-    ? `⚠️ The check was not run: ${check.skipped ?? "no check command"}.`
+    ? `⚠️ The check was not run: ${safe(check.skipped ?? "no check command")}.`
     : check.exitCode === 0
       ? `${command} passed.`
       : `⚠️ ${command} failed (exit ${check.exitCode ?? "unknown"}).`;
@@ -96,7 +102,7 @@ export function prBody(input: {
   return [
     safe(input.plan.task),
     "",
-    `Ticket: ${input.ticketKey} (${input.ticketUrl})`,
+    `Ticket: ${safe(input.ticketKey)} (${safe(input.ticketUrl)})`,
     "",
     "### Acceptance criteria",
     input.plan.acceptanceCriteria.map((c) => `- ${safe(c)}`).join("\n"),
