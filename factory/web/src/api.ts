@@ -140,19 +140,31 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     init.headers = { "Content-Type": "application/json" };
     init.body = JSON.stringify(body);
   }
-  const response = await fetch(path, init);
-  if (response.status === 401) {
-    // The Access session ended: a reload sends the person to sign in again.
-    try {
-      window.location.reload();
-    } catch {
-      // not a real browser
+  // A server that never answers must not hang a page that polls: the request is aborted and rejects like a
+  // network error. Reads give up quickly; steering calls (which can wait on the build's agent) get longer.
+  const controller = new AbortController();
+  init.signal = controller.signal;
+  const timer = setTimeout(() => controller.abort(), method === "GET" ? GET_TIMEOUT_MS : WRITE_TIMEOUT_MS);
+  try {
+    const response = await fetch(path, init);
+    if (response.status === 401) {
+      // The Access session ended: a reload sends the person to sign in again.
+      try {
+        window.location.reload();
+      } catch {
+        // not a real browser
+      }
     }
+    const data = (await response.json().catch(() => null)) as { error?: string } | null;
+    if (!response.ok) throw new ApiError(response.status, data?.error ?? `request failed (${response.status})`);
+    return data as T;
+  } finally {
+    clearTimeout(timer);
   }
-  const data = (await response.json().catch(() => null)) as { error?: string } | null;
-  if (!response.ok) throw new ApiError(response.status, data?.error ?? `request failed (${response.status})`);
-  return data as T;
 }
+
+const GET_TIMEOUT_MS = 15_000;
+const WRITE_TIMEOUT_MS = 30_000;
 
 export const api = {
   listProjects: async () => (await request<{ projects: Project[] }>("GET", "/api/projects")).projects,

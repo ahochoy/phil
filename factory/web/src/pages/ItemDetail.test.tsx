@@ -416,6 +416,58 @@ describe("ItemDetail", () => {
     expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual(["/api/items/i1", "/api/items/i1?after=2", "/api/items/i1?after=2"]);
   });
 
+  it("a request that never answers times out, says it could not refresh, and polling resumes", async () => {
+    useClock();
+    let calls = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls += 1;
+      if (calls === 1) return new Response(JSON.stringify(detail({ feed: [runEvent(1, "one")] })), { status: 200, headers: { "Content-Type": "application/json" } });
+      // The server never answers; only the page's own timeout ends the request.
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    await screen.findByText("one");
+
+    await act(() => vi.advanceTimersByTimeAsync(2_100)); // the tick that hangs
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText("Could not refresh. Trying again.")).not.toBeInTheDocument();
+    await act(() => vi.advanceTimersByTimeAsync(15_000));
+    expect(screen.getByText("Could not refresh. Trying again.")).toBeInTheDocument();
+    const before = fetchMock.mock.calls.length;
+    await act(() => vi.advanceTimersByTimeAsync(2_100));
+    expect(fetchMock.mock.calls.length).toBeGreaterThan(before);
+  });
+
+  it("a late failure from an older request does not mark the page as failed to refresh", async () => {
+    useClock();
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    let gets = 0;
+    const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "POST") return json({ ok: true });
+      gets += 1;
+      if (gets === 2) {
+        // The poll that fails, but only after the nudge's reload has already succeeded.
+        await new Promise((resolve) => setTimeout(resolve, 3_000));
+        throw new TypeError("network down");
+      }
+      return json(detail());
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    const box = await screen.findByRole("textbox", { name: "Nudge" });
+
+    await act(() => vi.advanceTimersByTimeAsync(2_100)); // the slow poll starts
+    await user.type(box, "hi");
+    await user.click(screen.getByRole("button", { name: "Send" })); // posts, then reloads at once
+    await act(() => vi.advanceTimersByTimeAsync(3_500)); // the poll's failure arrives
+    expect(gets).toBeGreaterThanOrEqual(3);
+    expect(screen.queryByText("Could not refresh. Trying again.")).not.toBeInTheDocument();
+  });
+
   it("a new attempt starts a new feed", async () => {
     useClock();
     stubFetch({

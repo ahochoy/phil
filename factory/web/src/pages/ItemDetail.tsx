@@ -188,7 +188,8 @@ export function ItemDetail() {
       setError(null);
       setRefreshFailed(false);
     } catch (err) {
-      if (mine !== epoch.current) return;
+      // A failure of a request already overtaken by a newer answer says nothing about the server now.
+      if (mine !== epoch.current || request < applied.current) return;
       // A page that never loaded says why; one that did keeps what it shows and tries again.
       if (loaded.current) setRefreshFailed(true);
       else setError(err instanceof Error ? err.message : "could not load the item");
