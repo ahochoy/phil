@@ -14,6 +14,7 @@ type Values = {
   contextMd: string;
   policyMd: string;
   models: Record<Step, string>;
+  actionMode: "cautious" | "trusted";
 };
 
 const emptyModels = (): Record<Step, string> => ({ converse: "", readiness: "", triage: "", classify_mention: "", match_ticket: "" });
@@ -28,6 +29,7 @@ const blank: Values = {
   contextMd: "",
   policyMd: "",
   models: emptyModels(),
+  actionMode: "cautious",
 };
 
 function fromProject(project: Project): Values {
@@ -42,6 +44,7 @@ function fromProject(project: Project): Values {
     contextMd: project.contextMd,
     policyMd: project.policyMd,
     models: { ...emptyModels(), ...project.settings.models },
+    actionMode: project.settings.actionMode ?? "cautious",
   };
 }
 
@@ -49,8 +52,13 @@ function toInput(values: Values, existing: Project | null): ProjectInput {
   const models: Partial<Record<Step, string>> = {};
   for (const step of STEPS) if (values.models[step].trim()) models[step] = values.models[step].trim();
   // settings replaces the whole object on the server: keep the parts this form does not edit.
-  const { models: _old, ...rest } = existing?.settings ?? {};
-  const settings = Object.keys(models).length > 0 ? { ...rest, models } : rest;
+  const { models: _old, actionMode: _oldMode, ...rest } = existing?.settings ?? {};
+  // Cautious is the default, so it is stored as the key being absent.
+  const settings = {
+    ...rest,
+    ...(Object.keys(models).length > 0 ? { models } : {}),
+    ...(values.actionMode === "trusted" ? { actionMode: "trusted" as const } : {}),
+  };
   const parent = values.sourceKind === "linear" ? values.sourceParentRef.trim() : "";
   return {
     name: values.name,
@@ -174,6 +182,15 @@ export function ProjectForm() {
         <Textarea label="Spec" rows={6} resize="vertical" value={values.specMd} onChange={(e) => set("specMd", e.currentTarget.value)} />
         <Textarea label="Context" rows={6} resize="vertical" value={values.contextMd} onChange={(e) => set("contextMd", e.currentTarget.value)} />
         <Textarea label="Policy" rows={6} resize="vertical" value={values.policyMd} onChange={(e) => set("policyMd", e.currentTarget.value)} />
+        <NativeSelect
+          label="Changes from chat"
+          data={[
+            { value: "cautious", label: "Cautious: I tap to apply" },
+            { value: "trusted", label: "Trusted: Phil applies and tells me" },
+          ]}
+          value={values.actionMode}
+          onChange={(e) => set("actionMode", e.currentTarget.value as "cautious" | "trusted")}
+        />
         <Fieldset legend="Model overrides (blank uses the default)">
           <Stack gap="xs">
             {STEPS.map((step) => (

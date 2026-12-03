@@ -45,6 +45,7 @@ const Settings = z.strictObject({
   models: z.partialRecord(Step, z.string().trim().min(1).max(200)).optional(),
   trace: z.boolean().optional(),
   logPayloads: z.boolean().optional(),
+  actionMode: z.enum(["cautious", "trusted"]).optional(),
 });
 const Markdown = z.string().max(MAX_MD_CHARS);
 const fields = {

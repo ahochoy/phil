@@ -145,6 +145,15 @@ describe("projects", () => {
     expect(await runInDurableObject(stub, (_agent: ProjectAgent, state) => state.storage.get("pausedAt"))).toBeUndefined();
   });
 
+  test('PATCH settings accepts actionMode trusted and rejects "yolo"', async () => {
+    const project = await seedProject();
+    const ok = await api(`/api/projects/${project.id}`, { method: "PATCH", json: { settings: { actionMode: "trusted" } } });
+    expect(ok.status).toBe(200);
+    expect((await getProject(db, project.id))?.settings).toEqual({ actionMode: "trusted" });
+    const bad = await api(`/api/projects/${project.id}`, { method: "PATCH", json: { settings: { actionMode: "yolo" } } });
+    expect(bad.status).toBe(400);
+  });
+
   test("PATCH other fields go through updateProject, not the agent", async () => {
     const project = await seedProject();
     const res = await api(`/api/projects/${project.id}`, { method: "PATCH", json: { name: "Renamed", contextMd: "Use pnpm." } });

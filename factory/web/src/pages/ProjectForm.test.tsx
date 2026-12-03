@@ -29,6 +29,27 @@ describe("ProjectForm", () => {
     expect(await screen.findByText("name is required")).toBeInTheDocument();
   });
 
+  it("the form saves the action mode and keeps other settings", async () => {
+    const withPayloads = { ...project, settings: { ...project.settings, logPayloads: false } };
+    const fetchMock = stubFetch({
+      "GET /api/projects": { body: { projects: [withPayloads] } },
+      "PATCH /api/projects/p1": { body: { project: withPayloads } },
+    });
+    renderRoute(<ProjectForm />, "/projects/:id/edit", "/projects/p1/edit");
+    const user = userEvent.setup();
+    expect(await screen.findByDisplayValue("Acme app")).toBeInTheDocument();
+    expect(screen.getByLabelText("Changes from chat")).toHaveValue("cautious");
+
+    await user.selectOptions(screen.getByLabelText("Changes from chat"), "Trusted: Phil applies and tells me");
+    await user.click(screen.getByRole("button", { name: "Save project" }));
+
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PATCH")).toBe(true));
+    const patch = fetchMock.mock.calls.find(([, init]) => init?.method === "PATCH")!;
+    const body = JSON.parse(String(patch[1]?.body));
+    expect(body.settings.actionMode).toBe("trusted");
+    expect(body.settings.logPayloads).toBe(false);
+  });
+
   it("edits a Linear project: parent ref shown, model overrides sent, status pause is a PATCH", async () => {
     const fetchMock = stubFetch({
       "GET /api/projects": { body: { projects: [project] } },

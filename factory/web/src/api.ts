@@ -5,7 +5,7 @@ export type SourceKind = "github" | "linear";
 export type Step = "converse" | "readiness" | "triage" | "classify_mention" | "match_ticket";
 export const STEPS: Step[] = ["converse", "readiness", "triage", "classify_mention", "match_ticket"];
 
-export type ProjectSettings = { models?: Partial<Record<Step, string>>; trace?: boolean; logPayloads?: boolean };
+export type ProjectSettings = { models?: Partial<Record<Step, string>>; trace?: boolean; logPayloads?: boolean; actionMode?: "cautious" | "trusted" };
 export type Project = {
   id: string;
   name: string;

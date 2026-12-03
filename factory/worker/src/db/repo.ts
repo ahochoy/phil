@@ -11,7 +11,16 @@ export type ProjectSettings = {
   models?: Partial<Record<Step, string>>;
   trace?: boolean;
   logPayloads?: boolean;
+  // Whether a change Phil proposes in chat waits for the user's tap ("cautious") or is applied at once
+  // and reported afterwards ("trusted"). Unset means cautious.
+  actionMode?: ActionMode;
 };
+
+export type ActionMode = "cautious" | "trusted";
+
+export function actionMode(project: Project): ActionMode {
+  return project.settings.actionMode ?? "cautious";
+}
 
 export type Project = {
   id: string;
