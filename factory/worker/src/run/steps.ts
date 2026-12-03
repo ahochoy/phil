@@ -41,12 +41,14 @@
 //   roundToken, launchedRound, roundStartedAt, piPgid   the current round
 //   roundBrief, relaunch              the round's notes and feedback; a round to run again (Relaunch)
 //   startCount, afterSetup            the sandbox's start count when last seen; where a re-setup goes
+//   snapshotRound, recovering         the round the snapshot holds; a recovery under way (recovery.ts)
 //   hold                              the project is paused: hold at the next round boundary
 //   transcript:<N>                    round N's Pi log (first 1 MiB)
 //   treeSha, concerns                 the reviewed tree; concerns for the PR body
 //   commitSha, pushTarget, pushed, pushBranch, pushSha, pr   the pr step's progress
-//   pausing, pauseFed, pauseNotified  a pause's progress (run-agent.ts)
-//   ending, prCommented, prFeed, notified               the ending's progress (run-agent.ts)
+//   pausing, pauseFed, resumeRequested  a pause's progress; started again before it was applied (run-agent.ts)
+//   holdsSlot                         the run holds the project's build slot (run-agent.ts)
+//   ending, prCommented, prFeed       the ending's progress (run-agent.ts)
 import {
   type Item,
   type Path,
@@ -314,12 +316,19 @@ async function launch(h: RunHost, { run, project, sandbox }: StepCtx): Promise<v
     const paths = piPaths(round);
     const brief = roundBrief(h, relaunch);
     await sandbox.writeFile(paths.prompt, piPrompt(stored<Plan>(h, "plan"), brief.notes, brief.feedback));
+    // Stopped during the write: no token is minted after the stop revoked the grants.
+    if (ended(h)) return;
     // A token valid only for this round: the outbound handler swaps it for the real key.
     const token = randomToken();
     h.kv.put("roundToken", token);
     // A round run again continues Pi's session (restored with the sandbox, or kept while it slept).
     const resume = relaunch ? !relaunch.fresh : round > 1;
     await sandbox.writeFile(paths.script, piScript(round, modelFor("build", project.settings), token, resume));
+    // Stopped during the write: no Pi. From this check to the exec below nothing is awaited.
+    if (ended(h)) {
+      h.kv.delete("roundToken");
+      return;
+    }
     h.kv.put("roundStartedAt", h.now());
     commitBrief(h, brief);
     h.kv.delete("relaunch");
@@ -360,7 +369,7 @@ async function wait(h: RunHost, { run, sandbox }: StepCtx): Promise<void> {
   if (!result.ok && budget === null) throw new RunFailure(`Coding agent failed: ${result.error}`);
   // Between rounds: no agent process left, then what a resumed run needs is saved.
   await stopAgent(h, run, sandbox);
-  await snapshot(run, sandbox);
+  await snapshot(h, run, sandbox);
   if (budget !== null) {
     // The round was cut short: it runs again once the budget is raised.
     h.kv.put("relaunch", { round: run.round, fresh: false } satisfies Relaunch);
@@ -381,13 +390,24 @@ async function budgetRefused(h: RunHost, run: Run, error: string | null): Promis
   return fresh && fresh.spentUsd >= fresh.budgetUsd ? fresh.budgetUsd : null;
 }
 
-/** Saves the sandbox between rounds. A failed snapshot only weakens recovery; the run goes on. */
-async function snapshot(run: Run, sandbox: SandboxClient): Promise<void> {
+/**
+ * Saves the sandbox between rounds, recording the round it holds (kv snapshotRound; recovery.ts uses
+ * only a snapshot of the last finished round). A failed snapshot only weakens recovery: the older one is
+ * discarded and the run goes on.
+ */
+async function snapshot(h: RunHost, run: Run, sandbox: SandboxClient): Promise<void> {
+  h.kv.delete("snapshotRound");
   try {
     await sandbox.snapshot();
+    h.kv.put("snapshotRound", run.round);
   } catch (err) {
     // For Phil's developers: a sandbox lost before the next snapshot restarts its round from a fresh clone.
     console.error("run.snapshot_failed", { runId: run.id, error: describeError(err) });
+    try {
+      await sandbox.discardSnapshot();
+    } catch (discardErr) {
+      console.error("run.snapshot_discard_failed", { runId: run.id, error: describeError(discardErr) });
+    }
   }
 }
 
@@ -476,9 +496,12 @@ async function pr(h: RunHost, ctx: StepCtx): Promise<void> {
       spentUsd: fresh.spentUsd,
       strong,
     });
+    const base = await h.github.defaultBranch(project.repo);
+    // Stopped during the lookups: no PR. From this check to the request nothing is awaited.
+    if (ended(h)) return;
     const opened = await h.github.openPullRequest(project.repo, {
       head: stored<string>(h, "pushTarget"),
-      base: await h.github.defaultBranch(project.repo),
+      base,
       title,
       body,
       draft: strong,

@@ -26,6 +26,8 @@ export interface SandboxClient {
   snapshot(): Promise<void>;
   /** Puts the last snapshot back (owners and modes as saved); false when there is none. */
   restore(): Promise<boolean>;
+  /** Forgets the snapshot (after a failed one: the one left is from an older round). */
+  discardSnapshot(): Promise<void>;
   /** Stops the container and forgets everything, snapshot included. */
   destroy(): Promise<void>;
 }
@@ -47,6 +49,7 @@ export function sandboxFor(env: Env, runId: string): SandboxClient {
     readFile: (path) => stub.readFile(path),
     snapshot: () => stub.snapshot(),
     restore: () => stub.restore(),
+    discardSnapshot: () => stub.discardSnapshot(),
     destroy: () => stub.destroy(),
   };
 }
@@ -177,6 +180,15 @@ export class CodeSandbox extends DurableObject<Env> implements SandboxClient {
     });
     if (untar.exitCode !== 0) throw new Error(`restore failed (exit ${untar.exitCode}): ${untar.stderr.slice(0, 500)}`);
     return true;
+  }
+
+  async discardSnapshot(): Promise<void> {
+    const kv = this.ctx.storage.kv;
+    this.ctx.storage.transactionSync(() => {
+      const meta = kv.get<SnapshotMeta>("snapshot-meta");
+      for (let i = 0; i < (meta?.chunks ?? 0); i++) kv.delete(`snapshot:${i}`);
+      kv.delete("snapshot-meta");
+    });
   }
 
   async destroy(): Promise<void> {

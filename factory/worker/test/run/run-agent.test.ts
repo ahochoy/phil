@@ -218,6 +218,8 @@ async function setup(opts: Opts = {}) {
   const branches = new Set(opts.existingBranches ?? []);
   const prs: { repo: string; head: string; base: string; title: string; body: string; draft: boolean }[] = [];
   const githubFaults = { defaultBranch: false };
+  // Run inside the agent's own calls, to interleave an RPC mid-await.
+  const during: { defaultBranch?: () => Promise<void>; onFinished?: () => Promise<void> } = {};
   const github: PrClient = {
     async branchExists(_repo, branch) {
       return branches.has(branch);
@@ -230,6 +232,9 @@ async function setup(opts: Opts = {}) {
       return { state: "open", merged: false };
     },
     async defaultBranch() {
+      const hook = during.defaultBranch;
+      during.defaultBranch = undefined;
+      await hook?.();
       if (githubFaults.defaultBranch) {
         githubFaults.defaultBranch = false;
         throw new Error("GitHub repo lookup failed: 502");
@@ -252,6 +257,9 @@ async function setup(opts: Opts = {}) {
       db: agentDb,
       onFinished: async (projectId) => {
         finished.push(projectId);
+        const hook = during.onFinished;
+        during.onFinished = undefined;
+        await hook?.();
       },
     };
   });
@@ -294,6 +302,9 @@ async function setup(opts: Opts = {}) {
     crashOnce,
     crash,
     githubFaults,
+    during,
+    // The agent instance itself: calling it from inside a hook interleaves an RPC with a running alarm.
+    agent: () => agentRef as RunAgent,
     logs,
     alarm,
     drive,
@@ -305,6 +316,19 @@ async function setup(opts: Opts = {}) {
     storage,
     alarmAt,
   };
+}
+
+// The error a call on the agent throws, caught inside the object (an RPC rejection through the stub is
+// reported by the pool as an unhandled rejection); "resolved" if it didn't throw.
+function thrownBy(stub: DurableObjectStub<RunAgent>, call: (agent: RunAgent) => Promise<unknown>): Promise<string> {
+  return runInDurableObject(stub, async (agent: RunAgent) => {
+    try {
+      await call(agent);
+      return "resolved";
+    } catch (err) {
+      return (err as Error).message;
+    }
+  });
 }
 
 // `expected` appear in `lines` in this order (other lines may come between).
@@ -598,7 +622,7 @@ describe("RunAgent", { timeout: 30_000 }, () => {
     test("answer queues and resumes at the asking step with the answer in notes", async () => {
       const t = await setup({ plans: [{ question: "Which page?" }] });
       await t.drive();
-      await expect(t.stub.raiseBudget(10)).rejects.toThrow();
+      expect(await thrownBy(t.stub, (a) => a.raiseBudget(10))).toBe("This run isn't waiting on its budget");
 
       await t.stub.answer("The cart page");
 
@@ -616,7 +640,30 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect(await t.current()).toMatchObject({ status: "pr_open", question: null });
       expect(t.finished).toEqual([t.project.id, t.project.id]);
       // A finished run takes no more answers.
-      await expect(t.stub.answer("late")).rejects.toThrow();
+      expect(await thrownBy(t.stub, (a) => a.answer("late"))).toBe("This run isn't waiting for an answer");
+    });
+
+    test("answered and restarted while the pause is still being applied: the run resumes", async () => {
+      const t = await setup({ plans: [{ question: "Which page?" }] });
+      // The project hears the slot is free and, before the pause is done, the answer comes and the run is started.
+      t.during.onFinished = async () => {
+        await t.agent().answer("The cart page");
+        await t.agent().start(t.run.id);
+      };
+
+      await t.drive();
+
+      expect(t.calls.plan).toHaveLength(2);
+      expect(await t.current()).toMatchObject({ status: "pr_open" });
+      expect(t.finished).toEqual([t.project.id, t.project.id]);
+    });
+
+    test("a run that was never started refuses answers, nudges, budgets and holds", async () => {
+      const stub = env.RUN_AGENT.getByName(`never-${crypto.randomUUID()}`);
+      expect(await thrownBy(stub, (a) => a.answer("x"))).toBe("This run hasn't started");
+      expect(await thrownBy(stub, (a) => a.nudge("x", "user"))).toBe("This run hasn't started");
+      expect(await thrownBy(stub, (a) => a.raiseBudget(10))).toBe("This run hasn't started");
+      expect(await thrownBy(stub, (a) => a.hold())).toBe("This run hasn't started");
     });
 
     test("a review ask pauses and resumes at the review", async () => {
@@ -653,7 +700,7 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect(t.sandbox.destroyed).toBe(false);
       expect(t.calls.review).toHaveLength(0);
 
-      await expect(t.stub.raiseBudget(5)).rejects.toThrow();
+      expect(await thrownBy(t.stub, (a) => a.raiseBudget(5))).toBe("The budget must be more than the $5.00 already spent");
       await t.stub.raiseBudget(8);
       expect(await t.current()).toMatchObject({ status: "queued", budgetUsd: 8, question: null, questionKind: null });
       expect(await t.feed()).toContain("Budget raised to $8.00");
@@ -768,7 +815,48 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect(t.sandbox.execs).toHaveLength(execs);
       expect(await t.current()).toMatchObject({ status: "stopped", outcome: "Label removed" });
       expect(t.sandbox.destroyed).toBe(true);
-      expect(t.finished).toEqual([t.project.id, t.project.id]);
+      // The pause already gave up the slot: finishing up doesn't free it a second time.
+      expect(t.finished).toEqual([t.project.id]);
+    });
+
+    test("a stop between recording a pause and applying it frees the slot once", async () => {
+      const t = await setup({ plan: { question: "Which page?" } });
+      // Applying the pause fails at its first write; the alarm retries it.
+      t.dbFaults.push((sql, params) => sql.startsWith("INSERT INTO run_events") && params.includes("Asked you: Which page?"));
+      await t.until(async () => (await t.storage("step")) === "pause");
+
+      await t.stub.stop("user");
+      await t.drive();
+
+      expect(await t.current()).toMatchObject({ status: "stopped", outcome: "Stopped by you" });
+      expect(t.finished).toEqual([t.project.id]);
+    });
+
+    test.each(["/opt/phil/prompt-1.txt", "/opt/phil/round-1.sh"])("a stop while launch writes %s: no token, no Pi", async (path) => {
+      const t = await setup();
+      t.sandbox.hooks.writeFile = async (written) => {
+        if (written !== path) return;
+        t.sandbox.hooks.writeFile = undefined;
+        await t.agent().stop("user");
+      };
+
+      await t.drive();
+
+      expect(t.launches()).toHaveLength(0);
+      expect(t.seen.tokens).toEqual([]);
+      expect(await t.storage("roundToken")).toBeUndefined();
+      expect(await t.current()).toMatchObject({ status: "stopped", outcome: "Stopped by you" });
+    });
+
+    test("a stop while the PR step looks up the default branch: no PR", async () => {
+      const t = await setup();
+      await t.until(async () => (await t.storage("step")) === "pr");
+      t.during.defaultBranch = () => t.agent().stop("user");
+
+      await t.drive();
+
+      expect(t.prs).toHaveLength(0);
+      expect(await t.current()).toMatchObject({ status: "stopped", outcome: "Stopped by you" });
     });
 
     test("a stop before the push: nothing is pushed", async () => {
@@ -843,6 +931,78 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect(t.calls.plan).toHaveLength(1);
       expect(t.adapter.comments).toEqual(["Started building.", "PR opened: https://github.com/o/r/pull/7"]);
       expect(await t.current()).toMatchObject({ status: "pr_open", round: 1 });
+    });
+
+    // Round 2 in flight when the sandbox is lost; `crash` makes recovery fail once, mid-way, in a way
+    // that can't be recorded either, so the alarm replays it.
+    const crashes: [string, (t: Awaited<ReturnType<typeof setup>>) => void][] = [
+      [
+        "during the restore",
+        (t) => {
+          t.sandbox.hooks.restore = () => {
+            t.sandbox.hooks.restore = undefined;
+            throw new Error("connection lost during the restore");
+          };
+          t.dbFaults.push(errorFeedLine);
+        },
+      ],
+      [
+        "after the restore, at the feed line",
+        (t) => t.crashOnce((sql, params) => sql.startsWith("INSERT INTO run_events") && params.includes("Sandbox restarted; resuming round 2")),
+      ],
+      [
+        "after the restore, reading the new start count",
+        (t) => {
+          t.sandbox.hooks.start = () => {
+            if (t.sandbox.restores === 0) return;
+            t.sandbox.hooks.start = undefined;
+            throw new Error("connection lost after the restore");
+          };
+          t.dbFaults.push(errorFeedLine);
+        },
+      ],
+    ];
+    test.each(crashes)("recovery replayed after a crash %s relaunches the round exactly once", async (_name, crash) => {
+      const logs: Record<number, string> = { 2: "hang" };
+      const t = await setup({ reviews: [revise(1)], logs });
+      await t.until(() => t.launches().length === 2);
+
+      t.sandbox.lose();
+      delete logs[2];
+      crash(t);
+      await t.drive();
+
+      expect(t.dbFaults).toEqual([]);
+      expect(t.launches()).toHaveLength(3);
+      expect(t.launches()[2].command).toContain("/opt/phil/round-2.sh");
+      expect(t.seen.scripts[2]).toContain("--continue");
+      expect((await t.feed()).filter((l) => l === "Sandbox restarted; resuming round 2")).toHaveLength(1);
+      expect(t.commands().filter((c) => c.includes("clone -q --bare"))).toHaveLength(1);
+      expect(await t.current()).toMatchObject({ status: "pr_open", round: 2 });
+    });
+
+    test("a failed snapshot is discarded: a later loss starts the round again from a fresh clone", async () => {
+      const t = await setup({ reviews: [revise(1)] });
+      await t.until(() => t.launches().length === 2);
+      t.sandbox.hooks.snapshot = () => {
+        throw new Error("snapshot failed (exit 2)");
+      };
+      await t.until(async () => (await t.storage("step")) === "review");
+      expect(t.sandbox.snapshots).toBe(1);
+      expect(t.sandbox.discards).toBe(1);
+
+      t.sandbox.hooks.snapshot = undefined;
+      t.sandbox.lose();
+      await t.drive();
+
+      // Round 1's snapshot would bring back a tree without round 2's work: not used.
+      expect(t.sandbox.restores).toBe(0);
+      expect(await t.feed()).toContain("Sandbox restarted; starting round 2 again");
+      expect(t.commands().filter((c) => c.includes("clone -q --bare"))).toHaveLength(2);
+      expect(t.launches()).toHaveLength(3);
+      expect(t.launches()[2].command).toContain("/opt/phil/round-2.sh");
+      expect(t.seen.scripts[2]).not.toContain("--continue");
+      expect(await t.current()).toMatchObject({ status: "pr_open", round: 2 });
     });
 
     test("lost before the review: the snapshot is restored and the round reviewed", async () => {

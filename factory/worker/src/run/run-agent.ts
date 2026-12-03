@@ -126,14 +126,17 @@ export class RunAgent extends DurableObject<Env> {
    * running run is left as it is.
    */
   async start(runId: string): Promise<void> {
-    const step = this.kv.get<Step>("step");
-    if (step !== undefined) {
-      if (step === "pause" || step === "finish" || step === "done") return;
+    if (this.kv.get<Step>("step") !== undefined) {
+      if (this.ended()) return;
       const run = await this.run();
       if (run.status !== "queued") return;
       await updateRun(this.db, run.id, { status: "running", question: null, questionKind: null });
       await setItem(this.db, run.itemId, { state: "building" });
-      await this.next(step);
+      this.kv.put("holdsSlot", true);
+      const step = this.kv.get<Step>("step") as Step;
+      // Answered (or released) while the pause was still being applied: applyPause arms the alarm.
+      if (step === "pause") this.kv.put("resumeRequested", true);
+      else await this.next(step);
       return;
     }
     this.kv.put("runId", runId);
@@ -143,6 +146,7 @@ export class RunAgent extends DurableObject<Env> {
     await setItem(this.db, run.itemId, { state: "building" });
     await feed(this.host(), run, "phil", `Stage: ${STAGE_NAMES.setup}`);
     this.kv.put("notes", [] satisfies Note[]);
+    this.kv.put("holdsSlot", true);
     await this.next("setup");
   }
 
@@ -162,7 +166,8 @@ export class RunAgent extends DurableObject<Env> {
    * (an edit or comment) is marked as such in prompts, where it is untrusted.
    */
   async nudge(text: string, from: Note["from"]): Promise<void> {
-    if (!this.kv.get<string>("runId") || this.ended()) return;
+    this.requireStarted();
+    if (this.ended()) return;
     this.kv.put("nudges", [...(this.kv.get<Note[]>("nudges") ?? []), { from, text } satisfies Note]);
     const run = await this.run();
     await updateRun(this.db, run.id, { nudges: (this.kv.get<Note[]>("nudges") ?? []).map((n) => n.text) });
@@ -180,7 +185,8 @@ export class RunAgent extends DurableObject<Env> {
 
   /** The project was paused: a running build holds at its next round boundary. */
   async hold(): Promise<void> {
-    if (!this.kv.get<string>("runId") || this.ended() || this.kv.get<boolean>("hold")) return;
+    this.requireStarted();
+    if (this.ended() || this.kv.get<boolean>("hold")) return;
     const run = await this.run();
     if (run.status !== "running") return;
     this.kv.put("hold", true);
@@ -352,15 +358,18 @@ export class RunAgent extends DurableObject<Env> {
       this.kv.put("pauseFed", true);
     }
     await updateRun(this.db, run.id, { status: p.status, question: p.question, questionKind: p.kind });
-    if (!this.kv.get<boolean>("pauseNotified")) {
-      this.kv.put("pauseNotified", true);
-      await this.notifyFinished(run);
-    }
+    await this.releaseSlot(run);
     if (this.kv.get<Step>("step") !== "pause") return; // stopped meanwhile: finishing up is armed
     this.kv.put("step", p.resume);
     // Any pause gives up the slot, so a hold pending for a paused project has nothing left to do.
-    for (const key of ["pausing", "pauseFed", "pauseNotified", "hold"]) this.kv.delete(key);
-    await this.ctx.storage.deleteAlarm();
+    for (const key of ["pausing", "pauseFed", "hold"]) this.kv.delete(key);
+    if (this.kv.get<boolean>("resumeRequested")) {
+      // Answered and started again while this pause was being applied: resume now.
+      this.kv.delete("resumeRequested");
+      await this.ctx.storage.setAlarm(this.now());
+    } else {
+      await this.ctx.storage.deleteAlarm();
+    }
   }
 
   // ---------- Endings ----------
@@ -425,10 +434,7 @@ export class RunAgent extends DurableObject<Env> {
       }
       if (item) await setItem(this.db, item.id, { state: pr ? "pr_open" : "failed" });
     }
-    if (run && !this.kv.get<boolean>("notified")) {
-      this.kv.put("notified", true);
-      await this.notifyFinished(run);
-    }
+    if (run) await this.releaseSlot(run);
     this.kv.put("step", "done" satisfies Step);
     await this.ctx.storage.deleteAlarm();
   }
@@ -467,12 +473,20 @@ export class RunAgent extends DurableObject<Env> {
     }
     this.revokeGrants();
     await this.destroySandbox(run.id, sandbox);
-    if (!this.kv.get<boolean>("notified")) {
-      this.kv.put("notified", true);
-      await this.notifyFinished(run);
-    }
+    await this.releaseSlot(run);
     this.kv.put("step", "done" satisfies Step);
     await this.ctx.storage.deleteAlarm();
+  }
+
+  /**
+   * Tells the project the run gave up its build slot, once per time it held one (kv holdsSlot: set on
+   * start and on resume, cleared here). A run paused or queued already gave it up, so an ending then
+   * doesn't free it again.
+   */
+  private async releaseSlot(run: Run): Promise<void> {
+    if (!this.kv.get<boolean>("holdsSlot")) return;
+    this.kv.delete("holdsSlot");
+    await this.notifyFinished(run);
   }
 
   private async notifyFinished(run: Run): Promise<void> {
@@ -548,9 +562,15 @@ export class RunAgent extends DurableObject<Env> {
     return this.hooks.sandbox ? this.hooks.sandbox() : sandboxFor(this.env, runId);
   }
 
-  private async run(): Promise<Run> {
+  /** The run's ID; throws for a run agent that was never started (answer, nudge, budget, hold). */
+  private requireStarted(): string {
     const runId = this.kv.get<string>("runId");
-    if (!runId) throw new Error("run agent has no run");
+    if (!runId) throw new Error("This run hasn't started");
+    return runId;
+  }
+
+  private async run(): Promise<Run> {
+    const runId = this.requireStarted();
     const run = await getRun(this.db, runId);
     if (!run) throw new Error(`run ${runId} not found`);
     return run;

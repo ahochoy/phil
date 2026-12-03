@@ -14,6 +14,9 @@ export class FakeSandbox implements SandboxClient {
   destroyed = false;
   snapshots = 0;
   restores = 0;
+  discards = 0;
+  /** Called at the start of each operation (to throw, or to interleave something mid-await). */
+  readonly hooks: { start?: () => void; restore?: () => void; snapshot?: () => void; writeFile?: (path: string) => Promise<void> } = {};
   private readonly scripts: { prefix: string; result: Scripted }[] = [];
   private saved: Map<string, string> | null = null;
 
@@ -35,6 +38,7 @@ export class FakeSandbox implements SandboxClient {
   }
 
   async start(): Promise<{ startCount: number }> {
+    this.hooks.start?.();
     return { startCount: this.startCount };
   }
 
@@ -47,6 +51,7 @@ export class FakeSandbox implements SandboxClient {
   }
 
   async writeFile(path: string, content: string): Promise<void> {
+    await this.hooks.writeFile?.(path);
     this.files.set(path, content);
   }
 
@@ -55,11 +60,18 @@ export class FakeSandbox implements SandboxClient {
   }
 
   async snapshot(): Promise<void> {
+    this.hooks.snapshot?.();
     this.snapshots++;
     this.saved = new Map(this.files);
   }
 
+  async discardSnapshot(): Promise<void> {
+    this.discards++;
+    this.saved = null;
+  }
+
   async restore(): Promise<boolean> {
+    this.hooks.restore?.();
     this.restores++;
     if (!this.saved) return false;
     this.files.clear();
