@@ -240,7 +240,11 @@ export function githubRepoApi(
   env: Env,
   repo: string,
   fetchImpl: typeof fetch = fetch,
-): { api: (path: string, init?: GithubApiInit) => Promise<Response>; expectOk: (response: Response, what: string) => Promise<Response> } {
+): {
+  api: (path: string, init?: GithubApiInit) => Promise<Response>;
+  expectOk: (response: Response, what: string) => Promise<Response>;
+  installationToken: () => Promise<string>;
+} {
   if (!REPO_PATTERN.test(repo) || repo.split("/").some((part) => part === "." || part === "..")) throw new Error("invalid repo");
   const repoName = repo.split("/")[1];
   const headersBase = { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "phil-factory" };
@@ -278,7 +282,12 @@ export function githubRepoApi(
     return send(`${API}${path}`, await installationToken(), init);
   }
 
-  return { api, expectOk };
+  return { api, expectOk, installationToken };
+}
+
+/** An installation token for one repo (cached per isolate, like the adapter's). Throws NotInstalledError if the app isn't installed. */
+export function installationToken(env: Env, repo: string, fetchImpl: typeof fetch = fetch): Promise<string> {
+  return githubRepoApi(env, repo, fetchImpl).installationToken();
 }
 
 export function githubAdapter(env: Env, repo: string, fetchImpl: typeof fetch = fetch): TicketAdapter {
