@@ -41,6 +41,8 @@
       "images": { "sandbox": { "dockerfile": "./images/sandbox/Dockerfile" } }
     }
   ],
+  // Email alerts go out through the Email Service binding; philagent.dev is onboarded for sending.
+  "send_email": [{ "name": "EMAIL" }],
   // Secrets live in the account's default Secrets Store.
   "secrets_store_secrets": [
     { "binding": "OPENROUTER_KEY", "store_id": "8e00846ff3a64b279337dcb9cf69c395", "secret_name": "openrouter-api-key" },
@@ -59,7 +61,10 @@
     "LINEAR_APP_USER_ID": "05a794ed-37eb-43bb-866e-899255190a80",
     "LINEAR_APP_HANDLE": "phil",
     "ACCESS_TEAM_DOMAIN": "ahochoy-dev.cloudflareaccess.com",
-    "ACCESS_AUD": "3d2d7d050a015caaee1759363a3a2f354aaf7683778cd3806d0b6334c6a0da41"
+    "ACCESS_AUD": "3d2d7d050a015caaee1759363a3a2f354aaf7683778cd3806d0b6334c6a0da41",
+    // Filled in from the Terraform output; empty until then, which turns emails off.
+    "NOTIFY_DEFAULT_EMAIL": "",
+    "NOTIFY_FROM": "phil@philagent.dev"
   },
   "observability": { "enabled": true }
 }

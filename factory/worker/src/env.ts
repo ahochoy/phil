@@ -25,6 +25,11 @@ interface AppEnv {
   LINEAR_APP_HANDLE: string;
   ACCESS_TEAM_DOMAIN: string;
   ACCESS_AUD: string;
+  // Cloudflare Email Service binding (send_email), used by the notifier.
+  EMAIL: SendEmail;
+  // Where alerts go until someone saves another address in Settings; empty means no emails.
+  NOTIFY_DEFAULT_EMAIL: string;
+  NOTIFY_FROM: string;
 }
 
 // Types `env` imported from "cloudflare:workers" (used by tests).

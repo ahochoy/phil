@@ -20,6 +20,8 @@ export default defineConfig(async () => {
             LINEAR_APP_USER_ID: "44444444-4444-4444-8444-444444444444",
             LINEAR_APP_HANDLE: "philtestapp",
             LINEAR_CLIENT_ID: "test-linear-client",
+            NOTIFY_DEFAULT_EMAIL: "owner@example.com",
+            NOTIFY_FROM: "phil@example.com",
           },
         },
       }),
