@@ -1,5 +1,5 @@
-// End-to-end intake: recorded webhooks go in through SELF.fetch and run the real path (signature
-// check, routing, the ProjectAgent, the intake graph, the judge, the ticket adapters). Only outbound
+// End-to-end triage: recorded webhooks go in through SELF.fetch and run the real path (signature
+// check, routing, the ProjectAgent, the triage graph, the judge, the ticket adapters). Only outbound
 // HTTP is mocked: AI Gateway, the GitHub API and the Linear API. Any other URL fails the test. The one
 // thing injected into the agent is its clock, so the coalescing wait can pass without waiting.
 import { SELF, adminSecretsStore, applyD1Migrations, runDurableObjectAlarm, runInDurableObject, type D1Migration } from "cloudflare:test";
@@ -221,7 +221,7 @@ describe("end to end", () => {
     expect((await githubWebhook("issues", labeled)).status).toBe(202);
     await eventually(item, (found) => found?.pendingSince != null);
 
-    // 2. Two minutes later the alarm runs intake: the ticket is vague, so Phil asks.
+    // 2. Two minutes later the alarm runs triage: the ticket is vague, so Phil asks.
     await runAlarmAfterWait();
     expect(await item()).toMatchObject({ state: "waiting", openQuestions: ["Which input crashes?", "What should happen instead?"], pendingSince: null });
 

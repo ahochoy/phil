@@ -58,7 +58,7 @@ class FakeAdapter implements TicketAdapter {
   async addLabel(externalId: string, label: string): Promise<void> {
     this.labelled.push({ externalId, label });
   }
-  // For intake: the matched ticket, `id-<n>`.
+  // For triage: the matched ticket, `id-<n>`.
   // Tickets closed since the chat looked them up.
   closed: string[] = [];
   async getTicket(externalId: string): Promise<Ticket> {
@@ -209,7 +209,7 @@ describe("chat over WebSocket", { timeout: 30_000 }, () => {
     expect(usage.map((r) => r.step)).toEqual(["converse", "converse"]);
   });
 
-  test("confirm shows the card, then filed hands the item to intake on the agent's schedule", async () => {
+  test("confirm shows the card, then filed hands the item to triage on the agent's schedule", async () => {
     const t = await setup([{ text: "Got it." }, SETTLED], [{ args: { externalId: "id-1", why: "Same work." } }]);
     t.adapter.search = [ticket(1)];
     const c = await t.connect();
@@ -240,7 +240,7 @@ describe("chat over WebSocket", { timeout: 30_000 }, () => {
     expect(t.adapter.labelled).toEqual([{ externalId: "id-1", label: "phil" }]);
   });
 
-  test("after a use hand-off, intake's readiness reads the agreed goal", async () => {
+  test("after a use hand-off, triage's readiness reads the agreed goal", async () => {
     const t = await setup([{ text: "Got it." }, SETTLED], [{ args: { externalId: "id-1", why: "Same work." } }]);
     t.adapter.search = [ticket(1)];
     const readinessModel = new ScriptedChatModel([{ args: { ready: true, questions: [], missing: [], summary: "Gift wrap at checkout." } }]);
@@ -276,7 +276,7 @@ describe("chat over WebSocket", { timeout: 30_000 }, () => {
     expect((await getItemByExternal(db, t.project.id, "github", "id-1"))?.state).toBe("building");
   });
 
-  test("a matched item that is already ready stays ready: no intake pass and no Queued comment", async () => {
+  test("a matched item that is already ready stays ready: no triage pass and no Queued comment", async () => {
     const t = await setup([{ text: "Got it." }, SETTLED], [{ args: { externalId: "id-1", why: "Same work." } }]);
     t.adapter.search = [ticket(1)];
     const { item: existing } = await upsertItem(db, t.project.id, {
@@ -354,7 +354,7 @@ describe("chat over WebSocket", { timeout: 30_000 }, () => {
       expect((await listEvents(db, item.id)).map((e) => e.kind)).not.toContain("revived");
     });
 
-    test.each(["pr_open", "failed", "stopped"] as const)("%s: no new intake; the chat says to use Retry on the item page", async (state) => {
+    test.each(["pr_open", "failed", "stopped"] as const)("%s: no new triage; the chat says to use Retry on the item page", async (state) => {
       const { t, item, nudges, reply, after } = await fileOnto(state);
       expect(nudges).toEqual([]);
       expect(reply.text).toBe(retryComment({ ...item, state }));
@@ -384,7 +384,7 @@ describe("chat over WebSocket", { timeout: 30_000 }, () => {
     expect(t.adapter.created).toEqual([]);
   });
 
-  test("a paused project's hand-off queues the item without running intake, and filed still goes out", async () => {
+  test("a paused project's hand-off queues the item without running triage, and filed still goes out", async () => {
     const t = await setup([{ text: "Got it." }, SETTLED], [{ args: { externalId: null, why: "none" } }]);
     await t.stub.setPaused(t.project.id, true);
     const c = await t.connect();
@@ -466,7 +466,7 @@ describe("chat over WebSocket", { timeout: 30_000 }, () => {
     expect(await getItemByExternal(db, t.project.id, "github", "id-5")).toBeNull();
   });
 
-  test("pick_up starts intake once; a second pick_up reports already active", async () => {
+  test("pick_up starts triage once; a second pick_up reports already active", async () => {
     const pickUp: Scripted = { calls: [{ name: "pick_up", args: { key: "#5" } }] };
     const t = await setup([pickUp, { text: "Queued #5." }, OPEN, pickUp, { text: "#5 is already with me." }, OPEN], [], { actionMode: "trusted" });
     const c = await t.connect();

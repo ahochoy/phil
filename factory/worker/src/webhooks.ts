@@ -2,7 +2,7 @@
 // every delivery must be signed: a bad or missing signature is 401 with nothing said about why.
 //
 // A signed event is routed to the project covering its source and handed to that project's ProjectAgent
-// with waitUntil, so the response (202) never waits for intake: the agent's serial chain may be busy
+// with waitUntil, so the response (202) never waits for triage: the agent's serial chain may be busy
 // with a long pass. The agent records the delivery ID itself (dedup), so this route doesn't.
 //   signed, no delivery ID  → 400 (GitHub; Linear's parser treats it as a bad signature)
 //   ignored by the parser   → 202, nothing logged

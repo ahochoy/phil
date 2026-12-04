@@ -206,7 +206,7 @@ describe("webhook routes", () => {
     await eventually(() => listItems(db, lower.id), (found) => found.length === 1);
   });
 
-  test("webhooks return 202 before intake finishes", async () => {
+  test("webhooks return 202 before triage finishes", async () => {
     const project = await seedProject("github", uniqueRepo());
     const stub = env.PROJECT_AGENT.getByName(project.id);
     // The agent's database waits on a gate, so its handling can't finish until the test opens it.
@@ -260,7 +260,7 @@ describe("webhook routes", () => {
     expect(project.sourceKind).toBe("linear");
   });
 
-  test("a Linear Issue created with the phil label enters intake; one Phil created is ignored", async () => {
+  test("a Linear Issue created with the phil label enters triage; one Phil created is ignored", async () => {
     const team = crypto.randomUUID();
     const project = await seedProject("linear", team);
     // No routing lookup (the Issue payload carries its team); the person's user lookup answers as a member.

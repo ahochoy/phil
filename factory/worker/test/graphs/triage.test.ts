@@ -6,7 +6,7 @@ import type { ProjectContext } from "../../src/context";
 import { type Item, type Path, type Project, appendEvent, createProject, getItem, listEvents, upsertItem } from "../../src/db/repo";
 import { d1Sql } from "../../src/db/sql";
 import type { Env } from "../../src/env";
-import { PostFailedError, runIntake, type IntakeDeps } from "../../src/graphs/intake";
+import { PostFailedError, runTriage, type TriageDeps } from "../../src/graphs/triage";
 import { JudgeError, type JudgeDeps, type Readiness, type Triage, ticketText } from "../../src/judge/judge";
 import type { PlanningOptions, Ticket, TicketAdapter } from "../../src/tickets/types";
 
@@ -18,10 +18,10 @@ beforeAll(async () => {
   const { TEST_MIGRATIONS } = env as unknown as { TEST_MIGRATIONS: D1Migration[] };
   await applyD1Migrations(env.DB, TEST_MIGRATIONS);
   project = await createProject(db, {
-    name: "Intake",
+    name: "Triage",
     sourceKind: "github",
-    sourceRef: "acme/intake",
-    repo: "acme/intake",
+    sourceRef: "acme/triage",
+    repo: "acme/triage",
     status: "active",
     specMd: "A tea shop.",
     contextMd: "Next.js storefront.",
@@ -138,7 +138,7 @@ async function setup(judge: ReturnType<typeof fakeJudge>["judge"], ticketOverrid
   const ticket: Ticket = {
     externalId,
     externalKey: "#1",
-    url: `https://github.com/acme/intake/issues/${externalId}`,
+    url: `https://github.com/acme/triage/issues/${externalId}`,
     title: "Add a gift-wrap option at checkout",
     body: "Customers can tick 'gift wrap' on the checkout page.",
     labels: ["phil"],
@@ -159,15 +159,15 @@ async function setup(judge: ReturnType<typeof fakeJudge>["judge"], ticketOverrid
   // Each run gets the item fresh from D1, as the ProjectAgent will.
   const run = async () => {
     const current = (await getItem(db, item.id)) as Item;
-    const deps: IntakeDeps = { env: env as unknown as Env, db, project, item: current, adapter, judge, philAuthorIds: new Set([PHIL]) };
-    return runIntake(deps);
+    const deps: TriageDeps = { env: env as unknown as Env, db, project, item: current, adapter, judge, philAuthorIds: new Set([PHIL]) };
+    return runTriage(deps);
   };
   const load = async () => (await getItem(db, item.id)) as Item;
   const kinds = async () => (await listEvents(db, item.id)).map((e) => e.kind);
   return { adapter, item, run, load, kinds };
 }
 
-describe("intake graph", () => {
+describe("triage graph", () => {
   test("a clear ticket goes triaging→checking→ready and posts one queued comment", async () => {
     const { judge, calls } = fakeJudge([triaged("full")], [READY]);
     const { adapter, item, run, load, kinds } = await setup(judge);
@@ -211,7 +211,7 @@ describe("intake graph", () => {
     expect(adapter.getCalls).toBe(1);
 
     adapter.reply("The checkout page.");
-    // runIntake builds a new D1CheckpointSaver each call, so only D1 carries the paused thread across.
+    // runTriage builds a new D1CheckpointSaver each call, so only D1 carries the paused thread across.
     expect(await run()).toBe("ready");
 
     // Resumed at load_ticket: the ticket was fetched again and both judgements reran on the new text.

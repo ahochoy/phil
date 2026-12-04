@@ -1,5 +1,5 @@
-// The intake graph: one thread per item (`item:<id>`). Each pass loads the ticket, triages it, checks
-// readiness, then either queues it or posts the questions and pauses until someone replies.
+// The triage graph: one thread per item (`item:<id>`). Each pass loads the ticket, sorts its path (the
+// `triage` node), checks readiness, then either queues it or posts the questions and pauses until someone replies.
 //
 //   START → load_ticket → triage → readiness ─┬─ ready ──→ queue → END
 //                ↑                            └─ not ready → ask → wait (interrupt)
@@ -10,9 +10,9 @@
 //
 // Failures end the pass without interrupting, so the thread is never left paused mid-node: a
 // JudgeError restores the item's state and records `check_failed` (no automatic retry, to protect
-// spend); a failed post leaves the item `checking`, records `post_failed`, and runIntake then throws
-// PostFailedError, so the alarm backs off and retries it like any other intake error. The next
-// runIntake starts a fresh pass.
+// spend); a failed post leaves the item `checking`, records `post_failed`, and runTriage then throws
+// PostFailedError, so the alarm backs off and retries it like any other triage error. The next
+// runTriage starts a fresh pass.
 import "../langgraph-runtime";
 import { Annotation, Command, END, START, StateGraph, interrupt } from "@langchain/langgraph";
 import { D1CheckpointSaver } from "../checkpoint/d1-saver";
@@ -35,7 +35,7 @@ import * as judgeModule from "../judge/judge";
 import { JudgeError, type JudgeDeps } from "../judge/judge";
 import type { Ticket, TicketAdapter } from "../tickets/types";
 
-export type IntakeDeps = {
+export type TriageDeps = {
   env: Env;
   db: SqlDb;
   project: Project;
@@ -58,7 +58,7 @@ async function latestChatGoal(db: SqlDb, itemId: string): Promise<AgreedGoal | n
   return typeof goal?.title === "string" && typeof goal.body === "string" ? { title: goal.title, body: goal.body } : null;
 }
 
-const IntakeState = Annotation.Root({
+const TriageState = Annotation.Root({
   itemId: Annotation<string>(),
   before: Annotation<Before>(),
   openQuestions: Annotation<string[]>(),
@@ -73,10 +73,10 @@ const IntakeState = Annotation.Root({
   agreedGoal: Annotation<AgreedGoal | null>(),
   // Set when a step failed and the pass ends early.
   failed: Annotation<boolean>(),
-  // Set, with `failed`, when the failure was posting a comment: runIntake throws PostFailedError.
+  // Set, with `failed`, when the failure was posting a comment: runTriage throws PostFailedError.
   postError: Annotation<string | null>(),
 });
-type S = typeof IntakeState.State;
+type S = typeof TriageState.State;
 
 const RECHECK = "recheck";
 
@@ -84,7 +84,7 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function buildGraph(deps: IntakeDeps) {
+function buildGraph(deps: TriageDeps) {
   const { db, adapter, project } = deps;
   const judge = { ...judgeModule, ...deps.judge };
   const itemId = deps.item.id;
@@ -121,7 +121,7 @@ function buildGraph(deps: IntakeDeps) {
     return null;
   };
 
-  return new StateGraph(IntakeState)
+  return new StateGraph(TriageState)
     .addNode("load_ticket", async (): Promise<Partial<S>> => {
       // Read the item fresh: a resumed thread must see the questions the last pass asked.
       const item = await getItem(db, itemId);
@@ -210,8 +210,8 @@ function buildGraph(deps: IntakeDeps) {
 }
 
 /**
- * Thrown by runIntake when the pass ended because Phil's comment couldn't be posted (`post_failed` is
- * already recorded). The alarm treats it like any other intake error: back off, then park.
+ * Thrown by runTriage when the pass ended because Phil's comment couldn't be posted (`post_failed` is
+ * already recorded). The alarm treats it like any other triage error: back off, then park.
  */
 export class PostFailedError extends Error {
   constructor(message: string) {
@@ -221,12 +221,12 @@ export class PostFailedError extends Error {
 }
 
 /**
- * Runs one intake pass for the item and returns its resulting state. Throws PostFailedError when a
+ * Runs one triage pass for the item and returns its resulting state. Throws PostFailedError when a
  * comment couldn't be posted. A thread paused at `wait` is
  * resumed with "recheck" (back to load_ticket); any other thread (new, finished, or ended by a
  * failure) starts a fresh pass from load_ticket.
  */
-export async function runIntake(deps: IntakeDeps): Promise<ItemState> {
+export async function runTriage(deps: TriageDeps): Promise<ItemState> {
   const graph = buildGraph(deps);
   const config = { configurable: { thread_id: deps.item.threadId } };
   const snapshot = await graph.getState(config);

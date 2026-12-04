@@ -325,14 +325,14 @@ describe("items and chats", () => {
     };
     const expected = new Map<string, unknown>([
       [await make(1, "checking", ["entered", "triaged", "check_failed"]), "check_failed"],
-      [await make(2, "checking", ["entered", "intake_error", "post_failed", "intake_error", "intake_parked"]), "parked"],
+      [await make(2, "checking", ["entered", "triage_error", "post_failed", "triage_error", "triage_parked"]), "parked"],
       // Unparked, or a later pass that moved on, or a retry already scheduled: nothing to flag.
-      [await make(3, "checking", ["intake_parked", "unparked"]), null],
+      [await make(3, "checking", ["triage_parked", "unparked"]), null],
       [await make(4, "waiting", ["check_failed", "triaged", "checked", "asked"]), null],
       [await make(5, "checking", ["check_failed"], Date.now()), null],
       // Ready and dropped items never need attention.
       [await make(6, "ready", ["check_failed"]), null],
-      [await make(7, "dropped", ["intake_parked"]), null],
+      [await make(7, "dropped", ["triage_parked"]), null],
     ]);
 
     const list = (await (await api(`/api/projects/${project.id}/items`)).json()) as { items: { id: string; needsAttention: unknown }[] };

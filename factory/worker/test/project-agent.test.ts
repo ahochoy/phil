@@ -243,7 +243,7 @@ async function setup(kind: "github" | "linear" = "github") {
   const clock = { t: Date.now() };
   // Faults injected into the agent's database writes.
   const faults = {
-    intakeErrorWrite: false,
+    triageErrorWrite: false,
     projectRead: 0,
     // Run once, just before the agent's next write that stops a run: someone else's write, interleaved.
     beforeRunStop: undefined as (() => Promise<unknown>) | undefined,
@@ -259,7 +259,7 @@ async function setup(kind: "github" | "linear" = "github") {
     },
     async run(sql: string, params: unknown[]) {
       // appendEvent's params are [id, itemId, at, kind, detail].
-      if (faults.intakeErrorWrite && sql.startsWith("INSERT INTO item_events") && params[3] === "intake_error") {
+      if (faults.triageErrorWrite && sql.startsWith("INSERT INTO item_events") && params[3] === "triage_error") {
         throw new Error("D1 unavailable");
       }
       if (faults.beforeRunStop && sql.startsWith("UPDATE runs SET") && params.includes("stopped")) {
@@ -315,8 +315,8 @@ async function setup(kind: "github" | "linear" = "github") {
   const alarm = () => runDurableObjectAlarm(stub);
   // The item's runs, oldest attempt first.
   const runsOf = (itemId: string) => listRuns(db, itemId);
-  // A ticket labelled phil and taken through intake (judged ready).
-  const intake = async (externalId: string) => {
+  // A ticket labelled phil and taken through triage (judged ready).
+  const triage = async (externalId: string) => {
     await send(event("labeled", externalId, { label: "phil" }));
     advance(COALESCE_MS);
     await alarm();
@@ -344,7 +344,7 @@ async function setup(kind: "github" | "linear" = "github") {
     advance,
     alarm,
     runsOf,
-    intake,
+    triage,
   };
 }
 
@@ -401,7 +401,7 @@ describe("ProjectAgent", { timeout: 30_000 }, () => {
     expect(await t.alarm()).toBe(false);
   });
 
-  test("three human comments within COALESCE_MS produce one runIntake", async () => {
+  test("three human comments within COALESCE_MS produce one runTriage", async () => {
     const t = await setup();
     const item = await t.existing("waiting", { path: "quick", openQuestions: ["Which page?"] });
     const start = t.clock.t;
@@ -430,7 +430,7 @@ describe("ProjectAgent", { timeout: 30_000 }, () => {
     expect(await t.alarm()).toBe(false);
   });
 
-  test("labeled phil creates an item and schedules intake", async () => {
+  test("labeled phil creates an item and schedules triage", async () => {
     const t = await setup();
     await t.send(t.event("labeled", "201", { label: "bug" }));
     expect(await t.item("201")).toBeNull();
@@ -517,7 +517,7 @@ describe("ProjectAgent", { timeout: 30_000 }, () => {
     expect(await t.item(item.externalId)).toMatchObject({ id: item.id, state: "checking", pendingSince: t.clock.t });
     expect(await t.kinds(item.id)).toEqual(["revived"]);
 
-    // Intake resumes for the same item, which is found ready and built.
+    // Triage resumes for the same item, which is found ready and built.
     t.advance(COALESCE_MS);
     await t.alarm();
     expect((await t.item(item.externalId))?.state).toBe("building");
@@ -552,7 +552,7 @@ describe("ProjectAgent", { timeout: 30_000 }, () => {
     expect((await t.item(quiet.externalId))?.state).toBe("waiting");
   });
 
-  test("mention with intent status replies with statusComment and doesn't run intake", async () => {
+  test("mention with intent status replies with statusComment and doesn't run triage", async () => {
     const t = await setup();
     const item = await t.existing("waiting", { openQuestions: ["Which page?"] });
     t.script.intents.push("status");
@@ -648,7 +648,7 @@ describe("ProjectAgent", { timeout: 30_000 }, () => {
     expect((await t.item(item.externalId))?.pendingSince).toBe(t.clock.t);
   });
 
-  test("mention with pick_up on an unknown ticket creates the item and schedules intake", async () => {
+  test("mention with pick_up on an unknown ticket creates the item and schedules triage", async () => {
     const t = await setup();
     t.script.intents.push("pick_up");
 
@@ -685,7 +685,7 @@ describe("ProjectAgent", { timeout: 30_000 }, () => {
     expect(await t.kinds(item.id)).toEqual(["revived"]);
   });
 
-  test("an intake error is recorded and the item retried later, without stopping other items", async () => {
+  test("a triage error is recorded and the item retried later, without stopping other items", async () => {
     const t = await setup();
     const failing = await t.existing("checking", { pendingSince: t.clock.t });
     const fine = await t.existing("checking", { pendingSince: t.clock.t });
@@ -702,7 +702,7 @@ describe("ProjectAgent", { timeout: 30_000 }, () => {
     expect((await t.item(fine.externalId))?.state).toBe("building");
     const errored = (await t.item(failing.externalId)) as Item;
     expect(errored).toMatchObject({ state: "checking", pendingSince: t.clock.t });
-    const error = (await listEvents(db, failing.id)).find((e) => e.kind === "intake_error");
+    const error = (await listEvents(db, failing.id)).find((e) => e.kind === "triage_error");
     expect(error?.detail).toEqual({ error: "GitHub get issue failed: 502" });
 
     // The retry runs once the failure clears.
@@ -809,12 +809,12 @@ describe("ProjectAgent: untrusted issue events", { timeout: 30_000 }, () => {
   });
 });
 
-describe("ProjectAgent: intake retries", { timeout: 30_000 }, () => {
-  test("intake errors back off 2, 4, 8, 16 and 32 minutes, then park the item", async () => {
+describe("ProjectAgent: triage retries", { timeout: 30_000 }, () => {
+  test("triage errors back off 2, 4, 8, 16 and 32 minutes, then park the item", async () => {
     const t = await setup();
     const item = await t.existing("checking", { pendingSince: t.clock.t - COALESCE_MS });
     t.adapter.failGet = new Error("GitHub get issue failed: 502");
-    const errors = async () => (await t.kinds(item.id)).filter((k) => k === "intake_error").length;
+    const errors = async () => (await t.kinds(item.id)).filter((k) => k === "triage_error").length;
 
     // The first attempt is due now.
     await t.send(t.comment(item.externalId, "Bump."));
@@ -833,7 +833,7 @@ describe("ProjectAgent: intake retries", { timeout: 30_000 }, () => {
     // The fifth retry fails too: the item is parked.
     await t.alarm();
     expect(await errors()).toBe(6);
-    expect((await t.kinds(item.id)).at(-1)).toBe("intake_parked");
+    expect((await t.kinds(item.id)).at(-1)).toBe("triage_parked");
     expect(await t.item(item.externalId)).toMatchObject({ state: "checking", pendingSince: null });
     expect(await t.alarmAt()).toBeNull();
 
@@ -847,7 +847,7 @@ describe("ProjectAgent: intake retries", { timeout: 30_000 }, () => {
     const item = await t.existing("checking");
     // Triage succeeds every pass (appending `triaged`); readiness fails with a provider error.
     for (let i = 0; i < 6; i++) t.script.readiness.push(new Error("OpenRouter 429: rate limited"));
-    const errors = async () => (await t.kinds(item.id)).filter((k) => k === "intake_error").length;
+    const errors = async () => (await t.kinds(item.id)).filter((k) => k === "triage_error").length;
 
     await t.send(t.comment(item.externalId, "Bump."));
     t.advance(COALESCE_MS);
@@ -860,7 +860,7 @@ describe("ProjectAgent: intake retries", { timeout: 30_000 }, () => {
 
     await t.alarm();
     expect(t.calls.triage).toBe(6);
-    expect((await t.kinds(item.id)).at(-1)).toBe("intake_parked");
+    expect((await t.kinds(item.id)).at(-1)).toBe("triage_parked");
     expect((await t.item(item.externalId))?.pendingSince).toBeNull();
     expect(await t.alarmAt()).toBeNull();
   });
@@ -868,8 +868,8 @@ describe("ProjectAgent: intake retries", { timeout: 30_000 }, () => {
   test("a pick_up or recheck mention un-parks a parked item and resets the count", async () => {
     const t = await setup();
     const item = await t.existing("checking");
-    for (let i = 0; i < 6; i++) await appendEvent(db, item.id, "intake_error", { error: "boom" });
-    await appendEvent(db, item.id, "intake_parked", {});
+    for (let i = 0; i < 6; i++) await appendEvent(db, item.id, "triage_error", { error: "boom" });
+    await appendEvent(db, item.id, "triage_parked", {});
     t.script.intents.push("recheck");
 
     await t.send(t.mention(item.externalId, "@phil try again"));
@@ -881,7 +881,7 @@ describe("ProjectAgent: intake retries", { timeout: 30_000 }, () => {
     t.adapter.failGet = new Error("GitHub get issue failed: 502");
     t.advance(COALESCE_MS);
     await t.alarm();
-    expect((await t.kinds(item.id)).at(-1)).toBe("intake_error");
+    expect((await t.kinds(item.id)).at(-1)).toBe("triage_error");
     expect(await t.alarmAt()).toBe(t.clock.t + 2 * MINUTE);
 
     t.adapter.failGet = null;
@@ -899,7 +899,7 @@ describe("ProjectAgent: intake retries", { timeout: 30_000 }, () => {
     // The pass judges the ticket ready, but the queued comment can't be posted.
     t.advance(COALESCE_MS);
     await t.alarm();
-    expect(await t.kinds(item.id)).toEqual(["entered", "triaged", "checked", "post_failed", "intake_error"]);
+    expect(await t.kinds(item.id)).toEqual(["entered", "triaged", "checked", "post_failed", "triage_error"]);
     expect(await t.item("801")).toMatchObject({ state: "checking" });
     expect((await t.item("801"))?.pendingSince).not.toBeNull();
     expect(await t.alarmAt()).toBe(t.clock.t + 2 * MINUTE);
@@ -932,7 +932,7 @@ describe("ProjectAgent: intake retries", { timeout: 30_000 }, () => {
     await t.alarm();
     const kinds = await t.kinds(item.id);
     expect(kinds.filter((k) => k === "post_failed")).toHaveLength(6);
-    expect(kinds.at(-1)).toBe("intake_parked");
+    expect(kinds.at(-1)).toBe("triage_parked");
     const parked = (await t.item(item.externalId)) as Item;
     expect(parked).toMatchObject({ state: "checking", pendingSince: null });
     expect(await itemAttention(db, parked)).toBe("parked");
@@ -992,7 +992,7 @@ describe("ProjectAgent: intake retries", { timeout: 30_000 }, () => {
       if (externalId === failing.externalId) throw new Error("GitHub get issue failed: 502");
       return getTicket(externalId);
     };
-    t.faults.intakeErrorWrite = true;
+    t.faults.triageErrorWrite = true;
     await t.send(t.comment(fine.externalId, "One more detail."));
     const pendingBefore = (await t.item(failing.externalId))?.pendingSince;
 
@@ -1004,7 +1004,7 @@ describe("ProjectAgent: intake retries", { timeout: 30_000 }, () => {
     expect((await t.item(failing.externalId))?.pendingSince).toBe(pendingBefore);
     expect(await t.alarmAt()).toBe(t.clock.t + COALESCE_MS);
 
-    t.faults.intakeErrorWrite = false;
+    t.faults.triageErrorWrite = false;
     t.adapter.getTicket = getTicket;
     t.advance(COALESCE_MS);
     await t.alarm();
@@ -1014,9 +1014,9 @@ describe("ProjectAgent: intake retries", { timeout: 30_000 }, () => {
 });
 
 describe("ProjectAgent: the build slot", { timeout: 30_000 }, () => {
-  test("item reaching ready after intake starts a build when slot free", async () => {
+  test("item reaching ready after triage starts a build when slot free", async () => {
     const t = await setup();
-    const item = await t.intake("501");
+    const item = await t.triage("501");
 
     const [run] = await t.runsOf(item.id);
     expect(run).toMatchObject({ attempt: 1, status: "running", branch: "phil/501", budgetUsd: 5 });
@@ -1026,8 +1026,8 @@ describe("ProjectAgent: the build slot", { timeout: 30_000 }, () => {
 
   test("second ready item waits until runFinished", async () => {
     const t = await setup();
-    const first = await t.intake("511");
-    const second = await t.intake("512");
+    const first = await t.triage("511");
+    const second = await t.triage("512");
 
     expect(second).toMatchObject({ state: "ready", buildQueuedAt: t.clock.t });
     expect(await t.runsOf(second.id)).toEqual([]);

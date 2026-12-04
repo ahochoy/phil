@@ -82,3 +82,14 @@ test("0004 keeps the chat_changes rows 0003 made, and adds applying, url and cla
   const index = await db.first<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'chat_changes_chat'", []);
   expect(index?.name).toBe("chat_changes_chat");
 });
+
+test("0006 renames the intake event kinds to triage and leaves other events alone", async () => {
+  const kinds = ["intake_error", "intake_parked", "triaged", "unparked"];
+  for (const [i, kind] of kinds.entries()) {
+    await db.run("INSERT INTO item_events (id, item_id, at, kind, detail_json) VALUES (?, 'item-m6', ?, ?, '{}')", [`ev-m6-${i}`, i + 1, kind]);
+  }
+  await run(migration("0006"));
+
+  const rows = await db.all<{ kind: string }>("SELECT kind FROM item_events WHERE item_id = 'item-m6' ORDER BY at", []);
+  expect(rows.map((r) => r.kind)).toEqual(["triage_error", "triage_parked", "triaged", "unparked"]);
+});

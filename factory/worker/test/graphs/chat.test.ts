@@ -472,7 +472,7 @@ describe("chat graph", { timeout: 30_000 }, () => {
     ]);
   });
 
-  test("a matched item that is already ready gets the agreed-goal comment but no new intake pass", async () => {
+  test("a matched item that is already ready gets the agreed-goal comment but no new triage pass", async () => {
     const t = setup({ converse: [{ text: "Got it." }, SETTLED], match: [{ args: { externalId: "id-77", why: "Same work." } }] });
     t.adapter.search = [ticket(77)];
     const { item: existing } = await upsertItem(db, project.id, {

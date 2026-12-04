@@ -1,6 +1,6 @@
 // The ProjectAgent: one Durable Object per project (named by the project ID). It serializes everything
 // about the project's tickets: webhook events (handleEvent), pausing (setPaused), the coalescing
-// alarm that runs the intake graph, and the project's build slot (builds.ts): an item intake finds
+// alarm that runs the triage graph, and the project's build slot (builds.ts): an item triage finds
 // ready is queued and built, one at a time.
 //
 // Event handling, after routing, dedup, the loop guard, ignoring comments, edits and mentions from bots,
@@ -22,7 +22,7 @@
 // throws backs off (RETRY_DELAYS_MS) and, after too many in a row, parks the item.
 //
 // Chat: the web app opens a WebSocket here (fetch, then the hibernation API's webSocketMessage). Each
-// chat message runs the chat graph through the same serial chain; a filed chat hands its item to intake
+// chat message runs the chat graph through the same serial chain; a filed chat hands its item to triage
 // through the same lifecycle (new item → `entered`, known item → `revived`) and pause handling, and so
 // does the chat's pick_up of an existing ticket. Chat
 // comes from the web app behind Cloudflare Access, as the project's owner, so there's no trust check.
@@ -62,7 +62,7 @@ import {
   chatHistory,
   runChatTurn,
 } from "./graphs/chat";
-import { runIntake } from "./graphs/intake";
+import { runTriage } from "./graphs/triage";
 import * as judgeModule from "./judge/judge";
 import { describeError } from "./model/client";
 import { type PrClient, githubPrClient } from "./run/github-pr";
@@ -93,7 +93,7 @@ export async function adapterFor(env: Env, project: Project): Promise<TicketAdap
 /**
  * Test seam. Tests set these on the instance through `runInDurableObject`; production leaves them unset.
  * - adapter: replaces adapterFor
- * - judge: replaces judgement calls (classifyMention here, triage and readiness in the intake graph)
+ * - judge: replaces judgement calls (classifyMention here, the path call and readiness in the triage graph)
  * - now: the clock used for pending_since and the alarm
  */
 export type AgentHooks = {
@@ -110,13 +110,13 @@ export type AgentHooks = {
   github?: PrClient;
 };
 
-// After the nth consecutive intake error, the next attempt waits RETRY_DELAYS_MS[n - 1]. One more
+// After the nth consecutive triage error, the next attempt waits RETRY_DELAYS_MS[n - 1]. One more
 // error after the last delay parks the item until a trusted pick_up or recheck mention.
 const RETRY_DELAYS_MS = [2, 4, 8, 16, 32].map((minutes) => minutes * 60_000);
-// Events that end a run of intake errors: a pass that finished (asked, ready, or ended on a recorded
+// Events that end a run of triage errors: a pass that finished (asked, ready, or ended on a recorded
 // check_failed), or an un-park. Mid-pass events (`triaged`, `checked`) don't: a pass that triages and
 // then throws in readiness (a provider 429 or timeout) is still a failed pass. Nor does `post_failed`:
-// runIntake throws PostFailedError after it, so a post failure is an intake error and backs off.
+// runTriage throws PostFailedError after it, so a post failure is a triage error and backs off.
 const ERROR_RUN_RESETS = new Set(["asked", "ready", "check_failed", "unparked"]);
 
 function errorMessage(err: unknown): string {
@@ -172,7 +172,7 @@ function hasPhilLabel(labels: string[]): boolean {
 export class ProjectAgent extends DurableObject<Env> {
   hooks: AgentHooks = {};
   // Every entry point runs through this chain, one at a time, so an event never lands in the middle
-  // of an intake pass (a drop can't be overwritten by the pass that was running).
+  // of a triage pass (a drop can't be overwritten by the pass that was running).
   private chain: Promise<unknown> = Promise.resolve();
 
   /** Handles one normalized webhook event for the project. Task 11 routes events here. */
@@ -600,9 +600,9 @@ export class ProjectAgent extends DurableObject<Env> {
     }
   }
 
-  // A filed chat's item enters intake like any other: a new item through start(), a known one through
+  // A filed chat's item enters triage like any other: a new item through start(), a known one through
   // revive() (un-parked first, since the chat is an explicit request). While paused nothing is scheduled,
-  // and `received_while_paused` is what unpausing looks for. An item already past intake isn't sent
+  // and `received_while_paused` is what unpausing looks for. An item already past triage isn't sent
   // back: a building item's run gets the agreed goal as the user's nudge, and an ended build waits for
   // Retry. What the chat should say about it comes back (null: nothing to add).
   private async handOffFromChat(item: Item, created: boolean, goal: { title: string; body: string }, paused: boolean): Promise<string | null> {
@@ -626,10 +626,10 @@ export class ProjectAgent extends DurableObject<Env> {
 
   // The chat's pick_up: an existing ticket is queued as the phil label would queue it. The label goes
   // on the ticket too, so the ticket shows Phil has it; the webhook that comes back is Phil's own and
-  // the loop guard drops it. A dropped item comes back; an item already in intake (or ready) is left
+  // the loop guard drops it. A dropped item comes back; an item already in triage (or ready) is left
   // alone. This runs inside a chat turn, already on the serial chain.
   // The label goes on before the item is made: a failed label then leaves no item behind at `triaging`
-  // that a retried Apply would take for one already in intake.
+  // that a retried Apply would take for one already in triage.
   private async pickUpFromChat(
     project: Project,
     adapter: TicketAdapter,
@@ -708,7 +708,7 @@ export class ProjectAgent extends DurableObject<Env> {
       "SELECT MIN(pending_since) AS next FROM items WHERE project_id = ? AND pending_since IS NOT NULL",
       [projectId],
     );
-    // A pump to retry (see retryPumpLater) shares the alarm with intake.
+    // A pump to retry (see retryPumpLater) shares the alarm with triage.
     const retryAt = await this.ctx.storage.get<number>("pumpRetryAt");
     let next: number | undefined;
     if (row?.next != null) {
@@ -725,10 +725,10 @@ export class ProjectAgent extends DurableObject<Env> {
 
   private async isParked(itemId: string): Promise<boolean> {
     const row = await this.db.first<{ kind: string }>(
-      "SELECT kind FROM item_events WHERE item_id = ? AND kind IN ('intake_parked', 'unparked') ORDER BY at DESC, rowid DESC LIMIT 1",
+      "SELECT kind FROM item_events WHERE item_id = ? AND kind IN ('triage_parked', 'unparked') ORDER BY at DESC, rowid DESC LIMIT 1",
       [itemId],
     );
-    return row?.kind === "intake_parked";
+    return row?.kind === "triage_parked";
   }
 
   // An explicit, trusted pick_up or recheck: run a parked item again, with the error count reset.
@@ -736,12 +736,12 @@ export class ProjectAgent extends DurableObject<Env> {
     if (await this.isParked(item.id)) await appendEvent(this.db, item.id, "unparked", {});
   }
 
-  // Intake errors in a row, newest back to the last event that ends a run (ERROR_RUN_RESETS).
+  // Triage errors in a row, newest back to the last event that ends a run (ERROR_RUN_RESETS).
   private async consecutiveErrors(itemId: string): Promise<number> {
     const kinds = (await listEvents(this.db, itemId)).map((e) => e.kind);
     let count = 0;
     for (let i = kinds.length - 1; i >= 0 && !ERROR_RUN_RESETS.has(kinds[i]); i--) {
-      if (kinds[i] === "intake_error") count++;
+      if (kinds[i] === "triage_error") count++;
     }
     return count;
   }
@@ -831,7 +831,7 @@ export class ProjectAgent extends DurableObject<Env> {
     }
     let state: ItemState;
     try {
-      state = await runIntake({
+      state = await runTriage({
         env: this.env,
         db,
         project,
@@ -842,10 +842,10 @@ export class ProjectAgent extends DurableObject<Env> {
       });
     } catch (err) {
       // Network, rate limit, anything unexpected: record it and back off (RETRY_DELAYS_MS).
-      await appendEvent(db, id, "intake_error", { error: errorMessage(err) });
+      await appendEvent(db, id, "triage_error", { error: errorMessage(err) });
       const errors = await this.consecutiveErrors(id);
       if (errors > RETRY_DELAYS_MS.length) {
-        await appendEvent(db, id, "intake_parked", { errors });
+        await appendEvent(db, id, "triage_parked", { errors });
         await setItem(db, id, { pendingSince: null });
         return;
       }

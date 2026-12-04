@@ -473,7 +473,7 @@ export async function listEvents(db: SqlDb, itemId: string): Promise<ItemEvent[]
 
 /**
  * Why an item is stuck with nothing scheduled, for the web app and `@phil status`:
- * - "parked": intake failed too many times in a row (a provider outage, or posting kept failing);
+ * - "parked": triage failed too many times in a row (a provider outage, or posting kept failing);
  * - "check_failed": the last pass ended on an invalid judgement, which isn't retried automatically
  *   (to protect spend).
  * Either way a trusted `@phil recheck` runs it again. Null otherwise, and for ready or dropped items.
@@ -481,7 +481,7 @@ export async function listEvents(db: SqlDb, itemId: string): Promise<ItemEvent[]
 export type NeedsAttention = "check_failed" | "parked" | null;
 
 const ACTIVE: ReadonlySet<ItemState> = new Set(["triaging", "checking", "waiting"]);
-const PARK_KINDS = new Set(["intake_parked", "unparked"]);
+const PARK_KINDS = new Set(["triage_parked", "unparked"]);
 // How a pass ends or moves on; check_failed counts only while it is the latest of these.
 const PASS_KINDS = new Set(["check_failed", "triaged", "checked", "asked", "ready"]);
 const ATTENTION_KINDS = [...PARK_KINDS, ...PASS_KINDS];
@@ -490,7 +490,7 @@ const ATTENTION_KINDS = [...PARK_KINDS, ...PASS_KINDS];
 export function attentionFrom(item: Pick<Item, "state" | "pendingSince">, kinds: string[]): NeedsAttention {
   if (!ACTIVE.has(item.state)) return null;
   const latest = (among: Set<string>) => [...kinds].reverse().find((k) => among.has(k));
-  if (latest(PARK_KINDS) === "intake_parked") return "parked";
+  if (latest(PARK_KINDS) === "triage_parked") return "parked";
   // Scheduled (a wake, a recheck, or a retry's backoff): it isn't stuck.
   if (item.pendingSince !== null) return null;
   return latest(PASS_KINDS) === "check_failed" ? "check_failed" : null;

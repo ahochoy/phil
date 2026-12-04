@@ -1,4 +1,4 @@
-// The intake's judgement calls: triage, readiness, mention classification, ticket matching, and the
+// The triage phase's judgement calls: the path call (triage), readiness, mention classification, ticket matching, and the
 // chat's record step (settleGoal). Each is one structured model call with a static system prompt
 // (cached) and the case in the user message.
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models";

@@ -1,6 +1,6 @@
 // The chat graph: one thread per chat (`chat:<id>`). The user talks a task through with Phil; once the
 // goal is settled Phil looks for a ticket that is the same work, the user confirms with one tap, and
-// Phil comments on that ticket or files a new one, then hands the item to intake. In `converse` Phil
+// Phil comments on that ticket or files a new one, then hands the item to triage. In `converse` Phil
 // can also read the project's tickets and code and propose or make ticket changes (chat/tools.ts);
 // the changes card's Apply and Cancel run outside the graph.
 //
@@ -12,7 +12,7 @@
 // A message after END starts a new run on the same thread: the conversation carries on, and the goal
 // and filing progress start over.
 //
-// As in the intake graph, the nodes that wait (`listen`, `confirm`) only interrupt, and the nodes with
+// As in the triage graph, the nodes that wait (`listen`, `confirm`) only interrupt, and the nodes with
 // side effects (model calls, comments, tickets) never do: LangGraph reruns an interrupted node from its
 // start on resume, so a waiting node must hold nothing that can't run twice.
 //
@@ -61,8 +61,8 @@ import { makeChatModel, modelFor } from "../model/client";
 import { runToolLoop } from "../model/tool-loop";
 import type { Ticket, TicketAdapter } from "../tickets/types";
 
-// Items whose ticket a chat-agreed goal doesn't send back through intake (hand_off).
-const PAST_INTAKE: ReadonlySet<Item["state"]> = new Set(["ready", "building", "pr_open", "failed", "stopped"]);
+// Items whose ticket a chat-agreed goal doesn't send back through triage (hand_off).
+const PAST_TRIAGE: ReadonlySet<Item["state"]> = new Set(["ready", "building", "pr_open", "failed", "stopped"]);
 
 export type ChatDeps = {
   env: Env;
@@ -73,8 +73,8 @@ export type ChatDeps = {
   model?: (step: Step) => Promise<BaseChatModel>;
   // Tests replace judgement calls here (matchTicket, settleGoal).
   judge?: Partial<typeof judgeModule>;
-  // Starts intake for the filed item. The ProjectAgent passes its own scheduling path (with the pause
-  // handling); `created` is false when the ticket already had an item. An item past intake (building,
+  // Starts triage for the filed item. The ProjectAgent passes its own scheduling path (with the pause
+  // handling); `created` is false when the ticket already had an item. An item past triage (building,
   // or a build that ended) isn't sent back: what comes back is what the chat tells the user instead.
   handOff?: (item: Item, created: boolean, goal: { title: string; body: string }) => Promise<string | null | void>;
   // Queues an existing ticket for Phil (the pick_up tool). The ProjectAgent passes its own lifecycle.
@@ -376,7 +376,7 @@ function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { on
           // A ticket already queued, being built or built isn't checked again (hand_off), so its comment
           // doesn't say it will be.
           const existing = await getItemByExternal(db, project.id, project.sourceKind, ticket.externalId);
-          const queued = !existing || !PAST_INTAKE.has(existing.state);
+          const queued = !existing || !PAST_TRIAGE.has(existing.state);
           const { id } = await adapter.postComment(ticket.externalId, agreedGoalComment(goal, { queued }));
           p.commentId = id;
         }
@@ -413,7 +413,7 @@ function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { on
       // Readiness reads the agreed goal from here: Phil's comment is left out of the ticket text.
       await appendEvent(db, item.id, "chat_goal", { chatId, ...(state.goal as Goal) });
       // An item that's already ready stays queued: no new pass, no second "Queued" comment.
-      // An item past ready isn't sent back through intake; handOff says what the chat should tell the user.
+      // An item past ready isn't sent back through triage; handOff says what the chat should tell the user.
       if (item.state !== "ready") {
         const said = await deps.handOff?.(item, state.progress.itemCreated, state.goal as Goal);
         if (said) out.reply = said;

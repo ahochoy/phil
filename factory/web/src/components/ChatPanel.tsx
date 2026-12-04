@@ -64,7 +64,7 @@ function writeStored(projectId: string, chatId: string | null) {
   }
 }
 
-/** The project's intake chat: streams Phil's reply, shows the confirm card, then the filed ticket's link. */
+/** The project's triage chat: streams Phil's reply, shows the confirm card, then the filed ticket's link. */
 export function ChatPanel({ projectId }: { projectId: string }) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [streaming, setStreaming] = useState("");
