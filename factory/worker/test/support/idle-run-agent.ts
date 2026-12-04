@@ -21,6 +21,9 @@ export function idleRunAgents() {
     async raiseBudget() {
       return { ok: true } as const;
     },
+    async resumeFromFactoryBudget() {
+      return { ok: true } as const;
+    },
     async hold() {
       return { ok: true } as const;
     },

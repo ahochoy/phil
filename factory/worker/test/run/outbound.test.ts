@@ -483,6 +483,27 @@ describe("handleOutbound: model calls", () => {
     expect(reservations.released).toEqual([]);
   });
 
+  test("a call the factory budget refuses answers 402 and sends nothing upstream", async () => {
+    const { forwarded, impl } = makeFetch();
+    const { ctx, reservations } = makeCtx({ reserveModelCall: async () => ({ ok: false, reason: "factory_budget" }) });
+    const response = await handleOutbound(modelRequest(chatUrl, { model: "m" }), ctx, fakeEnv(), impl);
+    expect(response.status).toBe(402);
+    expect(await response.json()).toEqual({ error: { message: "Factory budget reached" } });
+    expect(forwarded).toHaveLength(0);
+    expect(reservations.released).toEqual([]);
+  });
+
+  // Review Focus 1: an unreachable Ledger is retryable, never a budget stop.
+  test("an unavailable budget check answers 429, not 402", async () => {
+    const { forwarded, impl } = makeFetch();
+    const { ctx, reservations } = makeCtx({ reserveModelCall: async () => ({ ok: false, reason: "unavailable" }) });
+    const response = await handleOutbound(modelRequest(chatUrl, { model: "m" }), ctx, fakeEnv(), impl);
+    expect(response.status).toBe(429);
+    expect(await response.json()).toEqual({ error: { message: "Budget check unavailable. Try again shortly." } });
+    expect(forwarded).toHaveLength(0);
+    expect(reservations.released).toEqual([]);
+  });
+
   test("a model call while two are already in flight is 429 and not forwarded", async () => {
     const { forwarded, impl } = makeFetch();
     const { ctx } = makeCtx({ reserveModelCall: async () => ({ ok: false, reason: "busy" }) });

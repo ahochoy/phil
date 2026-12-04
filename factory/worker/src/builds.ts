@@ -53,6 +53,7 @@ export interface RunAgentStub {
   nudge(text: string, from: Note["from"]): Promise<RunReply>;
   stop(reason: StopReason): Promise<void>;
   raiseBudget(usd: number): Promise<RunReply>;
+  resumeFromFactoryBudget(): Promise<RunReply>;
   hold(): Promise<RunReply>;
   release(): Promise<void>;
 }

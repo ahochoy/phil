@@ -20,12 +20,13 @@
 // Pauses (a question, a refused budget, a paused project's hold) are not endings: the grants are
 // revoked, the run's status, question and feed line are set (the `pause` step, retried like finish),
 // onFinished frees the project's slot, and the sandbox is left to sleep. Nothing goes on the ticket.
-// answer(), raiseBudget() and release() set the run back to queued; the project calls start() when its
-// slot is free, and the run resumes at the step that paused.
+// answer(), raiseBudget(), resumeFromFactoryBudget() and release() set the run back to queued; the
+// project calls start() when its slot is free, and the run resumes at the step that paused.
 //
 // Alarms run at least once. A RunFailure or a JudgeError a step throws ends the run as failed (a
-// BudgetReachedError pauses it instead), unless a PR is already open (then the step is retried). Any
-// other error a step throws (the sandbox or the database hiccuping) runs the step again after RETRY_MS,
+// BudgetReachedError or a FactoryBudgetError pauses it instead), unless a PR is already open (then the
+// step is retried). Any other error a step throws (the sandbox or the database hiccuping, or a
+// FactoryBudgetUnavailableError: the Ledger unreachable) runs the step again after RETRY_MS,
 // with a feed line, up to MAX_RETRIES times in a row; past that the run fails. An error outside a step
 // (loading the run, recording the failure itself) re-arms the alarm after RETRY_MS, up to MAX_RETRIES
 // times in a row. Past that (the database is likely down), Phil lets go: grants revoked, sandbox
@@ -35,8 +36,11 @@
 //
 // It also answers what the sandbox's outbound handler needs: the repo, the registries, the current round
 // token and push branch, the build model, holding room in the budget for a model call Pi makes (at most
-// MAX_MODEL_CALLS_IN_FLIGHT at once, kv modelCalls), and recording that call when it ends.
+// MAX_MODEL_CALLS_IN_FLIGHT at once, kv modelCalls; then with the factory's Ledger), and recording that
+// call when it ends.
 import { DurableObject } from "cloudflare:workers";
+import { FactoryBudgetError, ledgerFor, refusalText } from "../budget/hold";
+import type { LedgerPort, LedgerReservation, Refusal } from "../budget/ledger";
 import {
   type Item,
   type Project,
@@ -77,6 +81,8 @@ export type RunHooks = {
   now?: () => number;
   db?: SqlDb;
   onFinished?: (projectId: string) => Promise<void>;
+  // The factory's budget, for the sandbox's model calls and Phil's judge calls alike.
+  ledger?: LedgerPort;
 };
 
 /** What SandboxOutbound reads from the run agent to build an OutboundCtx. */
@@ -92,8 +98,11 @@ export type RunOutboundState = {
   budgetLeftUsd: number;
 };
 
-/** A model call the outbound handler let through and hasn't settled: what it may cost, until when it is held. */
-type InFlightCall = { usd: number; expiresAt: number };
+/**
+ * A model call the outbound handler let through and hasn't settled: what it may cost, until when it is
+ * held, and its hold with the factory's Ledger (set once the Ledger approved it).
+ */
+type InFlightCall = { usd: number; expiresAt: number; ledgerId?: string };
 
 // A reservation not settled by then is let go (the call's outbound request was lost): longer than any
 // one model call takes.
@@ -244,6 +253,20 @@ export class RunAgent extends DurableObject<Env> {
     return ACCEPTED;
   }
 
+  /**
+   * The factory's budget has room again: a run paused on it is queued to resume (its own budget
+   * unchanged). The Ledger asks again when it next starts a call, so a budget still reached pauses it
+   * again.
+   */
+  async resumeFromFactoryBudget(): Promise<RunReply> {
+    if (!this.started()) return refused(NOT_STARTED);
+    const run = await this.run();
+    if (this.ended() || run.status !== "needs_you" || run.questionKind !== "factory_budget") return refused("This run isn't waiting on the factory budget");
+    await updateRun(this.db, run.id, { status: "queued", question: null, questionKind: null });
+    await feed(this.host(), run, "phil", "Factory budget available again; resuming");
+    return ACCEPTED;
+  }
+
   /** The project was paused: a running build holds at its next round boundary. */
   async hold(): Promise<RunReply> {
     if (!this.started()) return refused(NOT_STARTED);
@@ -311,20 +334,37 @@ export class RunAgent extends DurableObject<Env> {
    * Holds `estimateUsd` for one of the sandbox's model calls. Refused as busy with
    * MAX_MODEL_CALLS_IN_FLIGHT already held, and for the budget when what is spent plus what is held
    * plus this call's estimate would pass it (or the spend alone has reached it). Holds outlive the
-   * round that took them: a call still streaming keeps counting until it settles or expires. The slot is taken before anything is awaited, so concurrent calls can't both see room
-   * for one; a reservation never settled lets go after MODEL_CALL_HOLD_MS.
+   * round that took them: a call still streaming keeps counting until it settles or expires. The slot
+   * is taken before anything is awaited, so concurrent calls can't both see room for one; a
+   * reservation never settled lets go after MODEL_CALL_HOLD_MS.
+   *
+   * Only once the run's own checks pass does the call hold money with the factory's Ledger too. A
+   * refusal (kv factoryRefusal, read at the round's end) is factory_budget; a Ledger that can't be
+   * reached is unavailable (retryable, never a budget stop). Either way the run's hold goes, so its
+   * slot isn't kept by a call that never went out.
+   *
+   * Each Ledger hold ends exactly once: whichever of recordAgentCall (settle), releaseModelCall
+   * (release) or the run hold's expiry (release) takes the entry out of kv modelCalls first, which is
+   * synchronous, ends it; the others find nothing.
    */
   async reserveModelCall(estimateUsd: number): Promise<ModelCallReservation> {
     const now = this.now();
-    const held = Object.fromEntries(Object.entries(this.kv.get<Record<string, InFlightCall>>("modelCalls") ?? {}).filter(([, c]) => c.expiresAt > now));
+    const held: Record<string, InFlightCall> = {};
+    const expired: string[] = [];
+    for (const [key, c] of Object.entries(this.kv.get<Record<string, InFlightCall>>("modelCalls") ?? {})) {
+      if (c.expiresAt > now) held[key] = c;
+      else if (c.ledgerId) expired.push(c.ledgerId);
+    }
     if (Object.keys(held).length >= MAX_MODEL_CALLS_IN_FLIGHT) {
       this.kv.put("modelCalls", held);
+      await this.releaseLedgerHolds(expired);
       return { ok: false, reason: "busy" };
     }
     const reserved = Object.values(held).reduce((sum, c) => sum + c.usd, 0);
     const id = crypto.randomUUID();
     const usd = Number.isFinite(estimateUsd) && estimateUsd >= 0 ? estimateUsd : 0;
     this.kv.put("modelCalls", { ...held, [id]: { usd, expiresAt: now + MODEL_CALL_HOLD_MS } satisfies InFlightCall });
+    await this.releaseLedgerHolds(expired);
     let run: Run;
     try {
       run = await this.run();
@@ -338,26 +378,82 @@ export class RunAgent extends DurableObject<Env> {
       this.kv.put("budgetRefused", true);
       return { ok: false, reason: "budget" };
     }
+
+    let ledgerHold: LedgerReservation;
+    try {
+      ledgerHold = await this.ledger.reserve(usd, { projectId: run.projectId, itemId: run.itemId, runId: run.id });
+    } catch (err) {
+      // For Phil's developers. The call doesn't go out (fail closed); Pi sees a 429 and tries again.
+      console.error("run.ledger_reserve_failed", { runId: run.id, error: describeError(err) });
+      this.releaseHeld(id);
+      return { ok: false, reason: "unavailable" };
+    }
+    if (!ledgerHold.ok) {
+      this.releaseHeld(id);
+      const { limit, spentUsd, limitUsd, resetsAt, timezone } = ledgerHold;
+      // The round's end reads this: a round that then fails pauses on the factory budget (steps.ts).
+      this.kv.put("factoryRefusal", { limit, spentUsd, limitUsd, resetsAt, timezone } satisfies Refusal);
+      return { ok: false, reason: "factory_budget" };
+    }
+    const calls = { ...this.kv.get<Record<string, InFlightCall>>("modelCalls") };
+    const call = calls[id];
+    if (!call) {
+      // The run's hold expired while the Ledger was answering: nothing would end the Ledger's hold.
+      await this.releaseLedgerHolds([ledgerHold.id]);
+      return { ok: false, reason: "unavailable" };
+    }
+    this.kv.put("modelCalls", { ...calls, [id]: { ...call, ledgerId: ledgerHold.id } satisfies InFlightCall });
     return { ok: true, id };
   }
 
-  /** Lets go of a model call's reservation (its call failed: nothing to record). */
+  /** Lets go of a model call's reservation (its call failed: nothing to record), and its Ledger hold. */
   async releaseModelCall(reservation: string): Promise<void> {
-    this.releaseHeld(reservation);
+    const call = this.releaseHeld(reservation);
+    if (call?.ledgerId) await this.releaseLedgerHolds([call.ledgerId]);
   }
 
-  /** Records a model call the sandbox made, then lets go of its reservation. */
+  /**
+   * Records a model call the sandbox made, then lets go of its reservation and settles its Ledger hold
+   * with what it cost. The model_calls row is written first: the Ledger replaces its spend with the D1
+   * sum from time to time, and a settle that landed before its row would drop out of spend until then.
+   */
   async recordAgentCall(u: AgentCallUsage, reservation: string): Promise<void> {
     const run = await this.run();
     await recordModelCall(this.db, { runId: run.id, itemId: run.itemId, step: "build", ...u });
-    this.releaseHeld(reservation);
+    const call = this.releaseHeld(reservation);
+    if (!call?.ledgerId) return;
+    try {
+      await this.ledger.settle(call.ledgerId, u.costUsd);
+    } catch (err) {
+      // For Phil's developers. The cost is in D1: the Ledger's recompute counts it, and its hold expires.
+      console.error("run.ledger_settle_failed", { runId: run.id, holdId: call.ledgerId, error: describeError(err) });
+    }
   }
 
-  private releaseHeld(id: string): void {
+  // Takes a model call's reservation out of kv modelCalls (synchronously), returning it if it was there.
+  private releaseHeld(id: string): InFlightCall | undefined {
     const held = { ...this.kv.get<Record<string, InFlightCall>>("modelCalls") };
-    if (!(id in held)) return;
+    const call = held[id];
+    if (!call) return undefined;
     delete held[id];
     this.kv.put("modelCalls", held);
+    return call;
+  }
+
+  // Releases Ledger holds whose run hold is gone. Best effort: a hold the Ledger doesn't hear about
+  // expires there after MODEL_CALL_HOLD_MS.
+  private async releaseLedgerHolds(ids: string[]): Promise<void> {
+    for (const holdId of ids) {
+      try {
+        await this.ledger.release(holdId);
+      } catch (err) {
+        console.error("run.ledger_release_failed", { runId: this.kv.get<string>("runId"), holdId, error: describeError(err) });
+      }
+    }
+  }
+
+  private get ledger(): LedgerPort {
+    return this.hooks.ledger ?? ledgerFor(this.env);
   }
 
   // ---------- Stepping ----------
@@ -465,6 +561,7 @@ export class RunAgent extends DurableObject<Env> {
     if (!this.kv.get<boolean>("pauseFed")) {
       if (p.kind === "ask") await feed(this.host(), run, "phil", `Asked you: ${p.question}`);
       if (p.kind === "budget") await feed(this.host(), run, "phil", p.question ?? "Budget reached");
+      if (p.kind === "factory_budget") await feed(this.host(), run, "phil", p.question ?? "Factory budget reached");
       this.kv.put("pauseFed", true);
     }
     // Answered (or released) and started again during an earlier try at this pause: the run is running
@@ -502,11 +599,12 @@ export class RunAgent extends DurableObject<Env> {
    * A passing error inside a step (the sandbox or the database hiccuping): the step runs again after
    * RETRY_MS, up to MAX_RETRIES times in a row (kv stepRetries, cleared when a step goes through), each
    * time with a feed line. True when a retry is armed. Errors that are the run's verdict (RunFailure),
-   * a refused budget and Phil's own judge (which has retried already) aren't retried, nor is anything
-   * once the run is ending or past the cap.
+   * a refused budget (the run's or the factory's) and Phil's own judge (which has retried already)
+   * aren't retried, nor is anything once the run is ending or past the cap. A Ledger that couldn't be
+   * reached (FactoryBudgetUnavailableError) is a passing error like any other.
    */
   private async retryStep(ctx: StepCtx, err: unknown): Promise<boolean> {
-    if (err instanceof RunFailure || err instanceof BudgetReachedError || err instanceof JudgeError) return false;
+    if (err instanceof RunFailure || err instanceof BudgetReachedError || err instanceof FactoryBudgetError || err instanceof JudgeError) return false;
     if (this.ended() || this.kv.get("pr")) return false;
     const tries = (this.kv.get<number>("stepRetries") ?? 0) + 1;
     if (tries > MAX_RETRIES) {
@@ -537,6 +635,10 @@ export class RunAgent extends DurableObject<Env> {
     if (err instanceof BudgetReachedError) {
       // Phil's own model call was refused: wait for a raise, then run the step again.
       return this.pause({ status: "needs_you", kind: "budget", question: budgetQuestion(ctx.run.budgetUsd), resume: step });
+    }
+    if (err instanceof FactoryBudgetError) {
+      // The factory's budget refused Phil's own model call: wait for it to have room, then run the step again.
+      return this.pause({ status: "needs_you", kind: "factory_budget", question: refusalText(err.refusal, "paused"), resume: step });
     }
     const outcome = outcomeOf(err);
     // The first write: if it fails, the alarm re-arms and the step is replayed.
@@ -739,6 +841,7 @@ export class RunAgent extends DurableObject<Env> {
       runId: run.id,
       budgetLeftUsd: () => this.budgetLeftUsd(),
       phil: { commentIds: await philCommentIds(this.db, item.id) },
+      ledger: this.ledger,
     };
   }
 

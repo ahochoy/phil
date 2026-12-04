@@ -8,6 +8,7 @@ import { FALLBACK_PRICE } from "../../src/model/prices";
 import type { AgentCallUsage, OutboundCtx } from "../../src/run/outbound";
 import type { RunAgent, RunOutboundState } from "../../src/run/run-agent";
 import { type RunAgentPort, outboundContextFor, serveSandboxRequest } from "../../src/run/sandbox-outbound";
+import { WEEK_REFUSAL, fakeLedger } from "../support/fake-ledger";
 
 const db = d1Sql(env.DB);
 
@@ -177,7 +178,7 @@ describe("RunAgent outbound state", () => {
     expect(calls[0]).toMatchObject({ step: "build", model: "m", costUsd: 1.25 });
   });
 
-  // A started run agent with `budgetUsd`, its clock at `clock.t`.
+  // A started run agent with `budgetUsd`, its clock at `clock.t`, holding money with a fake Ledger.
   async function startedAgent(budgetUsd: number) {
     const project = await createProject(db, {
       name: "Widgets",
@@ -200,12 +201,99 @@ describe("RunAgent outbound state", () => {
     const run = await createRun(db, item, { attempt: 1, budgetUsd, branch: "phil/one" });
     const stub = env.RUN_AGENT.getByName(run.id);
     const clock = { t: Date.now() + 365 * 24 * 3600_000 };
+    const ledger = fakeLedger();
     await runInDurableObject(stub, (agent: RunAgent) => {
-      agent.hooks = { now: () => clock.t };
+      agent.hooks = { now: () => clock.t, ledger: ledger.ledger };
     });
     await stub.start(run.id);
-    return { stub, clock, run };
+    return { stub, clock, run, item, ledger };
   }
+
+  const heldCalls = (state: DurableObjectState) => Object.keys(state.storage.kv.get<Record<string, unknown>>("modelCalls") ?? {});
+
+  test("the run's own checks come first: a busy or over-budget call never asks the Ledger", async () => {
+    const { stub, ledger } = await startedAgent(1);
+    await runInDurableObject(stub, async (agent: RunAgent) => {
+      expect(await agent.reserveModelCall(2)).toEqual({ ok: false, reason: "budget" });
+      expect(ledger.calls).toEqual([]);
+      expect((await agent.reserveModelCall(0.1)).ok).toBe(true);
+      expect((await agent.reserveModelCall(0.1)).ok).toBe(true);
+      expect(await agent.reserveModelCall(0.1)).toEqual({ ok: false, reason: "busy" });
+      expect(ledger.calls.filter((c) => c.op === "reserve")).toHaveLength(2);
+    });
+  });
+
+  test("a Ledger refusal releases the run's hold and records factoryRefusal", async () => {
+    const { stub, run, ledger } = await startedAgent(5);
+    ledger.refuse = WEEK_REFUSAL;
+    await runInDurableObject(stub, async (agent: RunAgent, state) => {
+      expect(await agent.reserveModelCall(0.3)).toEqual({ ok: false, reason: "factory_budget" });
+      expect(ledger.calls).toEqual([{ op: "reserve", estimateUsd: 0.3, who: { projectId: run.projectId, itemId: run.itemId, runId: run.id }, exempt: false }]);
+      expect(heldCalls(state)).toEqual([]);
+      expect(state.storage.kv.get("factoryRefusal")).toEqual(WEEK_REFUSAL);
+      expect(state.storage.kv.get("budgetRefused")).toBeUndefined();
+      // The run's slots are free: once the Ledger approves, two calls go out.
+      ledger.refuse = null;
+      expect((await agent.reserveModelCall(0.1)).ok).toBe(true);
+      expect((await agent.reserveModelCall(0.1)).ok).toBe(true);
+    });
+  });
+
+  // Review Focus 1: an unreachable Ledger is retryable, never a budget stop.
+  test("a Ledger that throws releases the run's hold and reports unavailable", async () => {
+    const { stub, ledger } = await startedAgent(5);
+    ledger.fail.reserve = new Error("Ledger unreachable");
+    await runInDurableObject(stub, async (agent: RunAgent, state) => {
+      expect(await agent.reserveModelCall(0.3)).toEqual({ ok: false, reason: "unavailable" });
+      expect(await agent.reserveModelCall(0.3)).toEqual({ ok: false, reason: "unavailable" });
+      expect(heldCalls(state)).toEqual([]);
+      expect(state.storage.kv.get("factoryRefusal")).toBeUndefined();
+      expect(state.storage.kv.get("budgetRefused")).toBeUndefined();
+      ledger.fail = {};
+      expect((await agent.reserveModelCall(0.1)).ok).toBe(true);
+      expect((await agent.reserveModelCall(0.1)).ok).toBe(true);
+    });
+  });
+
+  test("recordAgentCall settles the Ledger hold with the call's cost", async () => {
+    const { stub, item, ledger } = await startedAgent(5);
+    // The model_calls row must be in D1 when the settle lands (the Ledger recomputes spend from D1).
+    const rowsAtSettle: number[] = [];
+    ledger.onSettle = async () => {
+      rowsAtSettle.push((await listModelCalls(db, item.id)).length);
+    };
+    await runInDurableObject(stub, async (agent: RunAgent, state) => {
+      const first = await agent.reserveModelCall(0.4);
+      expect(first).toEqual({ ok: true, id: expect.any(String) });
+      await agent.recordAgentCall({ ...USAGE, costUsd: 0.25 }, (first as { id: string }).id);
+      expect(rowsAtSettle).toEqual([1]);
+      expect(ledger.calls).toContainEqual({ op: "settle", id: "hold-1", usd: 0.25 });
+      // A call that failed releases its Ledger hold instead.
+      const second = await agent.reserveModelCall(0.4);
+      await agent.releaseModelCall((second as { id: string }).id);
+      expect(ledger.calls.filter((c) => c.op !== "reserve")).toEqual([
+        { op: "settle", id: "hold-1", usd: 0.25 },
+        { op: "release", id: "hold-2" },
+      ]);
+      // Each Ledger hold ends once: settling or releasing again does nothing more.
+      await agent.recordAgentCall({ ...USAGE, costUsd: 0.25 }, (first as { id: string }).id);
+      await agent.releaseModelCall((second as { id: string }).id);
+      expect(ledger.calls.filter((c) => c.op !== "reserve")).toHaveLength(2);
+      expect(heldCalls(state)).toEqual([]);
+    });
+  });
+
+  test("a settle or release the Ledger fails on is logged, not thrown", async () => {
+    const { stub, ledger } = await startedAgent(5);
+    ledger.fail = { settle: new Error("down"), release: new Error("down") };
+    await runInDurableObject(stub, async (agent: RunAgent, state) => {
+      const first = await agent.reserveModelCall(0.1);
+      const second = await agent.reserveModelCall(0.1);
+      await agent.recordAgentCall(USAGE, (first as { id: string }).id);
+      await agent.releaseModelCall((second as { id: string }).id);
+      expect(heldCalls(state)).toEqual([]);
+    });
+  });
 
   test("at most two model calls are in flight; a third is refused as busy until one settles", async () => {
     const { stub } = await startedAgent(5);
@@ -252,14 +340,18 @@ describe("RunAgent outbound state", () => {
     });
   });
 
-  test("a reservation never settled (its call lost) expires after the call timeout", async () => {
-    const { stub, clock } = await startedAgent(5);
+  test("a reservation never settled (its call lost) expires after the call timeout, releasing its Ledger hold", async () => {
+    const { stub, clock, ledger } = await startedAgent(5);
     await runInDurableObject(stub, async (agent: RunAgent) => {
       expect((await agent.reserveModelCall(0.1)).ok).toBe(true);
       expect((await agent.reserveModelCall(0.1)).ok).toBe(true);
       expect(await agent.reserveModelCall(0.1)).toEqual({ ok: false, reason: "busy" });
       clock.t += 10 * 60_000 + 1;
       expect((await agent.reserveModelCall(0.1)).ok).toBe(true);
+      expect(ledger.calls.filter((c) => c.op !== "reserve")).toEqual([
+        { op: "release", id: "hold-1" },
+        { op: "release", id: "hold-2" },
+      ]);
     });
   });
 

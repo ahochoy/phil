@@ -194,6 +194,13 @@ function fakeRunAgents() {
         await updateRun(db, runId, { status: "queued", budgetUsd: usd, question: null, questionKind: null });
         return { ok: true };
       },
+      async resumeFromFactoryBudget() {
+        record("resumeFromFactoryBudget");
+        const r = await run();
+        if (r.status !== "needs_you" || r.questionKind !== "factory_budget") return { ok: false, refused: "This run isn't waiting on the factory budget" };
+        await updateRun(db, runId, { status: "queued", question: null, questionKind: null });
+        return { ok: true };
+      },
       async hold() {
         record("hold");
         return { ok: true };

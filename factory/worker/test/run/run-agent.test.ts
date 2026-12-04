@@ -16,6 +16,7 @@ import {
   upsertItem,
 } from "../../src/db/repo";
 import { type SqlDb, d1Sql } from "../../src/db/sql";
+import { FactoryBudgetError, FactoryBudgetUnavailableError, refusalText } from "../../src/budget/hold";
 import { BudgetReachedError, JudgeError, type Note, type Plan, type Review } from "../../src/judge/judge";
 import { modelFor } from "../../src/model/client";
 import { AS_AGENT, BASE_GIT, ISOLATED_GIT, SWEEP_COMMAND, inOwnGroup } from "../../src/run/commands";
@@ -25,6 +26,7 @@ import type { Ticket } from "../../src/tickets/types";
 import allErrors from "../fixtures/pi/all-errors.jsonl?raw";
 import budget402 from "../fixtures/pi/budget-402.jsonl?raw";
 import okEdit from "../fixtures/pi/ok-edit.jsonl?raw";
+import { WEEK_REFUSAL, fakeLedger } from "../support/fake-ledger";
 import { FakeSandbox } from "../support/fake-sandbox";
 import { FakeTicketAdapter, linearTicket } from "../support/fake-ticket-adapter";
 
@@ -231,11 +233,13 @@ async function setup(opts: Opts = {}) {
   const reviews = [...(opts.reviews ?? [APPROVE])];
   const plans = [...(opts.plans ?? [])];
   const calls = {
+    planDeps: [] as unknown[],
     plan: [] as { summary: string | null; notes: Note[]; files: string[] }[],
     review: [] as { round: number; maxRounds: number; strong: boolean; checkRan: boolean; checkSkipped: string | null; notes: Note[] }[],
   };
   const judge = {
-    async plan(_deps: unknown, _ticket: Ticket, summary: string | null, notes: Note[], files: { path: string }[]): Promise<Plan> {
+    async plan(deps: unknown, _ticket: Ticket, summary: string | null, notes: Note[], files: { path: string }[]): Promise<Plan> {
+      calls.planDeps.push(deps);
       calls.plan.push({ summary, notes, files: files.map((f) => f.path) });
       const next = plans.shift();
       if (next instanceof Error) throw next;
@@ -289,10 +293,12 @@ async function setup(opts: Opts = {}) {
 
   const clock = { t: FUTURE };
   const finished: string[] = [];
+  const ledger = fakeLedger();
   const stub = env.RUN_AGENT.getByName(run.id);
   await runInDurableObject(stub, (agent: RunAgent) => {
     agentRef = agent;
     agent.hooks = {
+      ledger: ledger.ledger,
       sandbox: () => sandbox,
       judge,
       github,
@@ -343,6 +349,7 @@ async function setup(opts: Opts = {}) {
     sandbox,
     adapter,
     calls,
+    ledger,
     prs,
     clock,
     finished,
@@ -1050,6 +1057,97 @@ describe("RunAgent", { timeout: 30_000 }, () => {
 
       expect(t.calls.plan).toHaveLength(2);
       expect((await t.current()).status).toBe("pr_open");
+    });
+
+    test("a round refused by the factory budget pauses as factory_budget with the reason", async () => {
+      const t = await setup({ logs: { 1: "hang" } });
+      await t.until(() => t.launches().length === 1);
+      // One of Pi's calls is refused by the factory's Ledger (Pi then sees a 402).
+      t.ledger.refuse = WEEK_REFUSAL;
+      const refusedCall = await runInDurableObject(t.stub, (agent: RunAgent) => agent.reserveModelCall(0.1));
+      expect(refusedCall).toEqual({ ok: false, reason: "factory_budget" });
+      t.sandbox.files.set("/tmp/pi/round-1.jsonl", allErrors);
+      t.sandbox.files.set("/tmp/pi/round-1.exit", "0\n");
+
+      await t.drive();
+
+      const question = refusalText(WEEK_REFUSAL, "paused");
+      expect(await t.current()).toMatchObject({ status: "needs_you", questionKind: "factory_budget", question, outcome: null });
+      expect(await t.feed()).toContain(question);
+      expect(await t.storage("relaunch")).toEqual({ round: 1, fresh: false });
+      expect(t.finished).toEqual([t.project.id]);
+      expect(t.sandbox.destroyed).toBe(false);
+
+      // The budget is available again: the interrupted round runs again, and the refusal is forgotten.
+      t.ledger.refuse = null;
+      expect(await t.stub.resumeFromFactoryBudget()).toEqual({ ok: true });
+      expect(await t.current()).toMatchObject({ status: "queued", question: null, questionKind: null, budgetUsd: 5 });
+      t.logs[1] = okEdit;
+      await t.stub.start(t.run.id);
+      await t.drive();
+      expect(t.launches()).toHaveLength(2);
+      expect(t.launches()[1].command).toContain("/opt/phil/round-1.sh");
+      expect(await t.storage("factoryRefusal")).toBeUndefined();
+      expect((await t.current()).status).toBe("pr_open");
+    });
+
+    // Review Focus 1: Pi saw 429s, not 402s, and nothing marks the round refused by the budget.
+    test("a failed round whose calls the Ledger couldn't check fails, never pausing as factory_budget", async () => {
+      const t = await setup({ logs: { 1: "hang" } });
+      await t.until(() => t.launches().length === 1);
+      t.ledger.fail.reserve = new Error("Ledger unreachable");
+      const call = await runInDurableObject(t.stub, (agent: RunAgent) => agent.reserveModelCall(0.1));
+      expect(call).toEqual({ ok: false, reason: "unavailable" });
+      t.sandbox.files.set("/tmp/pi/round-1.jsonl", allErrors);
+      t.sandbox.files.set("/tmp/pi/round-1.exit", "0\n");
+
+      await t.drive();
+
+      expect(await t.current()).toMatchObject({ status: "failed", questionKind: null });
+    });
+
+    test("a judge step refused by the factory budget pauses as factory_budget, not failed", async () => {
+      const t = await setup({ plans: [new FactoryBudgetError(WEEK_REFUSAL)] });
+      await t.drive();
+      const question = refusalText(WEEK_REFUSAL, "paused");
+      expect(await t.current()).toMatchObject({ status: "needs_you", questionKind: "factory_budget", question, outcome: null });
+      expect(await t.storage("step")).toBe("plan");
+      expect(await t.storage("stepRetries")).toBeUndefined();
+      expect(await t.feed()).toContain(question);
+      // The judge holds money with the same Ledger as the sandbox's calls.
+      expect((t.calls.planDeps[0] as { ledger: unknown }).ledger).toBe(t.ledger.ledger);
+
+      expect(await t.stub.resumeFromFactoryBudget()).toEqual({ ok: true });
+      await t.stub.start(t.run.id);
+      await t.drive();
+      expect(t.calls.plan).toHaveLength(2);
+      expect((await t.current()).status).toBe("pr_open");
+    });
+
+    test("a judge step that couldn't check the factory budget is retried like any passing error", async () => {
+      const t = await setup({ plans: [new FactoryBudgetUnavailableError(new Error("Ledger unreachable"))] });
+      await t.drive();
+      expect(await t.feed()).toContain("Hit a problem, trying again (1/20)");
+      expect(t.calls.plan).toHaveLength(2);
+      expect(await t.current()).toMatchObject({ status: "pr_open", questionKind: null });
+    });
+
+    test("resumeFromFactoryBudget queues a factory_budget pause and refuses anything else", async () => {
+      const notStarted = await env.RUN_AGENT.getByName(crypto.randomUUID()).resumeFromFactoryBudget();
+      expect(notStarted).toEqual({ ok: false, refused: "This run hasn't started" });
+
+      const t = await setup({ logs: { 1: budget402 } });
+      await updateRun(db, t.run.id, { spentUsd: 5 });
+      await t.drive();
+      // Paused on the run's own budget: only a raise resumes it.
+      expect(await t.current()).toMatchObject({ status: "needs_you", questionKind: "budget" });
+      expect(await t.stub.resumeFromFactoryBudget()).toEqual({ ok: false, refused: "This run isn't waiting on the factory budget" });
+      expect(await t.current()).toMatchObject({ status: "needs_you", questionKind: "budget" });
+
+      const asked = await setup({ plan: { question: "Which page?" } });
+      await asked.drive();
+      expect(await asked.current()).toMatchObject({ status: "needs_you", questionKind: "ask" });
+      expect(await asked.stub.resumeFromFactoryBudget()).toEqual({ ok: false, refused: "This run isn't waiting on the factory budget" });
     });
   });
 

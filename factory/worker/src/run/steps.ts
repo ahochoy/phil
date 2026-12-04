@@ -22,7 +22,8 @@
 //            exactly that commit (the only moment pushBranch and pushSha are set), open the PR
 //
 // A plan question or review "ask" pauses the run as "Needs you" (host.pause), as does a refused budget
-// (a BudgetReachedError, handled by the agent, or Pi's 402); the run resumes at the step that paused.
+// (a BudgetReachedError, handled by the agent, or Pi's 402) and a refused factory budget (a
+// FactoryBudgetError, or a round with a call the Ledger refused); the run resumes at the step that paused.
 // A step that finds the sandbox restarted on a fresh disk recovers first (recovery.ts).
 //
 // Who runs what (commands.ts): root (Phil) never runs git on the agent's .git, never reads or writes
@@ -42,6 +43,7 @@
 //   roundModel                        the model the round's Pi was launched with (the outbound pin)
 //   modelCalls                        Pi's model calls in flight and what each holds of the budget (run-agent.ts)
 //   budgetRefused                     a model call of this round was refused for the budget (run-agent.ts)
+//   factoryRefusal                    a model call of this round was refused by the factory's budget: the Refusal (run-agent.ts)
 //   roundBrief, relaunch              the round's notes and feedback; a round to run again (Relaunch)
 //   startCount, afterSetup            the sandbox's start count when last seen; where a re-setup goes
 //   snapshotRound, recovering         the round the snapshot holds; a recovery under way (recovery.ts)
@@ -55,6 +57,8 @@
 //   starting, startFed                a start not yet fully written; its feed line went (run-agent.ts)
 //   stopKill                          stopped: finishing up kills the agent first (run-agent.ts)
 //   ending, prCommented, prFeed       the ending's progress (run-agent.ts)
+import { refusalText } from "../budget/hold";
+import type { Refusal } from "../budget/ledger";
 import {
   type Item,
   type Path,
@@ -99,7 +103,7 @@ export type StepCtx = { run: Run; item: Item; project: Project; sandbox: Sandbox
 export type JudgeFns = { plan: typeof judgeModule.plan; review: typeof judgeModule.review };
 
 /** A pause: the run waits (needs_you, or held for a paused project) and later resumes at `resume`. */
-export type Pause = { status: "needs_you" | "held"; kind: "ask" | "budget" | null; question: string | null; resume: Step };
+export type Pause = { status: "needs_you" | "held"; kind: "ask" | "budget" | "factory_budget" | null; question: string | null; resume: Step };
 
 /**
  * A round to run again: interrupted (budget, lost sandbox), so not round run.round + 1. Fresh when Pi's
@@ -349,9 +353,10 @@ async function launch(h: RunHost, { run, project, sandbox }: StepCtx): Promise<v
     h.kv.delete("relaunch");
     h.kv.delete("piPgid");
     // Pi's script starts the round's log afresh (a round run again too), and a model call refused for
-    // the budget counts only for the round it happened in.
+    // the budget (the run's or the factory's) counts only for the round it happened in.
     h.kv.delete("piLog");
     h.kv.delete("budgetRefused");
+    h.kv.delete("factoryRefusal");
     h.kv.put("launchedRound", round);
     const started = await sh(sandbox, piLaunch(round), { cwd: REPO_DIR, timeoutS: 30 });
     if (started.exitCode !== 0) throw new RunFailure(`Coding agent didn't start (exit ${started.exitCode})`);
@@ -390,14 +395,20 @@ async function wait(h: RunHost, { run, sandbox }: StepCtx): Promise<void> {
   const result = parsePiLog(jsonl);
   await feedRest(h, run, jsonl);
   const budget = result.ok ? null : await budgetRefused(h, run);
-  if (!result.ok && budget === null) throw new RunFailure(`Coding agent failed: ${result.error}`);
+  // The run's own budget first (a call it refuses never reaches the Ledger); then the factory's.
+  const factory = result.ok || budget !== null ? null : (h.kv.get<Refusal>("factoryRefusal") ?? null);
+  if (!result.ok && budget === null && factory === null) throw new RunFailure(`Coding agent failed: ${result.error}`);
   // Between rounds: no agent process left, then what a resumed run needs is saved.
   await stopAgent(h, run, sandbox);
   await snapshot(h, run, sandbox);
+  // The round was cut short: it runs again once the budget is raised (or the factory's has room).
   if (budget !== null) {
-    // The round was cut short: it runs again once the budget is raised.
     h.kv.put("relaunch", { round: run.round, fresh: false } satisfies Relaunch);
     return h.pause({ status: "needs_you", kind: "budget", question: budgetQuestion(budget), resume: "launch" });
+  }
+  if (factory !== null) {
+    h.kv.put("relaunch", { round: run.round, fresh: false } satisfies Relaunch);
+    return h.pause({ status: "needs_you", kind: "factory_budget", question: refusalText(factory, "paused"), resume: "launch" });
   }
   await enterStage(h, run, "review");
   if (h.kv.get<boolean>("hold")) return h.pause({ status: "held", kind: null, question: null, resume: "review" });

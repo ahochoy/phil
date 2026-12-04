@@ -435,6 +435,10 @@ describe("following and steering a build", () => {
         const run = (await getRun(db, runId)) as Run;
         return usd > run.spentUsd ? ACCEPTED : refused(`The budget must be more than the $${run.spentUsd.toFixed(2)} already spent`);
       },
+      resumeFromFactoryBudget: async (): Promise<RunReply> => {
+        await guard("resumeFromFactoryBudget", []);
+        return ACCEPTED;
+      },
     });
     await runInDurableObject(env.PROJECT_AGENT.getByName(project.id), (agent: ProjectAgent) => {
       agent.hooks = { runAgent: stub };

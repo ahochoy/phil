@@ -31,8 +31,9 @@ export type OutboundCtx = {
   buildModel: string;
   // A model's price per token (OpenRouter's list; FALLBACK_PRICE for a model it doesn't list).
   priceOf: (model: string) => Promise<Price>;
-  // Holds `estimateUsd` for one call against the run's budget; refused when too many calls are in
-  // flight or spend plus what is already held reaches the budget.
+  // Holds `estimateUsd` for one call against the run's budget, then the factory's (the Ledger); refused
+  // when too many calls are in flight, spend plus what is already held reaches the run's budget, the
+  // Ledger refuses, or the Ledger can't be reached.
   reserveModelCall: (estimateUsd: number) => Promise<ModelCallReservation>;
   // Lets go of a reservation whose call failed (nothing to record).
   releaseModelCall: (reservation: string) => Promise<void>;
@@ -41,7 +42,12 @@ export type OutboundCtx = {
   waitUntil: (p: Promise<unknown>) => void;
 };
 
-export type ModelCallReservation = { ok: true; id: string } | { ok: false; reason: "busy" | "budget" };
+/**
+ * A model call's hold, or why it was refused: too many in flight (busy), the run's budget, the
+ * factory's budget (the Ledger refused), or the Ledger couldn't be reached (unavailable: retryable,
+ * never a budget stop).
+ */
+export type ModelCallReservation = { ok: true; id: string } | { ok: false; reason: "busy" | "budget" | "factory_budget" | "unavailable" };
 
 // A model call's max_tokens (and max_completion_tokens) is clamped to this, and set to it when missing.
 export const MAX_OUTPUT_TOKENS = 32_000;
@@ -327,10 +333,17 @@ async function modelCall(request: Request, url: URL, ctx: OutboundCtx, env: Env,
 
   const reservation = await ctx.reserveModelCall(reservationUsd(await safePrice(ctx, model), bodyBytes));
   if (!reservation.ok) {
-    if (reservation.reason === "busy") {
-      return Response.json({ error: { message: `Too many model calls at once: at most ${MAX_MODEL_CALLS_IN_FLIGHT}. Wait for one to finish.` } }, { status: 429 });
+    switch (reservation.reason) {
+      case "busy":
+        return Response.json({ error: { message: `Too many model calls at once: at most ${MAX_MODEL_CALLS_IN_FLIGHT}. Wait for one to finish.` } }, { status: 429 });
+      // The Ledger couldn't be reached: retryable, so a 429 (Pi retries), never a 402.
+      case "unavailable":
+        return Response.json({ error: { message: "Budget check unavailable. Try again shortly." } }, { status: 429 });
+      case "factory_budget":
+        return Response.json({ error: { message: "Factory budget reached" } }, { status: 402 });
+      case "budget":
+        return Response.json({ error: { message: "Budget reached" } }, { status: 402 });
     }
-    return Response.json({ error: { message: "Budget reached" } }, { status: 402 });
   }
   const release = () => ctx.releaseModelCall(reservation.id).catch((cause) => console.error({ event: "sandbox.model.release_failed", run: ctx.runId, error: errorName(cause) }));
 
