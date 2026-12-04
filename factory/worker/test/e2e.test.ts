@@ -15,6 +15,7 @@ import issuesLabeled from "./fixtures/github/issues_labeled.json";
 import issueCommentPlain from "./fixtures/github/issue_comment_plain.json";
 import commentMention from "./fixtures/linear/comment_mention.json";
 import { type SeenRequest, mockFetch } from "./support/access";
+import { fakeLedger } from "./support/fake-ledger";
 import { idleRunAgents } from "./support/idle-run-agent";
 
 // Test-only secrets and key, generated here; the Worker reads them through its Secrets Store bindings.
@@ -208,7 +209,7 @@ describe("end to end", () => {
     const clock = { t: Date.now() };
     const runs = idleRunAgents();
     await runInDurableObject(stub, (agent: ProjectAgent) => {
-      agent.hooks = { now: () => clock.t, runAgent: runs.stub };
+      agent.hooks = { now: () => clock.t, runAgent: runs.stub, ledger: fakeLedger().ledger };
     });
     const item = async () => (await listItems(db, project.id))[0] as Item | undefined;
     const runAlarmAfterWait = async () => {

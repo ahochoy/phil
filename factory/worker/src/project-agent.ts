@@ -31,6 +31,8 @@ import "./langgraph-runtime";
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import { DurableObject } from "cloudflare:workers";
 import { z } from "zod";
+import { FactoryBudgetError, refusalText } from "./budget/hold";
+import type { LedgerPort } from "./budget/ledger";
 import * as builds from "./builds";
 import { type ChangesCard, closedRefusal } from "./chat/changes";
 import { otherComment, retryComment, statusComment, untrackedComment } from "./comments";
@@ -108,6 +110,8 @@ export type AgentHooks = {
   runAgent?: (runId: string) => builds.RunAgentStub;
   // Replaces the GitHub client a retry asks whether a closed pull request was merged.
   github?: PrClient;
+  // Replaces the factory budget's Ledger for Phil's own model calls (triage, mentions, chat).
+  ledger?: LedgerPort;
 };
 
 // After the nth consecutive triage error, the next attempt waits RETRY_DELAYS_MS[n - 1]. One more
@@ -503,6 +507,7 @@ export class ProjectAgent extends DurableObject<Env> {
           project,
           tag: item ? { item: item.id } : {},
           phil: { authorIds: this.philAuthorIds(project), commentIds: item ? await philCommentIds(db, item.id) : new Set() },
+          ledger: this.hooks.ledger,
         },
         event.commentBody ?? "",
       ));
@@ -575,6 +580,7 @@ export class ProjectAgent extends DurableObject<Env> {
         adapter,
         model: this.hooks.model,
         judge: this.hooks.judge,
+        ledger: this.hooks.ledger,
         handOff: (item, created, goal) => this.handOffFromChat(item, created, goal, paused),
         pickUp: (ticket) => this.pickUpFromChat(project, adapter, ticket, paused),
       };
@@ -842,8 +848,18 @@ export class ProjectAgent extends DurableObject<Env> {
         adapter: await this.adapter(project),
         judge: this.hooks.judge,
         philAuthorIds: this.philAuthorIds(project),
+        ledger: this.hooks.ledger,
       });
     } catch (err) {
+      // Refused by the factory budget: not an error, so no backoff and no park. The item waits, not
+      // pending, until the Ledger releases the project (budgetReleased wakes the items listed under
+      // budgetWait:). An unreachable Ledger is an ordinary error below.
+      if (err instanceof FactoryBudgetError) {
+        await appendEvent(db, id, "budget_wait", { ...err.refusal, text: refusalText(err.refusal, "waiting") });
+        await this.ctx.storage.put(`budgetWait:${id}`, this.now());
+        await setItem(db, id, { pendingSince: null });
+        return;
+      }
       // Network, rate limit, anything unexpected: record it and back off (RETRY_DELAYS_MS).
       await appendEvent(db, id, "triage_error", { error: errorMessage(err) });
       const errors = await this.consecutiveErrors(id);

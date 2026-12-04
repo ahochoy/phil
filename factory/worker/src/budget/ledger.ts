@@ -398,6 +398,6 @@ export class Ledger extends DurableObject<Env> {
 
 export type LedgerPort = Pick<Ledger, "reserve" | "settle" | "release" | "canStart" | "status">;
 
-export function ledgerFor(env: Env): LedgerPort {
-  return env.LEDGER.getByName("factory");
-}
+// Defined in hold.ts, which the judge imports: this module pulls in cloudflare:workers, which the
+// Node-bundled evals can't resolve.
+export { ledgerFor } from "./hold";

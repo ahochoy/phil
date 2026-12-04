@@ -19,6 +19,7 @@ import { type ChatDeps, type ChatInput, type ChatOutput, chatHistory, chatStateT
 import type { JudgeDeps, Match } from "../../src/judge/judge";
 import type { PlanningOptions, Ticket, TicketAdapter, TicketChanges } from "../../src/tickets/types";
 import { FAKE_USAGE, type Scripted, ScriptedChatModel } from "../support/fake-chat-model";
+import { WEEK_REFUSAL, fakeLedger } from "../support/fake-ledger";
 
 const db = d1Sql(env.DB);
 let project: Project;
@@ -138,6 +139,7 @@ function setup(opts: { converse?: Scripted[]; match?: Scripted[]; judge?: ChatDe
   const match = new ScriptedChatModel(opts.match ?? []);
   const handedOff: { item: Item; created: boolean }[] = [];
   const pickedUp: string[] = [];
+  const ledger = fakeLedger();
   const deps: ChatDeps = {
     env: env as unknown as Env,
     db,
@@ -145,6 +147,7 @@ function setup(opts: { converse?: Scripted[]; match?: Scripted[]; judge?: ChatDe
     adapter,
     model: async (step) => (step === "match_ticket" ? match : converse),
     judge: opts.judge,
+    ledger: ledger.ledger,
     handOff: async (item, created) => {
       handedOff.push({ item, created });
     },
@@ -161,7 +164,7 @@ function setup(opts: { converse?: Scripted[]; match?: Scripted[]; judge?: ChatDe
     const out = await runChatTurn(deps, chatId, input, (t) => tokens.push(t), (s) => statuses.push(s));
     return { out, tokens, statuses };
   };
-  return { adapter, converse, match, handedOff, pickedUp, deps, turn };
+  return { adapter, converse, match, handedOff, pickedUp, deps, turn, ledger };
 }
 
 async function trustedProject(): Promise<Project> {
@@ -470,6 +473,56 @@ describe("chat graph", { timeout: 30_000 }, () => {
       { role: "user", text: "Try again?" },
       { role: "assistant", text: "Which page?" },
     ]);
+  });
+
+  test("a refused converse turn answers with the fixed reply and makes no model call", async () => {
+    const t = setup({ converse: [{ text: "Which page?" }, OPEN] });
+    t.ledger.refuse = WEEK_REFUSAL;
+    const chat = await createChat(db, project.id);
+
+    const refused = await t.turn(chat.id, { text: "Customers want gift wrap." });
+    expect(refused.out).toEqual({
+      reply: "The factory's weekly budget ($5.00) is reached, so I can't answer until it resets on Monday or the limit is raised in Settings.",
+    });
+    expect(t.converse.prompts).toHaveLength(0);
+    expect(t.ledger.calls).toEqual([expect.objectContaining({ op: "reserve", who: { projectId: project.id, chatId: chat.id } })]);
+    // Not a failure: nothing is logged for Phil's developers.
+    const failures = await db.all(
+      "SELECT id FROM item_events WHERE item_id IS NULL AND kind = 'chat_failed' AND json_extract(detail_json, '$.chatId') = ?",
+      [chat.id],
+    );
+    expect(failures).toEqual([]);
+
+    // Once the limit is raised the chat answers again.
+    t.ledger.refuse = null;
+    expect((await t.turn(chat.id, { text: "Try again?" })).out).toEqual({ reply: "Which page?" });
+  });
+
+  test("an unavailable ledger answers with the try-again error", async () => {
+    const t = setup({ converse: [{ text: "Which page?" }, OPEN] });
+    t.ledger.fail.reserve = new Error("Network connection lost.");
+    const chat = await createChat(db, project.id);
+
+    const out = (await t.turn(chat.id, { text: "Customers want gift wrap." })).out;
+    expect(out).toEqual({ error: "Phil couldn't check the budget just now; try again in a moment." });
+    expect(t.converse.prompts).toHaveLength(0);
+  });
+
+  test("a converse turn holds once and settles with the turn's recorded cost", async () => {
+    const t = setup({ converse: [{ text: "Which page?" }, OPEN] });
+    const chat = await createChat(db, project.id);
+    const rowsAtSettle: number[] = [];
+    t.ledger.onSettle = async () => {
+      rowsAtSettle.push((await db.all("SELECT id FROM model_calls WHERE chat_id = ?", [chat.id])).length);
+    };
+
+    await t.turn(chat.id, { text: "Customers want gift wrap." });
+
+    const costs = await db.all<{ cost_usd: number }>("SELECT cost_usd FROM model_calls WHERE chat_id = ? ORDER BY at, rowid", [chat.id]);
+    // The reply, then the record step: each holds, then settles with its row's cost, after the row is written.
+    expect(t.ledger.calls.map((c) => c.op)).toEqual(["reserve", "settle", "reserve", "settle"]);
+    expect(t.ledger.calls.filter((c) => c.op === "settle").map((c) => (c as { usd: number }).usd)).toEqual(costs.map((c) => c.cost_usd));
+    expect(rowsAtSettle).toEqual([1, 2]);
   });
 
   test("a matched item that is already ready gets the agreed-goal comment but no new triage pass", async () => {

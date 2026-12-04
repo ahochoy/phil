@@ -5,6 +5,7 @@
 // Optional: TRIAGE_MODEL and READINESS_MODEL override the default models, to compare them.
 // Credentials come only from the environment and are never printed. Each case runs triage, then
 // readiness on the path triage chose, as the intake graph does.
+import type { LedgerPort } from "../src/budget/ledger";
 import { loadProjectContext } from "../src/context";
 import type { Project, Step } from "../src/db/repo";
 import type { SqlDb } from "../src/db/sql";
@@ -66,6 +67,18 @@ function costCounter(): SqlDb & { costUsd: number; calls: number } {
   };
 }
 
+// Stands in for the factory budget's Ledger, which lives in the Worker: the eval approves every call
+// (its own cost line is the record) and touches no factory spend.
+const evalLedger: LedgerPort = {
+  reserve: async () => ({ ok: true, id: "eval" }),
+  settle: async () => undefined,
+  release: async () => undefined,
+  canStart: async () => ({ ok: true }),
+  status: async () => {
+    throw new Error("the eval has no factory budget");
+  },
+};
+
 function cell(text: string, width: number): string {
   return text.length > width ? `${text.slice(0, width - 1)}…` : text.padEnd(width);
 }
@@ -121,7 +134,7 @@ async function main(): Promise<void> {
       comments: c.ticket.comments.map((comment) => ({ ...comment, trusted: comment.trusted ?? true })),
       planning: { status: null, priority: null, estimate: null, dueDate: null, project: null, milestone: null, cycle: null, updatedAt: "" },
     };
-    const deps: JudgeDeps = { env, db, project, tag: { item: `eval:${c.id}` } };
+    const deps: JudgeDeps = { env, db, project, tag: { item: `eval:${c.id}` }, ledger: evalLedger };
     const row: Row = { c };
     try {
       row.triage = await triage(deps, ticket, ctx);

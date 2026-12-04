@@ -9,6 +9,7 @@ import { COALESCE_MS, type ProjectAgent } from "../src/project-agent";
 import type { ProjectSettings } from "../src/db/repo";
 import type { PlanningOptions, Ticket, TicketAdapter, TicketChanges } from "../src/tickets/types";
 import { type Scripted, ScriptedChatModel } from "./support/fake-chat-model";
+import { fakeLedger } from "./support/fake-ledger";
 import { idleRunAgents } from "./support/idle-run-agent";
 
 const db = d1Sql(env.DB);
@@ -121,6 +122,7 @@ async function setup(converse: Scripted[], match: Scripted[] = [], settings: Pro
       adapter: () => adapter,
       model: async (step) => (step === "match_ticket" ? matchModel : converseModel),
       runAgent: idleRunAgents().stub,
+      ledger: fakeLedger().ledger,
     };
   });
 

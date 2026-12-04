@@ -31,6 +31,8 @@ import type { PrClient } from "../src/run/github-pr";
 import { RunAgent } from "../src/run/run-agent";
 import type { PlanningOptions, Ticket, TicketAdapter, TicketEvent } from "../src/tickets/types";
 import { FakeSandbox } from "./support/fake-sandbox";
+import { FactoryBudgetError, FactoryBudgetUnavailableError } from "../src/budget/hold";
+import { WEEK_REFUSAL, fakeLedger } from "./support/fake-ledger";
 
 const db = d1Sql(env.DB);
 
@@ -116,7 +118,8 @@ const READY: Readiness = { ready: true, questions: [], missing: [], summary: "Gi
 function fakeJudge() {
   const calls = { triage: 0, readiness: 0, classify: [] as string[] };
   const script = {
-    triage: [] as (Triage | JudgeError)[],
+    // A JudgeError, or another error a judge call raises (a factory budget refusal, an unreachable Ledger).
+    triage: [] as (Triage | Error)[],
     readiness: [] as (Readiness | Error)[],
     intents: [] as MentionIntent["intent"][],
   };
@@ -124,7 +127,7 @@ function fakeJudge() {
     async triage(): Promise<Triage> {
       calls.triage++;
       const next = script.triage.shift() ?? { path: "quick", reasons: ["small change"] };
-      if (next instanceof JudgeError) throw next;
+      if (next instanceof Error) throw next;
       return next;
     },
     async readiness(): Promise<Readiness> {
@@ -273,7 +276,15 @@ async function setup(kind: "github" | "linear" = "github") {
   const runs = fakeRunAgents();
   const gh = fakeGithub();
   await runInDurableObject(stub, (agent: ProjectAgent) => {
-    agent.hooks = { adapter: () => adapter, judge, now: () => clock.t, db: agentDb, runAgent: runs.stub, github: gh.github };
+    agent.hooks = {
+      adapter: () => adapter,
+      judge,
+      now: () => clock.t,
+      db: agentDb,
+      runAgent: runs.stub,
+      github: gh.github,
+      ledger: fakeLedger().ledger,
+    };
   });
   const alarmAt = () => runInDurableObject(stub, (_agent: ProjectAgent, state) => state.storage.getAlarm());
 
@@ -863,6 +874,43 @@ describe("ProjectAgent: triage retries", { timeout: 30_000 }, () => {
     expect((await t.kinds(item.id)).at(-1)).toBe("triage_parked");
     expect((await t.item(item.externalId))?.pendingSince).toBeNull();
     expect(await t.alarmAt()).toBeNull();
+  });
+
+  test("triage refused by the factory budget records budget_wait and neither backs off nor parks", async () => {
+    const t = await setup();
+    const item = await t.existing("checking");
+    t.script.triage.push(new FactoryBudgetError(WEEK_REFUSAL));
+
+    await t.send(t.comment(item.externalId, "Bump."));
+    t.advance(COALESCE_MS);
+    await t.alarm();
+
+    const events = await listEvents(db, item.id);
+    expect(events.map((e) => e.kind)).not.toContain("triage_error");
+    expect(events.map((e) => e.kind)).not.toContain("triage_parked");
+    const wait = events.at(-1);
+    expect(wait?.kind).toBe("budget_wait");
+    expect(wait?.detail).toEqual({ ...WEEK_REFUSAL, text: "Waiting for budget: this week's $5.00 limit is nearly used (resets Monday)." });
+    // Not pending: the Ledger's release wakes it, not a backoff alarm.
+    expect(await t.item(item.externalId)).toMatchObject({ state: "checking", pendingSince: null });
+    expect(await t.alarmAt()).toBeNull();
+    const stored = await runInDurableObject(t.stub, (_agent: ProjectAgent, state) => state.storage.get(`budgetWait:${item.id}`));
+    expect(stored).toBeDefined();
+  });
+
+  test("an unreachable Ledger during triage is an ordinary triage error that backs off", async () => {
+    const t = await setup();
+    const item = await t.existing("checking");
+    t.script.triage.push(new FactoryBudgetUnavailableError(new Error("Network connection lost.")));
+
+    await t.send(t.comment(item.externalId, "Bump."));
+    t.advance(COALESCE_MS);
+    await t.alarm();
+
+    expect((await t.kinds(item.id)).at(-1)).toBe("triage_error");
+    expect(await t.alarmAt()).toBe(t.clock.t + 2 * MINUTE);
+    const stored = await runInDurableObject(t.stub, (_agent: ProjectAgent, state) => state.storage.get(`budgetWait:${item.id}`));
+    expect(stored).toBeUndefined();
   });
 
   test("a pick_up or recheck mention un-parks a parked item and resets the count", async () => {

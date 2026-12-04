@@ -24,6 +24,15 @@ import type { BaseChatModel } from "@langchain/core/language_models/chat_models"
 import { AIMessage, type BaseMessage, HumanMessage, SystemMessage } from "@langchain/core/messages";
 import { Annotation, Command, END, START, StateGraph, interrupt } from "@langchain/langgraph";
 import {
+  BUDGET_UNAVAILABLE_TEXT,
+  FactoryBudgetError,
+  FactoryBudgetUnavailableError,
+  ledgerFor,
+  refusalText,
+  withFactoryHold,
+} from "../budget/hold";
+import type { LedgerPort } from "../budget/ledger";
+import {
   type ChangeRow,
   type ChangesCard,
   type PickUp,
@@ -82,6 +91,8 @@ export type ChatDeps = {
   // Reads the project's code. Left undefined, the chat reads the project's repo through the GitHub
   // App; null means no code reading (the tools say the app isn't installed).
   code?: CodeReader | null;
+  // The factory budget each model call holds money with. Tests pass a fake; otherwise the Ledger.
+  ledger?: LedgerPort;
 };
 
 // Apply and Cancel carry the ids of the rows on the card the user tapped, so a row proposed since (one
@@ -222,6 +233,12 @@ function promptMessages(turns: ChatTurn[], ctx: ProjectContext, chatState: strin
   ];
 }
 
+// A message's text length, for the factory budget's hold estimate.
+function messageChars(m: BaseMessage): number {
+  if (typeof m.content === "string") return m.content.length;
+  return m.content.reduce((n, part) => n + ("text" in part && typeof part.text === "string" ? part.text.length : 0), 0);
+}
+
 function card(values: Partial<S>): ConfirmCard {
   const match = values.match ?? null;
   return {
@@ -243,7 +260,7 @@ function lazyCodeReader(env: Env, repo: string): CodeReader | null {
 function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { onToken(t: string): void; onStatus(t: string): void }) {
   const { db, adapter, project } = deps;
   const judge = { ...judgeModule, ...deps.judge };
-  const judgeDeps: JudgeDeps = { env: deps.env, db, project, tag: { chat: chatId }, model: deps.model };
+  const judgeDeps: JudgeDeps = { env: deps.env, db, project, tag: { chat: chatId }, model: deps.model, ledger: deps.ledger };
   const chatModel = (step: Step): Promise<BaseChatModel> =>
     deps.model
       ? deps.model(step)
@@ -273,19 +290,36 @@ function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { on
         turnChanges: [],
       };
       const chatState = chatStateText(mode, state.surfaced, await changesThisChat(db, chatId));
+      const model = modelFor("converse", project.settings);
+      const prompt = promptMessages(state.messages, projectContext, chatState);
       let result: Awaited<ReturnType<typeof runToolLoop>>;
       try {
-        result = await runToolLoop(await chatModel("converse"), promptMessages(state.messages, projectContext, chatState), chatTools(tools), hooks);
+        // One hold for the turn, settled with the turn's recorded cost (the row is written first).
+        result = await withFactoryHold(
+          deps.ledger ?? ledgerFor(deps.env),
+          { model, inputChars: prompt.reduce((n, m) => n + messageChars(m), 0), who: { projectId: project.id, chatId } },
+          async () => {
+            const r = await runToolLoop(await chatModel("converse"), prompt, chatTools(tools), hooks);
+            // One record for the turn, with the usage of every round summed.
+            await recordModelCall(db, { chatId, step: "converse", model, ...r.usage });
+            return { value: r, costUsd: r.usage.costUsd };
+          },
+        );
       } catch (err) {
+        // The factory budget is reached: a fixed reply, no model call. Not a failure, so nothing is
+        // logged, and the reply isn't kept in the conversation the model reads.
+        if (err instanceof FactoryBudgetError) {
+          out.reply = refusalText(err.refusal, "chat");
+          return { goal: null, failed: true, surfaced: tools.surfaced };
+        }
         // A reply cut off part way isn't kept: the page drops what it showed when the error arrives.
         // Changes made before the failure are still reported.
         await logFailure("converse", err);
         if (tools.turnChanges.length) out.changes = await changesCard(db, chatId, tools.turnChanges);
-        out.error = "I couldn't reply just now. Send that again and I'll pick it up.";
+        out.error =
+          err instanceof FactoryBudgetUnavailableError ? BUDGET_UNAVAILABLE_TEXT : "I couldn't reply just now. Send that again and I'll pick it up.";
         return { goal: null, failed: true, surfaced: tools.surfaced };
       }
-      // One record for the turn, with the usage of every round summed.
-      await recordModelCall(db, { chatId, step: "converse", model: modelFor("converse", project.settings), ...result.usage });
       // Pending while anything in the chat waits for Apply, older rows included, with this turn's
       // applied changes shown after them; done only when nothing waits.
       if (tools.turnChanges.length) out.changes = await changesCard(db, chatId, tools.turnChanges);

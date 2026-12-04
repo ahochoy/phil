@@ -4,6 +4,8 @@
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import { type AIMessage, HumanMessage, SystemMessage } from "@langchain/core/messages";
 import { z } from "zod";
+import { ledgerFor, withFactoryHold } from "../budget/hold";
+import type { LedgerPort } from "../budget/ledger";
 import { goalBody } from "../comments";
 import type { ProjectContext } from "../context";
 import { type Path, type Project, type Step, recordModelCall } from "../db/repo";
@@ -51,6 +53,8 @@ export type JudgeDeps = {
   model?: (step: Step) => Promise<BaseChatModel>;
   // Phil's identity on the ticket system, so its own comments are left out of the ticket text.
   phil?: { authorIds?: Set<string>; commentIds?: Set<string> };
+  // The factory budget every call holds money with. Tests pass a fake; otherwise the Ledger.
+  ledger?: LedgerPort;
 };
 
 /** Thrown when a judgement call returns invalid structured output twice in a row. */
@@ -237,16 +241,36 @@ async function judge<T>(deps: JudgeDeps & { runId?: string }, call: Call<T>): Pr
     new HumanMessage(call.input),
   ];
 
+  const ledger = deps.ledger ?? ledgerFor(deps.env);
+  const hold = {
+    model: modelName,
+    inputChars: call.prompt.length + call.input.length,
+    who: {
+      projectId: deps.project.id,
+      ...(deps.tag.item ? { itemId: deps.tag.item } : {}),
+      ...(deps.tag.chat ? { chatId: deps.tag.chat } : {}),
+      ...(deps.runId ? { runId: deps.runId } : {}),
+    },
+    // A mention's classification is never refused: a refused one would be lost for good.
+    exempt: call.step === "classify_mention",
+  };
+
   let problem = "";
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    const { raw, parsed } = await runnable.invoke(messages);
-    await recordModelCall(deps.db, {
-      itemId: deps.tag.item,
-      chatId: deps.tag.chat,
-      runId: deps.runId,
-      step: call.step,
-      model: modelName,
-      ...usageFrom(raw as AIMessage),
+    // Each attempt holds money with the factory budget. The cost is recorded inside the held call, so
+    // the model_calls row exists before the hold settles.
+    const { parsed } = await withFactoryHold(ledger, hold, async () => {
+      const reply = await runnable.invoke(messages);
+      const usage = usageFrom(reply.raw as AIMessage);
+      await recordModelCall(deps.db, {
+        itemId: deps.tag.item,
+        chatId: deps.tag.chat,
+        runId: deps.runId,
+        step: call.step,
+        model: modelName,
+        ...usage,
+      });
+      return { value: reply, costUsd: usage.costUsd };
     });
     if (parsed === null || typeof parsed !== "object") {
       problem = "no structured output";

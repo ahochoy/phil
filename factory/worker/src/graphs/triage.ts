@@ -15,6 +15,7 @@
 // runTriage starts a fresh pass.
 import "../langgraph-runtime";
 import { Annotation, Command, END, START, StateGraph, interrupt } from "@langchain/langgraph";
+import type { LedgerPort } from "../budget/ledger";
 import { D1CheckpointSaver } from "../checkpoint/d1-saver";
 import { questionsComment, queuedComment } from "../comments";
 import { loadProjectContext } from "../context";
@@ -45,6 +46,8 @@ export type TriageDeps = {
   judge?: Partial<typeof import("../judge/judge")>;
   // Phil's author IDs on this ticket system; their comments are left out of the ticket text.
   philAuthorIds: Set<string>;
+  // The factory budget the judgement calls hold money with; unset, the Ledger (JudgeDeps.ledger).
+  ledger?: LedgerPort;
 };
 
 // What the item looked like when the pass began, so a failed judgement can put it back.
@@ -95,6 +98,7 @@ function buildGraph(deps: TriageDeps) {
     project,
     tag: { item: itemId },
     phil: { authorIds: deps.philAuthorIds, commentIds: new Set(state.philCommentIds) },
+    ledger: deps.ledger,
   });
 
   // Ends the pass after a failed judgement: the item goes back to how the pass found it, path

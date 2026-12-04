@@ -22,7 +22,9 @@ import type { Plan } from "../src/judge/schemas";
 import type { Env } from "../src/env";
 import type { Ticket } from "../src/tickets/types";
 import readinessPrompt from "../src/judge/prompts/readiness.md";
+import { FactoryBudgetError, FactoryBudgetUnavailableError } from "../src/budget/hold";
 import { FAKE_USAGE, ScriptedChatModel, type Scripted } from "./support/fake-chat-model";
+import { type FakeLedger, WEEK_REFUSAL, fakeLedger } from "./support/fake-ledger";
 
 const db = d1Sql(env.DB);
 
@@ -72,10 +74,11 @@ function makeTicket(overrides: Partial<Ticket> = {}): Ticket {
 }
 
 // Deps whose model for every step is one scripted fake, with a fresh item tag so model calls can be counted.
-function fakeDeps(script: Scripted[]): { deps: JudgeDeps; model: ScriptedChatModel; steps: Step[]; itemId: string } {
+function fakeDeps(script: Scripted[]): { deps: JudgeDeps; model: ScriptedChatModel; steps: Step[]; itemId: string; ledger: FakeLedger } {
   const model = new ScriptedChatModel(script);
   const steps: Step[] = [];
   const itemId = crypto.randomUUID();
+  const ledger = fakeLedger();
   const deps: JudgeDeps = {
     env: env as unknown as Env,
     db,
@@ -85,8 +88,9 @@ function fakeDeps(script: Scripted[]): { deps: JudgeDeps; model: ScriptedChatMod
       steps.push(step);
       return model;
     },
+    ledger: ledger.ledger,
   };
-  return { deps, model, steps, itemId };
+  return { deps, model, steps, itemId, ledger };
 }
 
 async function modelCalls(itemId: string) {
@@ -532,6 +536,59 @@ describe("classifyMention", () => {
   });
 });
 
+describe("factory budget", () => {
+  test("a judge call refused by the factory budget raises FactoryBudgetError", async () => {
+    const { deps, model, itemId, ledger } = fakeDeps([{ args: { path: "quick", reasons: ["small"] } }]);
+    ledger.refuse = WEEK_REFUSAL;
+    const err = await triage(deps, makeTicket(), ctx).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(FactoryBudgetError);
+    expect((err as FactoryBudgetError).refusal).toEqual(WEEK_REFUSAL);
+    expect(model.prompts).toHaveLength(0);
+    expect(await modelCalls(itemId)).toEqual([]);
+  });
+
+  test("classify_mention reserves as exempt", async () => {
+    const { deps, ledger } = fakeDeps([{ args: { intent: "recheck" } }]);
+    ledger.refuse = WEEK_REFUSAL;
+    expect(await classifyMention(deps, "@phil details added")).toEqual({ intent: "recheck" });
+    expect(ledger.calls.map((c) => c.op)).toEqual(["reserve", "settle"]);
+    expect(ledger.calls[0]).toMatchObject({ exempt: true });
+  });
+
+  test("each attempt holds, then settles with the cost recorded in model_calls, recorded first", async () => {
+    const { deps, itemId, ledger } = fakeDeps([{ text: "not structured" }, { args: { path: "quick", reasons: ["small"] } }]);
+    const rowsAtSettle: number[] = [];
+    ledger.onSettle = async () => {
+      rowsAtSettle.push((await modelCalls(itemId)).length);
+    };
+    await triage(deps, makeTicket(), ctx);
+    const reserves = ledger.calls.filter((c) => c.op === "reserve");
+    expect(reserves).toHaveLength(2);
+    expect(reserves[0]).toMatchObject({ who: { projectId: project.id, itemId }, exempt: false });
+    expect(reserves[0].estimateUsd).toBeGreaterThan(0);
+    // The D1 row is written before its settle reaches the Ledger.
+    expect(rowsAtSettle).toEqual([1, 2]);
+    const costs = await db.all<{ cost_usd: number }>("SELECT cost_usd FROM model_calls WHERE item_id = ? ORDER BY at", [itemId]);
+    const settles = ledger.calls.filter((c) => c.op === "settle");
+    expect(settles.map((c) => c.usd)).toEqual(costs.map((c) => c.cost_usd));
+  });
+
+  test("a failed model call releases its hold and records nothing", async () => {
+    const { deps, itemId, ledger } = fakeDeps([{ fail: "provider 500" }]);
+    await expect(triage(deps, makeTicket(), ctx)).rejects.toThrow("provider 500");
+    expect(ledger.calls.map((c) => c.op)).toEqual(["reserve", "release"]);
+    expect(await modelCalls(itemId)).toEqual([]);
+  });
+
+  test("an unreachable Ledger is FactoryBudgetUnavailableError and no call goes out", async () => {
+    const { deps, model, ledger } = fakeDeps([{ args: { path: "quick", reasons: ["small"] } }]);
+    ledger.fail.reserve = new Error("Network connection lost.");
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    await expect(triage(deps, makeTicket(), ctx)).rejects.toBeInstanceOf(FactoryBudgetUnavailableError);
+    expect(model.prompts).toHaveLength(0);
+  });
+});
+
 describe("matchTicket", () => {
   const candidates = [
     makeTicket({ externalId: "7", externalKey: "#7", title: "Checkout crashes on empty cart" }),
@@ -713,7 +770,13 @@ describe("gateway wiring", () => {
     const secret = (value: string) => ({ get: async () => value }) as unknown as SecretsStoreSecret;
     const fakeEnv = { OPENROUTER_KEY: secret("k"), AI_GATEWAY_TOKEN: secret("g"), ACCOUNT_ID: "a", AI_GATEWAY_ID: "gw" } as unknown as Env;
     const itemId = crypto.randomUUID();
-    const deps: JudgeDeps = { env: fakeEnv, db, project: { ...project, settings: { logPayloads: false } }, tag: { item: itemId } };
+    const deps: JudgeDeps = {
+      env: fakeEnv,
+      db,
+      project: { ...project, settings: { logPayloads: false } },
+      tag: { item: itemId },
+      ledger: fakeLedger().ledger,
+    };
 
     expect(await classifyMention(deps, "@phil status?")).toEqual({ intent: "status" });
     expect(sent).toHaveLength(1);
