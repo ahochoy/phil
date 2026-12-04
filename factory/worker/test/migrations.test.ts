@@ -186,11 +186,14 @@ test("0009 keeps items and runs, allows merged, backfills pr_state", async () =>
   await db.run("UPDATE items SET state = 'merged' WHERE id = 'item-m9'", []);
   await expect(db.run("UPDATE items SET state = 'other' WHERE id = 'item-m9'", [])).rejects.toThrow();
 
-  const runs = await db.all<Record<string, unknown>>("SELECT id, pr_number, pr_state, pr_closed_at FROM runs ORDER BY attempt", []);
+  // A PR opened before ticket sync is `legacy`, with when sync started: a close GitHub dates before then is
+  // recorded without telling the ticket.
+  const runs = await db.all<Record<string, unknown>>("SELECT id, pr_number, pr_state, pr_closed_at, pr_sync_from FROM runs ORDER BY attempt", []);
   expect(runs).toEqual([
-    { id: "run-m9", pr_number: 7, pr_state: "open", pr_closed_at: null },
-    { id: "run-m9b", pr_number: null, pr_state: null, pr_closed_at: null },
+    { id: "run-m9", pr_number: 7, pr_state: "legacy", pr_closed_at: null, pr_sync_from: expect.any(Number) },
+    { id: "run-m9b", pr_number: null, pr_state: null, pr_closed_at: null, pr_sync_from: null },
   ]);
+  expect(Math.abs((runs[0].pr_sync_from as number) - Date.now())).toBeLessThan(60_000);
   expect(await db.all("SELECT kind FROM item_events WHERE item_id = 'item-m9'", [])).toEqual([{ kind: "note" }]);
   expect(await db.all("SELECT text FROM run_events WHERE run_id = 'run-m9'", [])).toEqual([{ text: "hello" }]);
 

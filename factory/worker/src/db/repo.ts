@@ -743,6 +743,7 @@ export async function listModelCalls(db: SqlDb, itemId: string): Promise<ModelCa
 
 export type RunStatus = "queued" | "running" | "needs_you" | "held" | "stopped" | "failed" | "pr_open";
 export type RunStage = "setup" | "plan" | "build" | "review" | "pr";
+export type PrState = "open" | "merged" | "closed" | "legacy";
 
 // One build attempt of an item. `held` means the project is paused.
 export type Run = {
@@ -756,10 +757,13 @@ export type Run = {
   branch: string | null;
   prNumber: number | null;
   prUrl: string | null;
-  // The PR's state as last seen on GitHub; null until a PR exists.
-  prState: "open" | "merged" | "closed" | null;
+  // The PR's state as last seen on GitHub; null until a PR exists. `legacy`: opened before ticket sync, not
+  // yet seen since (migration 0009); it counts as open.
+  prState: PrState | null;
   // Milliseconds timestamp of when the PR merged or closed; null while it is open.
   prClosedAt: number | null;
+  // A legacy PR's: when ticket sync started. A close GitHub dates before it doesn't reach the ticket.
+  prSyncFrom: number | null;
   draft: boolean;
   budgetUsd: number;
   spentUsd: number;
@@ -785,8 +789,9 @@ type RunRow = {
   branch: string | null;
   pr_number: number | null;
   pr_url: string | null;
-  pr_state: "open" | "merged" | "closed" | null;
+  pr_state: PrState | null;
   pr_closed_at: number | null;
+  pr_sync_from: number | null;
   draft: number;
   budget_usd: number;
   spent_usd: number;
@@ -815,6 +820,7 @@ function runFromRow(row: RunRow): Run {
     prUrl: row.pr_url,
     prState: row.pr_state,
     prClosedAt: row.pr_closed_at,
+    prSyncFrom: row.pr_sync_from,
     draft: row.draft === 1,
     budgetUsd: row.budget_usd,
     spentUsd: row.spent_usd,
@@ -858,6 +864,7 @@ const RUN_COLUMNS: Record<string, { column: string; json?: boolean; bool?: boole
   prUrl: { column: "pr_url" },
   prState: { column: "pr_state" },
   prClosedAt: { column: "pr_closed_at" },
+  prSyncFrom: { column: "pr_sync_from" },
   draft: { column: "draft", bool: true },
   budgetUsd: { column: "budget_usd" },
   spentUsd: { column: "spent_usd" },
@@ -935,14 +942,15 @@ export async function findRunsByPr(db: SqlDb, repo: string, prNumber: number): P
   return rows.map(runFromRow);
 }
 
-// The project's PRs not yet recorded merged or closed: one run per PR number (the newest attempt).
+// The project's PRs not yet recorded merged or closed (legacy ones included): one run per PR number (the
+// newest attempt).
 export async function openPrRuns(db: SqlDb, projectId: string): Promise<Run[]> {
   const rows = await db.all<RunRow>(
     `SELECT * FROM runs r
-     WHERE r.project_id = ? AND r.pr_number IS NOT NULL AND (r.pr_state IS NULL OR r.pr_state = 'open')
+     WHERE r.project_id = ? AND r.pr_number IS NOT NULL AND (r.pr_state IS NULL OR r.pr_state IN ('open', 'legacy'))
        AND r.rowid = (SELECT MAX(r2.rowid) FROM runs r2
                       WHERE r2.project_id = r.project_id AND r2.pr_number = r.pr_number
-                        AND (r2.pr_state IS NULL OR r2.pr_state = 'open'))
+                        AND (r2.pr_state IS NULL OR r2.pr_state IN ('open', 'legacy')))
      ORDER BY r.rowid`,
     [projectId],
   );

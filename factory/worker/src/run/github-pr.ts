@@ -10,7 +10,8 @@ export interface PrClient {
     repo: string,
     p: { head: string; base: string; title: string; body: string; draft: boolean },
   ): Promise<{ number: number; url: string }>;
-  getPullRequest(repo: string, n: number): Promise<{ state: "open" | "closed"; merged: boolean }>;
+  // closedAt: when it closed (or merged), in milliseconds; null while open. Optional for fakes.
+  getPullRequest(repo: string, n: number): Promise<{ state: "open" | "closed"; merged: boolean; closedAt?: number | null }>;
   defaultBranch(repo: string): Promise<string>;
 }
 
@@ -45,8 +46,10 @@ export function githubPrClient(env: Env, fetchImpl: typeof fetch = fetch): PrCli
       const pr = (await (await expectOk(await api(`/repos/${repo}/pulls/${n}`), "pull request lookup")).json()) as {
         state: "open" | "closed";
         merged: boolean;
+        closed_at?: string | null;
       };
-      return { state: pr.state, merged: pr.merged === true };
+      const closedAt = pr.closed_at ? Date.parse(pr.closed_at) : NaN;
+      return { state: pr.state, merged: pr.merged === true, closedAt: Number.isNaN(closedAt) ? null : closedAt };
     },
     async defaultBranch(repo) {
       const { api, expectOk } = client(repo);

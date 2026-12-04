@@ -54,8 +54,12 @@ CREATE INDEX items_by_project ON items (project_id, created_at);
 -- The PR's state as last seen on GitHub; NULL until a PR exists. pr_closed_at is when it merged or closed.
 ALTER TABLE runs ADD COLUMN pr_state TEXT;
 ALTER TABLE runs ADD COLUMN pr_closed_at INTEGER;
+-- On a run whose PR was opened before ticket sync (pr_state 'legacy'): when sync started, in milliseconds.
+-- Nothing tracked PR closes before, so such a PR may have merged or closed long ago: a close GitHub dates
+-- before this is recorded without telling the ticket. NULL on every later run.
+ALTER TABLE runs ADD COLUMN pr_sync_from INTEGER;
 
-UPDATE runs SET pr_state = 'open' WHERE pr_number IS NOT NULL AND status = 'pr_open';
+UPDATE runs SET pr_state = 'legacy', pr_sync_from = CAST(strftime('%s', 'now') AS INTEGER) * 1000 WHERE pr_number IS NOT NULL;
 
 -- Writes to a ticket, in the order they were made (seq, per ticket). The unique idempotency_key makes each
 -- write enqueue once. payload_json holds what the kind needs (a step, a label, a comment body).

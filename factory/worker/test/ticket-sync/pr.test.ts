@@ -28,7 +28,7 @@ beforeAll(async () => {
 });
 
 // GitHub as the safety check sees it: each PR number's state, or an Error its lookup throws.
-function fakeGithub(states: Map<number, { state: "open" | "closed"; merged: boolean } | Error>) {
+function fakeGithub(states: Map<number, { state: "open" | "closed"; merged: boolean; closedAt?: number | null } | Error>) {
   const looked: number[] = [];
   const github: PrClient = {
     async branchExists() {
@@ -204,6 +204,62 @@ describe("prClosed", () => {
 
     expect(await t.stateOf(item.id)).toBe("pr_open");
     expect(await t.queued(item.id)).toEqual([]);
+  });
+});
+
+describe("PRs opened before ticket sync (legacy)", () => {
+  // Migration 0009 marks a run that already had a PR `legacy`, with when sync started (here NOW).
+  const legacy = (runId: string) => updateRun(db, runId, { prState: "legacy", prSyncFrom: NOW });
+
+  test("one that merged or closed before sync started is recorded quietly: the item moves, the ticket hears nothing", async () => {
+    const t = await setup();
+    const merged = await t.withPr("pr_open", 61);
+    const closed = await t.withPr("pr_open", 62);
+    await legacy(merged.runId);
+    await legacy(closed.runId);
+    const gh = fakeGithub(
+      new Map([
+        [61, { state: "closed" as const, merged: true, closedAt: NOW - 86_400_000 }],
+        [62, { state: "closed" as const, merged: false, closedAt: NOW - 1 }],
+      ]),
+    );
+
+    await checkOpenPrs(db, t.project, gh.github, NOW + 60_000);
+
+    expect(gh.looked).toEqual([61, 62]);
+    expect(await t.stateOf(merged.item.id)).toBe("merged");
+    expect(await getRun(db, merged.runId)).toMatchObject({ prState: "merged", prClosedAt: NOW + 60_000 });
+    expect(await getRun(db, closed.runId)).toMatchObject({ prState: "closed" });
+    expect(await t.queued(merged.item.id)).toEqual([]);
+    expect(await t.queued(closed.item.id)).toEqual([]);
+    // Recorded: the next check doesn't ask again.
+    await checkOpenPrs(db, t.project, gh.github, NOW + 120_000);
+    expect(gh.looked).toEqual([61, 62]);
+  });
+
+  test("one still open when sync started that merges later gets the full set, from the safety check or the webhook", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const checked = await t.withPr("pr_open", 63);
+    const hooked = await t.withPr("pr_open", 64);
+    await legacy(checked.runId);
+    await legacy(hooked.runId);
+    const gh = fakeGithub(new Map([[63, { state: "closed" as const, merged: true, closedAt: NOW + 1 }]]));
+
+    await checkOpenPrs(db, t.project, gh.github, NOW + 60_000);
+    // The webhook reports a close as it happens.
+    expect(await prClosed(db, t.project, { number: 64, url: hooked.url, merged: true }, NOW + 60_000)).toBe("recorded");
+
+    for (const [n, x] of [[63, checked], [64, hooked]] as const) {
+      expect(await t.stateOf(x.item.id)).toBe("merged");
+      expect(await t.queued(x.item.id)).toEqual([
+        [`pr:${pid}:${n}:unlabel:phil-building`, "remove_label", { label: "phil-building" }],
+        [`pr:${pid}:${n}:unlabel:phil-pr`, "remove_label", { label: "phil-pr" }],
+        [`pr:${pid}:${n}:unlabel:phil-failed`, "remove_label", { label: "phil-failed" }],
+        [`pr:${pid}:${n}:status`, "status", { step: "pr_merged" }],
+        [`pr:${pid}:${n}:comment`, "comment", { body: `PR merged: ${x.url}` }],
+      ]);
+    }
   });
 });
 

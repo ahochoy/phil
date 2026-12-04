@@ -19,12 +19,15 @@ export type PrClosedResult = "recorded" | "already" | "unknown";
  *   and the ticket gets "PR merged: <url>".
  * - closed on a pr_open item: `phil-failed`, a comment asking for a decision, and an item event `pr_closed`
  *   (the item needs attention until Retry). On any other item: the comment only.
+ * A PR opened before ticket sync (pr_state `legacy`, migration 0009) that GitHub dates closed before sync
+ * started (`closedAt` < the run's prSyncFrom) is recorded quietly: runs and item as above, but nothing goes
+ * to the ticket. Without a `closedAt` (the webhook, which reports a close as it happens) it is told in full.
  * "unknown" when no run of the project has that PR; "already" when it was recorded before.
  */
 export async function prClosed(
   db: SqlDb,
   project: Project,
-  pr: { number: number; url: string; merged: boolean },
+  pr: { number: number; url: string; merged: boolean; closedAt?: number | null },
   now: number,
 ): Promise<PrClosedResult> {
   const runs = (await findRunsByPr(db, project.repo, pr.number)).filter((r) => r.projectId === project.id);
@@ -32,55 +35,55 @@ export async function prClosed(
   if (runs.every((r) => r.prState === "merged" || r.prState === "closed")) return "already";
   // One run opens one PR; a replayed open of the same branch reuses it, so the newest run's item is the one.
   const item = await getItem(db, runs[runs.length - 1].itemId);
+  const legacy = runs.find((r) => r.prState === "legacy");
+  const quiet = legacy?.prSyncFrom != null && pr.closedAt != null && pr.closedAt < legacy.prSyncFrom;
   const statements: { sql: string; params: unknown[] }[] = [
     {
       sql: `UPDATE runs SET pr_state = ?, pr_closed_at = ?
-            WHERE project_id = ? AND pr_number = ? AND (pr_state IS NULL OR pr_state = 'open')`,
+            WHERE project_id = ? AND pr_number = ? AND (pr_state IS NULL OR pr_state IN ('open', 'legacy'))`,
       params: [pr.merged ? "merged" : "closed", now, project.id, pr.number],
     },
   ];
   if (item) {
     // An item retried since (after a Stop, its PR left open) is on a newer attempt: this PR no longer moves it.
     const current = (await latestRun(db, item.id))?.prNumber === pr.number;
-    statements.push(...itemStatements(project, item, current, pr, now));
+    const { moves, updates } = itemChanges(project, item, current, pr);
+    statements.push(...moves, ...(quiet ? [] : enqueueStatements(item, updates, now)));
   }
   await db.batch(statements);
   return "recorded";
 }
 
-function itemStatements(
+// What the close does to the item (moves: its state, its events) and what the ticket hears (updates).
+function itemChanges(
   project: Project,
   item: Item,
   current: boolean,
   pr: { number: number; url: string; merged: boolean },
-  now: number,
-): { sql: string; params: unknown[] }[] {
+): { moves: { sql: string; params: unknown[] }[]; updates: NewUpdate[] } {
   const key = `pr:${project.id}:${pr.number}`;
   if (pr.merged) {
-    const updates: NewUpdate[] = [
-      ...STEP_LABELS.map((label): NewUpdate => ({ key: `${key}:unlabel:${label}`, kind: "remove_label", label })),
-      { key: `${key}:status`, kind: "status", step: "pr_merged" },
-      { key: `${key}:comment`, kind: "comment", body: `PR merged: ${pr.url}` },
-    ];
-    const move = current
-      ? [{ sql: "UPDATE items SET state = 'merged', updated_at = ? WHERE id = ? AND state = 'pr_open'", params: [Date.now(), item.id] }]
-      : [];
-    return [...move, ...enqueueStatements(item, updates, now)];
+    return {
+      moves: current
+        ? [{ sql: "UPDATE items SET state = 'merged', updated_at = ? WHERE id = ? AND state = 'pr_open'", params: [Date.now(), item.id] }]
+        : [],
+      updates: [
+        ...STEP_LABELS.map((label): NewUpdate => ({ key: `${key}:unlabel:${label}`, kind: "remove_label", label })),
+        { key: `${key}:status`, kind: "status", step: "pr_merged" },
+        { key: `${key}:comment`, kind: "comment", body: `PR merged: ${pr.url}` },
+      ],
+    };
   }
   if (item.state !== "pr_open" || !current) {
-    return enqueueStatements(item, [{ key: `${key}:comment`, kind: "comment", body: `PR closed without merging: ${pr.url}.` }], now);
+    return { moves: [], updates: [{ key: `${key}:comment`, kind: "comment", body: `PR closed without merging: ${pr.url}.` }] };
   }
-  return [
-    ...enqueueStatements(
-      item,
-      [
-        { key: `${key}:label`, kind: "add_label", label: PHIL_LABELS.failed },
-        { key: `${key}:comment`, kind: "comment", body: `PR closed without merging: ${pr.url}. Needs a decision in the factory.` },
-      ],
-      now,
-    ),
-    eventStatement(item.id, "pr_closed", { prNumber: pr.number, prUrl: pr.url }),
-  ];
+  return {
+    moves: [eventStatement(item.id, "pr_closed", { prNumber: pr.number, prUrl: pr.url })],
+    updates: [
+      { key: `${key}:label`, kind: "add_label", label: PHIL_LABELS.failed },
+      { key: `${key}:comment`, kind: "comment", body: `PR closed without merging: ${pr.url}. Needs a decision in the factory.` },
+    ],
+  };
 }
 
 /**
@@ -93,7 +96,12 @@ export async function closedTicketPr(db: SqlDb, project: Project, item: Item, gi
   if (run?.prNumber == null) return "stop";
   const pr = await github.getPullRequest(project.repo, run.prNumber);
   if (!pr.merged) return "stop";
-  await prClosed(db, project, { number: run.prNumber, url: run.prUrl ?? `https://github.com/${project.repo}/pull/${run.prNumber}`, merged: true }, now);
+  await prClosed(
+    db,
+    project,
+    { number: run.prNumber, url: run.prUrl ?? `https://github.com/${project.repo}/pull/${run.prNumber}`, merged: true, closedAt: pr.closedAt },
+    now,
+  );
   return "merged";
 }
 
@@ -130,7 +138,12 @@ export async function checkOpenPrs(db: SqlDb, project: Project, github: PrClient
     try {
       const pr = await github.getPullRequest(project.repo, prNumber);
       if (pr.state !== "closed") continue;
-      await prClosed(db, project, { number: prNumber, url: run.prUrl ?? `https://github.com/${project.repo}/pull/${prNumber}`, merged: pr.merged }, now);
+      await prClosed(
+        db,
+        project,
+        { number: prNumber, url: run.prUrl ?? `https://github.com/${project.repo}/pull/${prNumber}`, merged: pr.merged, closedAt: pr.closedAt },
+        now,
+      );
     } catch (err) {
       console.error("ticket_sync.pr_check_failed", { projectId: project.id, prNumber, error: err instanceof Error ? err.message : String(err) });
     }

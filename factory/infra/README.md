@@ -56,7 +56,7 @@ Then:
 Deploy notes for phase 3:
 
 - Apply remote D1 migration 0009 with the same `migrations apply` command as step 6, after step 6's restore point and before the deploy.
-- The migration marks every existing run that already has a pull request as `open`. The first check after the deploy then looks at each of those pull requests, and for any that was merged before the upgrade it comments on the ticket once. Expect those comments right after the first deploy.
+- The migration marks every existing run that already has a pull request as `legacy`, with the time it ran (when ticket sync starts). The first check after the deploy looks at each of those pull requests on GitHub. One that GitHub says merged or closed before that time is recorded quietly: the run and the item are brought up to date (a merged one's item shows as merged), but the ticket gets no comment, label or status change. One still open then is treated like any of Phil's pull requests: when it merges or closes later, the ticket hears it in full. Expect no ticket comments from the first deploy. Apply the migration just before the deploy: a pull request that closes between the two is told in full.
 
 ## 3. Create the Linear OAuth app
 
