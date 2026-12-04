@@ -12,7 +12,10 @@
 //                                         feed is the latest run's lines (the latest 500, or the next 500 after `after`)
 //   POST  /api/items/:id/<verb>         → 200 {ok}; verb is start | stop | answer | nudge | retry | budget;
 //                                         409 {error: reason} when the build can't take it, 502 when it can't be reached
+//   GET|PUT /api/settings/budget, GET|PUT /api/settings/notifications, POST /api/settings/notifications/test,
+//   GET /api/notifications?limit=N, GET /api/spend    → budget/api.ts
 import { z } from "zod";
+import { handleBudgetApi } from "./budget/api";
 import type { BuildResult } from "./builds";
 import {
   type Item,
@@ -106,7 +109,7 @@ function sourceError(kind: Project["sourceKind"], ref: string, parentRef: string
   return null;
 }
 
-class BadRequest extends Error {
+export class BadRequest extends Error {
   constructor(
     message: string,
     readonly status = 400,
@@ -117,7 +120,7 @@ class BadRequest extends Error {
 
 // A JSON body must say so. A cross-site form can only send text/plain, urlencoded or multipart without
 // a CORS preflight, so this also backs up the Origin check.
-async function readBody(request: Request): Promise<unknown> {
+export async function readBody(request: Request): Promise<unknown> {
   const mediaType = request.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
   if (mediaType !== "application/json") throw new BadRequest("Content-Type must be application/json", 415);
   const text = await request.text();
@@ -129,7 +132,7 @@ async function readBody(request: Request): Promise<unknown> {
   }
 }
 
-function parse<T>(schema: z.ZodType<T>, value: unknown): T {
+export function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   const result = schema.safeParse(value);
   if (!result.success) {
     const issue = result.error.issues[0];
@@ -236,6 +239,12 @@ async function route(request: Request, env: Env): Promise<Response> {
     const item = await getItem(db, id);
     if (!item) return errorResponse(404, "item not found");
     return steerBuild(request, env, item, verb);
+  }
+
+  // /api/settings/*, /api/notifications, /api/spend: the factory budget and its emails
+  if (segments[0] === "settings" || segments[0] === "notifications" || segments[0] === "spend") {
+    const handled = await handleBudgetApi(request, env, segments);
+    if (handled) return handled;
   }
 
   return errorResponse(404, "not found");

@@ -57,6 +57,7 @@ import {
 } from "../db/repo";
 import { type SqlDb, d1Sql } from "../db/sql";
 import type { Env } from "../env";
+import { type NotifyEvent, notify, notifierFor } from "../notify/notifier";
 import * as judgeModule from "../judge/judge";
 import { BudgetReachedError, JudgeError, type Note, type RunJudgeDeps } from "../judge/judge";
 import { describeError, modelFor } from "../model/client";
@@ -83,6 +84,8 @@ export type RunHooks = {
   onFinished?: (projectId: string) => Promise<void>;
   // The factory's budget, for the sandbox's model calls and Phil's judge calls alike.
   ledger?: LedgerPort;
+  // Emails the user about the run (needs you, PR opened, failed). Runs off the run's path.
+  notify?: (e: NotifyEvent) => Promise<unknown>;
 };
 
 /** What SandboxOutbound reads from the run agent to build an OutboundCtx. */
@@ -549,7 +552,22 @@ export class RunAgent extends DurableObject<Env> {
   }
 
   // Each part is safe to repeat: the status is (re)applied, the feed line and the notification run once.
-  private async applyPause({ run, sandbox }: StepCtx): Promise<void> {
+  // Sends the user an email about the run without waiting for it: the run never waits on mail, and a
+  // mail failure (notify itself never throws; a test hook might) is only logged.
+  private notifyUser(e: NotifyEvent): void {
+    const send = this.hooks.notify ?? ((event: NotifyEvent) => notify(notifierFor(this.env), event));
+    this.ctx.waitUntil(
+      (async () => {
+        try {
+          await send(e);
+        } catch (err) {
+          console.error("run.notify_failed", { runId: this.kv.get<string>("runId"), kind: e.kind, error: describeError(err) });
+        }
+      })(),
+    );
+  }
+
+  private async applyPause({ run, item, sandbox }: StepCtx): Promise<void> {
     const p = this.kv.get<Pause>("pausing");
     if (!p) throw new Error("the run has no pause to apply");
     // Pauses come between rounds, so Pi is already gone; this only matters if one never ended.
@@ -562,7 +580,12 @@ export class RunAgent extends DurableObject<Env> {
       if (p.kind === "ask") await feed(this.host(), run, "phil", `Asked you: ${p.question}`);
       if (p.kind === "budget") await feed(this.host(), run, "phil", p.question ?? "Budget reached");
       if (p.kind === "factory_budget") await feed(this.host(), run, "phil", p.question ?? "Factory budget reached");
+      // The count and the marker are written together (nothing awaited between), so a replayed pause
+      // neither takes a second number nor sends a second email.
+      const n = (this.kv.get<number>("pauses") ?? 0) + 1;
+      this.kv.put("pauses", n);
       this.kv.put("pauseFed", true);
+      this.notifyUser({ kind: "needs_you", runId: run.id, n, itemId: item.id, title: item.title, reason: p.question ?? "Phil is waiting on you" });
     }
     // Answered (or released) and started again during an earlier try at this pause: the run is running
     // again and holds the slot, so a replay neither puts the pause back over it nor frees the slot.
@@ -729,6 +752,14 @@ export class RunAgent extends DurableObject<Env> {
         await feed(host, run, "phil", `PR #${pr.number} opened`);
         this.kv.put("prFeed", true);
       }
+      if (pr && !this.kv.get<boolean>("prNotified")) {
+        this.kv.put("prNotified", true);
+        this.notifyUser({ kind: "pr_opened", runId: run.id, itemId: item.id, title: item.title, prUrl: pr.url });
+      }
+    }
+    if (ending?.status === "failed" && !this.kv.get<boolean>("failNotified")) {
+      this.kv.put("failNotified", true);
+      this.notifyUser({ kind: "build_failed", runId: run.id, itemId: item.id, title: item.title, outcome: ending.outcome });
     }
     this.revokeGrants();
     await this.destroySandbox(run.id, sandbox);

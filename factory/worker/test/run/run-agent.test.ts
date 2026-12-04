@@ -20,6 +20,7 @@ import { FactoryBudgetError, FactoryBudgetUnavailableError, refusalText } from "
 import { BudgetReachedError, JudgeError, type Note, type Plan, type Review } from "../../src/judge/judge";
 import { modelFor } from "../../src/model/client";
 import { AS_AGENT, BASE_GIT, ISOLATED_GIT, SWEEP_COMMAND, inOwnGroup } from "../../src/run/commands";
+import type { NotifyEvent } from "../../src/notify/notifier";
 import type { PrClient } from "../../src/run/github-pr";
 import type { RunAgent } from "../../src/run/run-agent";
 import type { Ticket } from "../../src/tickets/types";
@@ -293,12 +294,16 @@ async function setup(opts: Opts = {}) {
 
   const clock = { t: FUTURE };
   const finished: string[] = [];
+  const notified: NotifyEvent[] = [];
   const ledger = fakeLedger();
   const stub = env.RUN_AGENT.getByName(run.id);
   await runInDurableObject(stub, (agent: RunAgent) => {
     agentRef = agent;
     agent.hooks = {
       ledger: ledger.ledger,
+      notify: async (e) => {
+        notified.push(e);
+      },
       sandbox: () => sandbox,
       judge,
       github,
@@ -353,6 +358,7 @@ async function setup(opts: Opts = {}) {
     prs,
     clock,
     finished,
+    notified,
     seen,
     dbFaults,
     dbHides,
@@ -1148,6 +1154,50 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       await asked.drive();
       expect(await asked.current()).toMatchObject({ status: "needs_you", questionKind: "ask" });
       expect(await asked.stub.resumeFromFactoryBudget()).toEqual({ ok: false, refused: "This run isn't waiting on the factory budget" });
+    });
+  });
+
+  describe("emails", () => {
+    test("a pause notifies needs_you once per pause, numbered, with the question as the reason", async () => {
+      const t = await setup({ plans: [new FactoryBudgetError(WEEK_REFUSAL), new FactoryBudgetError(WEEK_REFUSAL)] });
+      await t.drive();
+      const question = refusalText(WEEK_REFUSAL, "paused");
+      const needsYou = (n: number) => ({ kind: "needs_you", runId: t.run.id, n, itemId: t.item.id, title: t.item.title, reason: question });
+      expect(t.notified).toEqual([needsYou(1)]);
+
+      // A second alarm over the same pause sends nothing more.
+      await t.alarm();
+      expect(t.notified).toEqual([needsYou(1)]);
+
+      expect(await t.stub.resumeFromFactoryBudget()).toEqual({ ok: true });
+      await t.stub.start(t.run.id);
+      await t.drive();
+      expect(t.notified).toEqual([needsYou(1), needsYou(2)]);
+    });
+
+    test("a PR opened notifies once", async () => {
+      const t = await setup();
+      await t.drive();
+      expect((await t.current()).status).toBe("pr_open");
+      expect(t.notified).toEqual([{ kind: "pr_opened", runId: t.run.id, itemId: t.item.id, title: t.item.title, prUrl: "https://github.com/o/r/pull/7" }]);
+    });
+
+    test("a failure notifies once with the outcome", async () => {
+      const t = await setup();
+      t.sandbox.scriptFirst(`${BASE_GIT} diff`, { stdout: "" });
+      await t.drive();
+      expect(t.notified).toEqual([{ kind: "build_failed", runId: t.run.id, itemId: t.item.id, title: t.item.title, outcome: "No changes made" }]);
+    });
+
+    test("a notifier that throws or hangs never fails the run", async () => {
+      const t = await setup();
+      await runInDurableObject(t.stub, (agent: RunAgent) => {
+        agent.hooks.notify = async () => {
+          throw new Error("mail is down");
+        };
+      });
+      await t.drive();
+      expect((await t.current()).status).toBe("pr_open");
     });
   });
 
