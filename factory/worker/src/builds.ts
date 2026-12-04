@@ -50,6 +50,8 @@ import { refusalText } from "./budget/hold";
 import type { LedgerPort, Refusal } from "./budget/ledger";
 import { averageBuildCostUsd } from "./db/budget";
 import type { SqlDb } from "./db/sql";
+import { enqueueStatements } from "./db/ticket-updates";
+import { retryUpdates } from "./ticket-sync/events";
 import type { Note } from "./judge/judge";
 import { describeError } from "./model/client";
 import { LIVE_STATUSES, type RunReply, STOP_OUTCOMES, type StopReason } from "./run/contract";
@@ -385,7 +387,12 @@ export async function retryBuild(d: BuildDeps, projectId: string, itemId: string
     return refuse(409, "Only a failed or stopped build, one waiting on its budget, or a closed pull request can be retried");
   }
   if (budgetPaused && latest) await endRun(d, latest, "retry");
-  await setItem(d.db, item.id, { state: "ready", buildQueuedAt: d.now() });
+  // The move to ready and the ticket's "Retrying." go in one batch: either both are recorded or neither.
+  const now = d.now();
+  await d.db.batch([
+    { sql: "UPDATE items SET state = ?, build_queued_at = ?, updated_at = ? WHERE id = ?", params: ["ready", now, Date.now(), item.id] },
+    ...enqueueStatements(item, retryUpdates(item.id, (latest?.attempt ?? 0) + 1), now),
+  ]);
   if (note) await d.storage.put(RETRY_NOTE + item.id, { note, after: latest?.attempt ?? 0 } satisfies RetryNote);
   else await d.storage.delete(RETRY_NOTE + item.id);
   await appendEvent(d.db, item.id, "retry_requested", { note });

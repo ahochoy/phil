@@ -12,6 +12,7 @@ import {
   listRunEvents,
   setItem,
   summarizeRun,
+  updateProject,
   updateRun,
   upsertItem,
 } from "../../src/db/repo";
@@ -47,9 +48,23 @@ beforeAll(async () => {
 // The fake ticket system, recording the comments Phil posts.
 class CommentingAdapter extends FakeTicketAdapter {
   readonly comments: string[] = [];
+  // Every other write to the ticket: the run agent makes none (the project agent delivers them).
+  readonly writes: string[] = [];
   override async postComment(_externalId: string, body: string): Promise<{ id: string }> {
     this.comments.push(body);
     return { id: `c${this.comments.length}` };
+  }
+  override async setStatus(externalId: string, statusId: string): Promise<void> {
+    this.writes.push(`setStatus ${statusId}`);
+    return super.setStatus(externalId, statusId);
+  }
+  override async addLabel(externalId: string, label: string): Promise<void> {
+    this.writes.push(`addLabel ${label}`);
+    return super.addLabel(externalId, label);
+  }
+  override async removeLabel(externalId: string, label: string): Promise<void> {
+    this.writes.push(`removeLabel ${label}`);
+    return super.removeLabel(externalId, label);
   }
 }
 
@@ -295,6 +310,8 @@ async function setup(opts: Opts = {}) {
   const clock = { t: FUTURE };
   const finished: string[] = [];
   const notified: NotifyEvent[] = [];
+  // The projects the run agent poked to deliver ticket updates.
+  const poked: string[] = [];
   const ledger = fakeLedger();
   const stub = env.RUN_AGENT.getByName(run.id);
   await runInDurableObject(stub, (agent: RunAgent) => {
@@ -303,6 +320,9 @@ async function setup(opts: Opts = {}) {
       ledger: ledger.ledger,
       notify: async (e) => {
         notified.push(e);
+      },
+      ticketUpdates: async (projectId) => {
+        poked.push(projectId);
       },
       sandbox: () => sandbox,
       judge,
@@ -342,6 +362,13 @@ async function setup(opts: Opts = {}) {
   };
   const current = async () => (await getRun(db, run.id)) as Run;
   const feed = async () => (await listRunEvents(db, run.id)).map((e) => e.text);
+  // What the run queued for the ticket, in order: the keys, and the comments' text.
+  const queuedKeys = async () =>
+    (await db.all<{ idempotency_key: string }>("SELECT idempotency_key FROM ticket_updates WHERE item_id = ? ORDER BY seq", [item.id])).map((r) => r.idempotency_key);
+  const queuedComments = async () =>
+    (await db.all<{ payload_json: string }>("SELECT payload_json FROM ticket_updates WHERE item_id = ? AND kind = 'comment' ORDER BY seq", [item.id])).map(
+      (r) => (JSON.parse(r.payload_json) as { body: string }).body,
+    );
   const commands = () => sandbox.execs.map((e) => e.command);
   const launches = () => sandbox.execs.filter((e) => e.command.startsWith("/usr/bin/setsid /usr/bin/nohup"));
   const storage = <T>(key: string) => runInDurableObject(stub, (_a: RunAgent, state) => state.storage.kv.get<T>(key));
@@ -359,6 +386,9 @@ async function setup(opts: Opts = {}) {
     clock,
     finished,
     notified,
+    poked,
+    queuedKeys,
+    queuedComments,
     seen,
     dbFaults,
     dbHides,
@@ -427,7 +457,16 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       "Stage: PR",
       "PR #7 opened",
     ]);
-    expect(t.adapter.comments).toEqual(["Started building.", "PR opened: https://github.com/o/r/pull/7"]);
+    // The ticket's updates are queued for the project to deliver; the run posts nothing itself.
+    expect(t.adapter.comments).toEqual([]);
+    expect(await t.queuedKeys()).toEqual([
+      `run:${t.run.id}:start:status`,
+      `run:${t.run.id}:start:comment`,
+      `run:${t.run.id}:pr:unlabel`,
+      `run:${t.run.id}:pr:status`,
+      `run:${t.run.id}:pr:comment`,
+    ]);
+    expect(await t.queuedComments()).toEqual(["Started building.", "PR opened: https://github.com/o/r/pull/7"]);
     const run = await t.current();
     expect(run).toMatchObject({ status: "pr_open", prNumber: 7, prUrl: "https://github.com/o/r/pull/7", branch: "phil/hha-1", branchPushed: true, round: 1, draft: false });
     expect(run.endedAt).not.toBeNull();
@@ -608,7 +647,18 @@ describe("RunAgent", { timeout: 30_000 }, () => {
     expect(await t.storage("roundToken")).toBeUndefined();
     expect(t.sandbox.destroyed).toBe(true);
     expect(t.finished).toEqual([t.project.id]);
-    expect(t.adapter.comments).toEqual(["Started building."]);
+    // The default failure setting: the label and a comment with the outcome and the item's link.
+    expect(await t.queuedKeys()).toEqual([
+      `run:${t.run.id}:start:status`,
+      `run:${t.run.id}:start:comment`,
+      `run:${t.run.id}:failed:label`,
+      `run:${t.run.id}:failed:comment`,
+    ]);
+    expect(await t.queuedComments()).toEqual([
+      "Started building.",
+      `Phil's build failed: Coding agent failed: 401 Unauthorized\n\nDetails: https://factory.philagent.dev/items/${t.item.id}`,
+    ]);
+    expect(t.adapter.comments).toEqual([]);
   });
 
   test("install fails: check skipped, PR body says check not run", async () => {
@@ -880,7 +930,11 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect(t.sandbox.destroyed).toBe(false);
       expect(await t.alarmAt()).toBeNull();
       expect(await t.storage("step")).toBe("plan");
-      expect(t.adapter.comments).toEqual(["Started building."]);
+      expect(t.adapter.comments).toEqual([]);
+      expect(await t.queuedComments()).toEqual([
+        "Started building.",
+        `Phil is waiting on you: Which page?\n\nAnswer in the factory: https://factory.philagent.dev/items/${t.item.id}`,
+      ]);
       // A stray alarm leaves a paused run alone.
       await runInDurableObject(t.stub, (_a: RunAgent, state) => state.storage.setAlarm(t.clock.t));
       await t.alarm();
@@ -1197,6 +1251,115 @@ describe("RunAgent", { timeout: 30_000 }, () => {
     });
   });
 
+  describe("ticket updates", () => {
+    test("a fresh start enqueues the building status and Started building. once, even when replayed", async () => {
+      const t = await setup();
+      const start = [`run:${t.run.id}:start:status`, `run:${t.run.id}:start:comment`];
+      expect(await t.queuedKeys()).toEqual(start);
+      expect(t.poked).toEqual([t.project.id]);
+
+      // The start is applied again (the first try was lost after the writes): nothing is added.
+      await runInDurableObject(t.stub, (_a: RunAgent, state) => state.storage.kv.put("starting", "fresh"));
+      await t.alarm();
+      expect(await t.queuedKeys()).toEqual(start);
+      const rows = await db.all<{ kind: string; payload_json: string }>("SELECT kind, payload_json FROM ticket_updates WHERE item_id = ? ORDER BY seq", [t.item.id]);
+      expect(rows.map((r) => [r.kind, JSON.parse(r.payload_json)])).toEqual([
+        ["status", { step: "building" }],
+        ["comment", { body: "Started building." }],
+      ]);
+    });
+
+    test("a resumed start adds nothing to the ticket", async () => {
+      const t = await setup({ plans: [{ question: "Which page?" }] });
+      await t.drive();
+      await t.stub.answer("The cart page");
+      const before = await t.queuedKeys();
+      await t.stub.start(t.run.id);
+      expect(await t.queuedKeys()).toEqual(before);
+    });
+
+    test("each pause enqueues one waiting comment with the question and the item link", async () => {
+      const t = await setup({ plans: [new FactoryBudgetError(WEEK_REFUSAL), new FactoryBudgetError(WEEK_REFUSAL)] });
+      const question = refusalText(WEEK_REFUSAL, "paused");
+      const waiting = `Phil is waiting on you: ${question}\n\nAnswer in the factory: https://factory.philagent.dev/items/${t.item.id}`;
+      await t.drive();
+      expect(await t.queuedKeys()).toEqual([`run:${t.run.id}:start:status`, `run:${t.run.id}:start:comment`, `run:${t.run.id}:pause:1`]);
+      expect(await t.queuedComments()).toEqual(["Started building.", waiting]);
+
+      // A second alarm over the same pause adds nothing.
+      await t.alarm();
+      expect(await t.queuedComments()).toEqual(["Started building.", waiting]);
+
+      expect(await t.stub.resumeFromFactoryBudget()).toEqual({ ok: true });
+      await t.stub.start(t.run.id);
+      await t.drive();
+      expect((await t.queuedKeys()).filter((k) => k.includes(":pause:"))).toEqual([`run:${t.run.id}:pause:1`, `run:${t.run.id}:pause:2`]);
+      expect(await t.queuedComments()).toEqual(["Started building.", waiting, waiting]);
+    });
+
+    test("a pause replayed after its comment was queued takes the same number and queues nothing more", async () => {
+      const t = await setup({ plans: [new FactoryBudgetError(WEEK_REFUSAL)] });
+      // The pause's progress write fails once, after the ticket comment is queued, so the pause replays.
+      t.dbFaults.push((sql, params) => sql.startsWith("UPDATE runs SET status") && params[0] === "needs_you");
+      await t.drive();
+      expect(t.dbFaults).toEqual([]);
+      expect((await t.queuedKeys()).filter((k) => k.includes(":pause:"))).toEqual([`run:${t.run.id}:pause:1`]);
+    });
+
+    test("an opened PR enqueues phil-building removal, the pr_opened status and PR opened: <url>, and no inline comment is posted", async () => {
+      const t = await setup();
+      await t.drive();
+      const rows = await db.all<{ kind: string; payload_json: string; idempotency_key: string }>(
+        "SELECT kind, payload_json, idempotency_key FROM ticket_updates WHERE item_id = ? AND idempotency_key LIKE ? ORDER BY seq",
+        [t.item.id, `run:${t.run.id}:pr:%`],
+      );
+      expect(rows.map((r) => [r.idempotency_key, r.kind, JSON.parse(r.payload_json)])).toEqual([
+        [`run:${t.run.id}:pr:unlabel`, "remove_label", { label: "phil-building" }],
+        [`run:${t.run.id}:pr:status`, "status", { step: "pr_opened" }],
+        [`run:${t.run.id}:pr:comment`, "comment", { body: "PR opened: https://github.com/o/r/pull/7" }],
+      ]);
+      expect(t.adapter.comments).toEqual([]);
+      expect(await t.storage("prQueued")).toBe(true);
+      expect(await t.storage("prCommented")).toBeUndefined();
+      // The run records its PR as open for the safety check.
+      expect(await t.current()).toMatchObject({ prNumber: 7, prUrl: "https://github.com/o/r/pull/7", prState: "open" });
+      expect(t.poked.length).toBeGreaterThanOrEqual(2);
+    });
+
+    test("a failed run enqueues per the project's failure setting", async () => {
+      const t = await setup();
+      await updateProject(db, t.project.id, {
+        settings: {
+          models: { build: "test/pi-model" },
+          ticketSync: { building: null, prOpened: null, prMerged: null, onFailure: { status: "previous", label: false, comment: true } },
+        },
+      });
+      t.sandbox.scriptFirst(`${BASE_GIT} diff`, { stdout: "" });
+      await t.drive();
+      expect((await t.queuedKeys()).filter((k) => k.includes(":failed:"))).toEqual([`run:${t.run.id}:failed:status`, `run:${t.run.id}:failed:comment`]);
+      expect(await t.queuedComments()).toEqual([
+        "Started building.",
+        `Phil's build failed: No changes made\n\nDetails: https://factory.philagent.dev/items/${t.item.id}`,
+      ]);
+      expect(await t.storage("failQueued")).toBe(true);
+    });
+
+    test("the run agent never calls the ticket adapter for these", async () => {
+      const ok = await setup({ plans: [{ question: "Which page?" }] });
+      await ok.drive();
+      await ok.stub.answer("The cart page");
+      await ok.stub.start(ok.run.id);
+      await ok.drive();
+      const failed = await setup();
+      failed.sandbox.scriptFirst(`${BASE_GIT} diff`, { stdout: "" });
+      await failed.drive();
+      for (const t of [ok, failed]) {
+        expect(t.adapter.comments).toEqual([]);
+        expect(t.adapter.writes).toEqual([]);
+      }
+    });
+  });
+
   describe("emails", () => {
     test("a pause notifies needs_you once per pause, numbered, with the question as the reason", async () => {
       const t = await setup({ plans: [new FactoryBudgetError(WEEK_REFUSAL), new FactoryBudgetError(WEEK_REFUSAL)] });
@@ -1227,6 +1390,19 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       t.sandbox.scriptFirst(`${BASE_GIT} diff`, { stdout: "" });
       await t.drive();
       expect(t.notified).toEqual([{ kind: "build_failed", runId: t.run.id, itemId: t.item.id, title: t.item.title, outcome: "No changes made" }]);
+    });
+
+    test("a ticket update poke that throws never fails the run", async () => {
+      const t = await setup();
+      await runInDurableObject(t.stub, (agent: RunAgent) => {
+        agent.hooks.ticketUpdates = async () => {
+          throw new Error("the project agent is down");
+        };
+      });
+      await t.drive();
+      expect((await t.current()).status).toBe("pr_open");
+      // The rows are in the queue for the project's alarm to deliver.
+      expect(await t.queuedComments()).toEqual(["Started building.", "PR opened: https://github.com/o/r/pull/7"]);
     });
 
     test("a notifier that throws or hangs never fails the run", async () => {
@@ -1325,7 +1501,7 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect(t.sandbox.destroyed).toBe(true);
       expect(t.finished).toEqual([t.project.id]);
       expect(await t.storage("step")).toBe("done");
-      expect(t.adapter.comments).toEqual(["Started building."]);
+      expect(await t.queuedComments()).toEqual(["Started building."]);
     });
 
     test("a closed ticket stops the run and leaves the item to the project", async () => {
@@ -1597,7 +1773,7 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect(t.launches()[1].command).toContain("/opt/phil/round-1.sh");
       expect(t.seen.scripts[1]).not.toContain("--continue");
       expect(t.calls.plan).toHaveLength(1);
-      expect(t.adapter.comments).toEqual(["Started building.", "PR opened: https://github.com/o/r/pull/7"]);
+      expect(await t.queuedComments()).toEqual(["Started building.", "PR opened: https://github.com/o/r/pull/7"]);
       expect(await t.current()).toMatchObject({ status: "pr_open", round: 1 });
     });
 
@@ -1802,16 +1978,16 @@ describe("RunAgent", { timeout: 30_000 }, () => {
   });
 
   describe("replay after a crash mid-step", () => {
-    test("setup: re-clones from scratch and posts Started building once", async () => {
+    test("setup: re-clones from scratch and queues Started building once", async () => {
       const t = await setup();
-      // Crash after the comment, when the stage moves on.
+      // Crash when the stage moves on.
       t.crashOnce((sql) => sql.startsWith("UPDATE runs SET stage"));
 
       await t.drive();
 
       expect(t.dbFaults).toEqual([]);
       expect(t.commands().filter((c) => c.includes("clone -q --bare"))).toHaveLength(2);
-      expect(t.adapter.comments).toEqual(["Started building.", "PR opened: https://github.com/o/r/pull/7"]);
+      expect(await t.queuedComments()).toEqual(["Started building.", "PR opened: https://github.com/o/r/pull/7"]);
       expect(t.launches()).toHaveLength(1);
       expect((await t.current()).status).toBe("pr_open");
     });
@@ -1844,7 +2020,7 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect(t.commands().filter((c) => c.startsWith("GIT_AUTHOR_NAME=phil"))).toHaveLength(1);
       expect(t.prs).toHaveLength(1);
       expect((await t.current()).status).toBe("pr_open");
-      expect(t.adapter.comments).toHaveLength(2);
+      expect(await t.queuedComments()).toHaveLength(2);
     });
 
     test("pr after the PR opened: never marked failed, one PR, one comment", async () => {
@@ -1856,7 +2032,7 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect(t.dbFaults).toEqual([]);
       expect(t.prs).toHaveLength(1);
       expect(await t.current()).toMatchObject({ status: "pr_open", prNumber: 7, outcome: "PR #7 opened" });
-      expect(t.adapter.comments).toEqual(["Started building.", "PR opened: https://github.com/o/r/pull/7"]);
+      expect(await t.queuedComments()).toEqual(["Started building.", "PR opened: https://github.com/o/r/pull/7"]);
       expect(await t.feed()).not.toContain("Reviewed code changed before push");
       expect(t.finished).toEqual([t.project.id]);
     });
@@ -1870,7 +2046,7 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect(t.dbFaults).toEqual([]);
       expect(await t.current()).toMatchObject({ status: "pr_open", outcome: "PR #7 opened", prNumber: 7 });
       expect((await getItem(db, t.item.id))?.state).toBe("pr_open");
-      expect(t.adapter.comments).toEqual(["Started building.", "PR opened: https://github.com/o/r/pull/7"]);
+      expect(await t.queuedComments()).toEqual(["Started building.", "PR opened: https://github.com/o/r/pull/7"]);
       expect(await t.feed()).toContain("PR #7 opened");
       expect(t.finished).toEqual([t.project.id]);
       expect(t.sandbox.destroyed).toBe(true);
@@ -1899,7 +2075,7 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect(await t.current()).toMatchObject({ status: "pr_open", outcome: "PR #7 opened", prNumber: 7 });
       expect((await getItem(db, t.item.id))?.state).toBe("pr_open");
       expect(t.finished).toEqual([t.project.id]);
-      expect(t.adapter.comments).toEqual(["Started building.", "PR opened: https://github.com/o/r/pull/7"]);
+      expect(await t.queuedComments()).toEqual(["Started building.", "PR opened: https://github.com/o/r/pull/7"]);
       expect(await t.storage("step")).toBe("done");
     });
 

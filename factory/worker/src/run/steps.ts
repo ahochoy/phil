@@ -37,7 +37,6 @@
 //   notes, notesDelivered             Note[] for plan/review and Pi (answers, delivered nudges); how many Pi has had
 //   nudges, nudgeFeed                 nudges not yet delivered; "Nudge delivered" is due
 //   repoFiles, baseSha, plan          setup and plan results
-//   startedComment                    "Started building." was posted
 //   checkSkipped, check, feedback     install failure reason; the last check; review feedback for Pi
 //   roundToken, launchedRound, roundStartedAt, piPgid   the current round
 //   roundModel                        the model the round's Pi was launched with (the outbound pin)
@@ -57,7 +56,7 @@
 //   holdsSlot                         the run holds the project's build slot (run-agent.ts)
 //   starting, startFed                a start not yet fully written; its feed line went (run-agent.ts)
 //   stopKill                          stopped: finishing up kills the agent first (run-agent.ts)
-//   ending, prCommented, prFeed       the ending's progress (run-agent.ts)
+//   ending, prQueued, failQueued, prFeed   the ending's progress (run-agent.ts)
 import { FactoryBudgetUnavailableError, refusalText } from "../budget/hold";
 import type { Refusal } from "../budget/ledger";
 import {
@@ -66,7 +65,6 @@ import {
   type Project,
   type Run,
   type RunStage,
-  appendEvent,
   appendRunEvent,
   getItem,
   getRun,
@@ -284,10 +282,6 @@ async function setup(h: RunHost, { run, item, project, sandbox }: StepCtx): Prom
   }
   await feed(h, run, "phil", `Branch ${branch} created`);
   h.kv.put("repoFiles", await readRepoFiles(sandbox));
-  if (!h.kv.get<boolean>("startedComment")) {
-    await comment(h, run, item, project, "Started building.");
-    h.kv.put("startedComment", true);
-  }
   await enterStage(h, run, "plan");
   await h.next("plan");
 }
@@ -797,19 +791,6 @@ export function feed(
   text: string,
 ): Promise<void> {
   return appendRunEvent(h.db, run, kind, text);
-}
-
-/**
- * A ticket comment. Failing to post doesn't stop the build; the feed says so. The comment's ID is
- * recorded so triage ignores Phil's own comment when its webhook comes back.
- */
-export async function comment(h: RunHost, run: Run, item: Item, project: Project, body: string): Promise<void> {
-  try {
-    const { id } = await (await h.adapter(project)).postComment(item.externalId, body);
-    await appendEvent(h.db, item.id, "comment_posted", { commentId: id });
-  } catch (err) {
-    await feed(h, run, "error", `Couldn't post "${body}" on the ticket: ${describeError(err).slice(0, STDERR_CHARS)}`);
-  }
 }
 
 async function keepTranscript(h: RunHost, run: Run, jsonl: string): Promise<void> {

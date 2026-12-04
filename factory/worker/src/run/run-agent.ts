@@ -5,8 +5,8 @@
 //
 // Every terminal state is first recorded in storage with the stage closed (end), and the sandbox's
 // grants (round token, push) are revoked; then finishing up (finish), a step of its own retried until
-// done, sets the run's status, outcome and end time and the item's state, posts the "PR opened"
-// comment and feed line on a PR, destroys the sandbox (a retry starts from a fresh one), and calls
+// done, sets the run's status, outcome and end time and the item's state, queues the ticket's updates
+// (PR opened, or the failure) and the feed line, destroys the sandbox (a retry starts from a fresh one), and calls
 // onFinished once so the project can start its next build. Once a run is finishing, no step moves it
 // elsewhere (next() refuses), except a PR that opened meanwhile, which always ends it as pr_open.
 // A stop runs nothing in the sandbox itself: finishing up kills the agent first. A dropped item is
@@ -19,7 +19,11 @@
 //
 // Pauses (a question, a refused budget, a paused project's hold) are not endings: the grants are
 // revoked, the run's status, question and feed line are set (the `pause` step, retried like finish),
-// onFinished frees the project's slot, and the sandbox is left to sleep. Nothing goes on the ticket.
+// onFinished frees the project's slot, and the sandbox is left to sleep. The ticket gets a comment (queued; see below).
+//
+// What goes on the ticket (a start, a pause, a PR, a failure) is only ever queued here (ticket_updates, keyed
+// so a replay adds nothing) and the project agent is poked to deliver it: a build never waits on Linear
+// or GitHub.
 // answer(), raiseBudget(), resumeFromFactoryBudget() and release() set the run back to queued; the
 // project calls start() when its slot is free, and the run resumes at the step that paused.
 //
@@ -56,12 +60,15 @@ import {
   updateRun,
 } from "../db/repo";
 import { type SqlDb, d1Sql } from "../db/sql";
+import { enqueueTicketUpdates } from "../db/ticket-updates";
 import type { Env } from "../env";
 import { type NotifyEvent, notify, notifierFor } from "../notify/notifier";
 import * as judgeModule from "../judge/judge";
 import { BudgetReachedError, JudgeError, type Note, type RunJudgeDeps } from "../judge/judge";
 import { describeError, modelFor } from "../model/client";
 import { adapterFor } from "../project-agent";
+import { buildFailedUpdates, buildStartedUpdates, needsYouUpdates, prOpenedUpdates } from "../ticket-sync/events";
+import { failureSetting } from "../ticket-sync/mapping";
 import type { TicketAdapter } from "../tickets/types";
 import { SWEEP_COMMAND, killGroup } from "./commands";
 import { ACCEPTED, type RunReply, STOP_OUTCOMES, type StopReason, TERMINAL_STATUSES, refused } from "./contract";
@@ -69,7 +76,7 @@ import { type PrClient, githubPrClient } from "./github-pr";
 import { type AgentCallUsage, MAX_MODEL_CALLS_IN_FLIGHT, type ModelCallReservation } from "./outbound";
 import { recoverLostSandbox } from "./recovery";
 import { type SandboxClient, sandboxFor } from "./sandbox";
-import { type JudgeFns, type Pause, type RunHost, RunFailure, type Step, type StepCtx, STAGE_NAMES, budgetQuestion, comment, ended, feed, runStep } from "./steps";
+import { type JudgeFns, type Pause, type RunHost, RunFailure, type Step, type StepCtx, STAGE_NAMES, budgetQuestion, ended, feed, runStep } from "./steps";
 
 /**
  * Test seams. Tests set these on the instance through `runInDurableObject`; production leaves them unset.
@@ -86,6 +93,9 @@ export type RunHooks = {
   ledger?: LedgerPort;
   // Emails the user about the run (needs you, PR opened, failed). Runs off the run's path.
   notify?: (e: NotifyEvent) => Promise<unknown>;
+  // Asks the project to deliver the ticket updates just queued (the default: the ProjectAgent's
+  // deliverTicketUpdates). Runs off the run's path; a failure is only logged.
+  ticketUpdates?: (projectId: string) => Promise<void>;
 };
 
 /** What SandboxOutbound reads from the run agent to build an OutboundCtx. */
@@ -214,7 +224,30 @@ export class RunAgent extends DurableObject<Env> {
       await updateRun(this.db, run.id, { status: "running", question: null, questionKind: null });
     }
     if (running) await setItemStateUnlessDropped(this.db, run.itemId, "building");
+    // The ticket hears of a first start once: the keys make a replayed start add nothing.
+    if (how === "fresh" && running) {
+      const item = await getItem(this.db, run.itemId);
+      if (item) {
+        await enqueueTicketUpdates(this.db, item, buildStartedUpdates(run.id), this.now());
+        this.pokeTicketUpdates(run.projectId);
+      }
+    }
     this.kv.delete("starting");
+  }
+
+  // Asks the project to deliver what was just queued for the ticket, without waiting: the build never waits
+  // on Linear or GitHub. A failed poke is only logged; the project's alarm delivers the rows later.
+  private pokeTicketUpdates(projectId: string): void {
+    const poke = this.hooks.ticketUpdates ?? ((id: string) => this.env.PROJECT_AGENT.getByName(id).deliverTicketUpdates(id));
+    this.ctx.waitUntil(
+      (async () => {
+        try {
+          await poke(projectId);
+        } catch (err) {
+          console.error("run.ticket_updates_poke_failed", { runId: this.kv.get<string>("runId"), error: describeError(err) });
+        }
+      })(),
+    );
   }
 
   // ---------- From the user (or the ticket) ----------
@@ -583,9 +616,13 @@ export class RunAgent extends DurableObject<Env> {
       if (p.kind === "ask") await feed(this.host(), run, "phil", `Asked you: ${p.question}`);
       if (p.kind === "budget") await feed(this.host(), run, "phil", p.question ?? "Budget reached");
       if (p.kind === "factory_budget") await feed(this.host(), run, "phil", p.question ?? "Factory budget reached");
+      // The ticket's comment is queued before the count and the marker are written: a replay that finds
+      // neither takes the same number, and the key keeps the comment from being queued twice.
+      const n = (this.kv.get<number>("pauses") ?? 0) + 1;
+      await enqueueTicketUpdates(this.db, item, needsYouUpdates(run.id, n, p.question ?? "your input", item.id), this.now());
+      this.pokeTicketUpdates(run.projectId);
       // The count and the marker are written together (nothing awaited between), so a replayed pause
       // neither takes a second number nor sends a second email.
-      const n = (this.kv.get<number>("pauses") ?? 0) + 1;
       this.kv.put("pauses", n);
       this.kv.put("pauseFed", true);
       this.notifyUser({ kind: "needs_you", runId: run.id, n, itemId: item.id, title: item.title, reason: p.question ?? "Phil is waiting on you" });
@@ -736,7 +773,7 @@ export class RunAgent extends DurableObject<Env> {
         questionKind: null,
         // An ending recorded without the run at hand (derived, stopped, or lost) closes the stage now.
         stageTimes: ending.stageTimes ?? closeStage(run, ending.endedAt),
-        ...(ending.status === "pr_open" && pr ? { prNumber: pr.number, prUrl: pr.url, draft: item.path === "high_risk" } : {}),
+        ...(ending.status === "pr_open" && pr ? { prNumber: pr.number, prUrl: pr.url, prState: "open" as const, draft: item.path === "high_risk" } : {}),
       });
       // A run stopped because the ticket closed or lost its label (the project drops the item), or
       // replaced by a retry (the item is the new attempt's): the item is left alone. So is an item that
@@ -746,10 +783,13 @@ export class RunAgent extends DurableObject<Env> {
       const latest = itemState ? await latestRun(this.db, item.id) : null;
       if (itemState && (!latest || latest.attempt <= run.attempt)) await setItemStateUnlessDropped(this.db, item.id, itemState);
     }
+    // Queued for the ticket (never posted from here): the project delivers them.
+    let queued = false;
     if (ending?.status === "pr_open") {
-      if (pr && !this.kv.get<boolean>("prCommented")) {
-        await comment(host, run, item, project, `PR opened: ${pr.url}`);
-        this.kv.put("prCommented", true);
+      if (pr && !this.kv.get<boolean>("prQueued")) {
+        await enqueueTicketUpdates(this.db, item, prOpenedUpdates(run.id, pr.url), this.now());
+        this.kv.put("prQueued", true);
+        queued = true;
       }
       if (pr && !this.kv.get<boolean>("prFeed")) {
         await feed(host, run, "phil", `PR #${pr.number} opened`);
@@ -760,6 +800,13 @@ export class RunAgent extends DurableObject<Env> {
         this.notifyUser({ kind: "pr_opened", runId: run.id, itemId: item.id, title: item.title, prUrl: pr.url });
       }
     }
+    if (ending?.status === "failed" && !this.kv.get<boolean>("failQueued")) {
+      const updates = buildFailedUpdates(run.id, ending.outcome, item.id, failureSetting(project));
+      if (updates.length > 0) await enqueueTicketUpdates(this.db, item, updates, this.now());
+      this.kv.put("failQueued", true);
+      queued = updates.length > 0;
+    }
+    if (queued) this.pokeTicketUpdates(run.projectId);
     if (ending?.status === "failed" && !this.kv.get<boolean>("failNotified")) {
       this.kv.put("failNotified", true);
       this.notifyUser({ kind: "build_failed", runId: run.id, itemId: item.id, title: item.title, outcome: ending.outcome });

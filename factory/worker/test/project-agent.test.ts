@@ -1336,6 +1336,31 @@ describe("ProjectAgent: the build slot", { timeout: 30_000 }, () => {
     expect(t.runs.of("nudge")).toHaveLength(1);
   });
 
+  test("Retry enqueues Retrying. and phil-failed removal with the item's move to ready", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const item = await t.existing("failed");
+    const run = await createRun(db, item, { attempt: 1, budgetUsd: 5, branch: `phil/${item.externalId}` });
+    await updateRun(db, run.id, { status: "failed" });
+    const queued = () =>
+      db.all<{ idempotency_key: string; kind: string; payload_json: string }>(
+        "SELECT idempotency_key, kind, payload_json FROM ticket_updates WHERE item_id = ? ORDER BY seq",
+        [item.id],
+      );
+
+    // Refused: nothing is queued.
+    await t.stub.retryBuild(pid, (await t.existing("building")).id, null);
+    expect(await queued()).toEqual([]);
+
+    expect(await t.stub.retryBuild(pid, item.id, null)).toEqual({ ok: true });
+
+    expect((await queued()).map((r) => [r.idempotency_key, r.kind, JSON.parse(r.payload_json)])).toEqual([
+      [`item:${item.id}:retry:2:unlabel`, "remove_label", { label: "phil-failed" }],
+      [`item:${item.id}:retry:2:comment`, "comment", { body: "Retrying." }],
+    ]);
+    expect((await t.runsOf(item.id)).map((r) => r.attempt)).toEqual([1, 2]);
+  });
+
   test("retry on pr_open requires closed unmerged PR", async () => {
     const t = await setup();
     const pid = t.project.id;
@@ -1992,6 +2017,9 @@ describe("ProjectAgent with the real RunAgent", { timeout: 30_000 }, () => {
       const [runA] = await t.runsOf(a.id);
       expect(runA.status).toBe("running");
       expect(await t.runsOf(b.id)).toEqual([]);
+      // The real run agent queued the ticket's start updates (and poked the project to deliver them).
+      const keys = await db.all<{ idempotency_key: string }>("SELECT idempotency_key FROM ticket_updates WHERE item_id = ? ORDER BY seq", [a.id]);
+      expect(keys.map((r) => r.idempotency_key)).toEqual([`run:${runA.id}:start:status`, `run:${runA.id}:start:comment`]);
 
       await t.send(t.event("closed", a.externalId));
       expect((await t.item(a.externalId))?.state).toBe("dropped");
