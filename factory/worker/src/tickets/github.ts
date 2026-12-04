@@ -469,9 +469,15 @@ export function githubAdapter(env: Env, repo: string, fetchImpl: typeof fetch = 
     async hasComment(id, key, since) {
       const externalId = issueNumber(id);
       const params = new URLSearchParams({ since: new Date(since).toISOString(), per_page: "100" });
-      const comments = (await (await expectOk(await api(`/repos/${repo}/issues/${externalId}/comments?${params}`), "find comment")).json()) as Array<{ id: number; body?: string }>;
+      const comments = (await (await expectOk(await api(`/repos/${repo}/issues/${externalId}/comments?${params}`), "find comment")).json()) as Array<{
+        id: number;
+        body?: string;
+        user?: { login?: string; type?: string } | null;
+      }>;
       const marker = syncMarker(key);
-      const found = comments.find((c) => c.body?.includes(marker));
+      // The marker is public text anyone can paste, so only a comment Phil's app posted counts.
+      const phil = `${env.GITHUB_APP_SLUG}[bot]`;
+      const found = comments.find((c) => c.user?.type === "Bot" && c.user.login === phil && c.body?.includes(marker));
       return found ? { id: String(found.id) } : null;
     },
 

@@ -803,14 +803,17 @@ describe("githubAdapter statuses and sync comments", () => {
     expect(calls).toHaveLength(before);
   });
 
-  test("postComment with a key appends the hidden marker; hasComment finds it among comments since the time", async () => {
+  test("postComment with a key appends the hidden marker; hasComment finds it among Phil's own comments since the time", async () => {
     const since = Date.UTC(2026, 11, 4, 10, 0, 0);
     const { adapter, calls } = await adapterWith((c) => {
       if (c.method === "POST" && c.url.pathname === "/repos/acme/widgets/issues/5/comments") return { id: 777 };
       if (c.method === "GET" && c.url.pathname === "/repos/acme/widgets/issues/5/comments") {
         return [
-          { id: 1, body: "unrelated" },
-          { id: 2, body: "Started building.\n\n<!-- phil-sync:item-1:started -->" },
+          { id: 1, body: "unrelated", user: { login: "someone", type: "User" } },
+          // Anyone can paste Phil's marker; only Phil's own comment counts.
+          { id: 3, body: "<!-- phil-sync:item-1:merged -->", user: { login: "mallory", type: "User" } },
+          { id: 4, body: "<!-- phil-sync:item-1:merged -->", user: { login: "other-app[bot]", type: "Bot" } },
+          { id: 2, body: "Started building.\n\n<!-- phil-sync:item-1:started -->", user: { login: `${SLUG}[bot]`, type: "Bot" } },
         ];
       }
       return undefined;
