@@ -1,5 +1,50 @@
 import { describe, expect, test } from "vitest";
-import { buildFailedUpdates, buildStartedUpdates, needsYouUpdates, prOpenedUpdates, retryUpdates } from "../../src/ticket-sync/events";
+import { buildFailedUpdates, buildStartedUpdates, needsYouUpdates, prOpenedUpdates, retryUpdates, ticketSafe } from "../../src/ticket-sync/events";
+
+describe("ticketSafe", () => {
+  test.each([
+    ["a GitHub token", "ghp_abcdefghijklmnopqrstuvwxyz0123456789"],
+    ["a GitHub OAuth token", "gho_abcdefghijklmnopqrstuvwxyz0123456789"],
+    ["a GitHub server token", "ghs_abcdefghijklmnopqrstuvwxyz0123456789"],
+    ["a GitHub user token", "ghu_abcdefghijklmnopqrstuvwxyz0123456789"],
+    ["a GitHub refresh token", "ghr_abcdefghijklmnopqrstuvwxyz0123456789"],
+    ["a fine-grained token", "github_pat_11ABCDEFG0abcdefghij_klmnopqrstuvwxyz0123456789"],
+    ["an sk key", "sk-abcdefghijklmnopqrstuvwxyz0123456789"],
+    ["an OpenRouter key", "sk-or-v1-abcdefghijklmnopqrstuvwxyz0123456789"],
+    ["an Anthropic key", "sk-ant-api03-abcdefghijklmnopqrstuvwxyz-0123456789"],
+    ["a Linear API key", "lin_api_abcdefghijklmnopqrstuvwxyz0123456789"],
+    ["a Linear OAuth token", "lin_oauth_abcdefghijklmnopqrstuvwxyz0123456789"],
+  ])("redacts %s", (_name, token) => {
+    expect(ticketSafe(`Failed with ${token} in the header.`)).toBe("Failed with [redacted] in the header.");
+  });
+
+  test("redacts Bearer tokens and URL credentials", () => {
+    expect(ticketSafe("Authorization: Bearer abc123.def-456_xyz")).toBe("Authorization: [redacted]");
+    // (githubSafe's zero-width space after the @ is part of the result.)
+    expect(ticketSafe("clone https://user:secret@github.com/o/r failed")).toBe("clone https://[redacted]@​github.com/o/r failed");
+    expect(ticketSafe("clone https://x-access-token:ghs_abcdefghijklmnop@github.com/o/r failed")).toBe("clone https://[redacted]@​github.com/o/r failed");
+  });
+
+  test("neutralises @mentions and closing keywords", () => {
+    expect(ticketSafe("ping @alice")).not.toContain("@alice");
+    expect(ticketSafe("Fixes #12")).toBe("refs #12");
+  });
+
+  test("caps long text at 500 characters ending with an ellipsis, and leaves short text alone", () => {
+    const long = ticketSafe("x".repeat(900));
+    expect(long).toHaveLength(500);
+    expect(long.endsWith("…")).toBe(true);
+    expect(ticketSafe("Which page?")).toBe("Which page?");
+  });
+
+  test("the copy around sanitized text stays exact", () => {
+    expect(needsYouUpdates("r1", 1, "Use @bob's token ghp_abcdefghijklmnopqrstuvwxyz?", "i1")[0]).toMatchObject({
+      body: expect.stringMatching(/^Phil is waiting on you: .*\[redacted\].*\n\nAnswer in the factory: https:\/\/factory\.philagent\.dev\/items\/i1$/s),
+    });
+    const failed = buildFailedUpdates("r1", "boom sk-abcdefghijklmnopqrstuvwxyz", "i1", { status: "keep", label: false, comment: true });
+    expect(failed[0]).toMatchObject({ body: "Phil's build failed: boom [redacted]\n\nDetails: https://factory.philagent.dev/items/i1" });
+  });
+});
 
 describe("ticket events", () => {
   test("a build starting moves the ticket to building and says so", () => {

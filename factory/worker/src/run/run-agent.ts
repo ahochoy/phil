@@ -225,9 +225,10 @@ export class RunAgent extends DurableObject<Env> {
     }
     if (running) await setItemStateUnlessDropped(this.db, run.itemId, "building");
     // The ticket hears of a first start once: the keys make a replayed start add nothing.
+    // Not for a dropped item (its ticket closed or lost the label): the move to building skipped it.
     if (how === "fresh" && running) {
       const item = await getItem(this.db, run.itemId);
-      if (item) {
+      if (item && item.state === "building") {
         await enqueueTicketUpdates(this.db, item, buildStartedUpdates(run.id), this.now());
         this.pokeTicketUpdates(run.projectId);
       }

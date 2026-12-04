@@ -1269,6 +1269,15 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       ]);
     });
 
+    test("a start whose item was dropped meanwhile queues nothing for the ticket", async () => {
+      const t = await setup({ startFault: (sql) => sql.startsWith("UPDATE runs SET status") });
+      expect(t.startError).toBe("injected fault");
+      await setItem(db, t.item.id, { state: "dropped" });
+      await t.alarm();
+      expect((await getItem(db, t.item.id))?.state).toBe("dropped");
+      expect((await t.queuedKeys()).filter((k) => k.includes(":start:"))).toEqual([]);
+    });
+
     test("a resumed start adds nothing to the ticket", async () => {
       const t = await setup({ plans: [{ question: "Which page?" }] });
       await t.drive();

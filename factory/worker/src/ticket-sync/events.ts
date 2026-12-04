@@ -3,7 +3,30 @@
 // item and attempt) and the step, so a replayed step adds nothing the second time.
 import type { NewUpdate } from "../db/ticket-updates";
 import { itemUrl } from "../notify/notifier";
+import { githubSafe } from "../run/github-pr";
 import { type FailureSetting, PHIL_LABELS } from "./mapping";
+
+const TICKET_TEXT_CHARS = 500;
+// Shapes of credentials that could turn up in error text or model output.
+const SECRETS: [RegExp, string][] = [
+  [/\b(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,})/g, "[redacted]"],
+  [/\bsk-[A-Za-z0-9_-]{10,}/g, "[redacted]"],
+  [/\blin_(?:api|oauth)_[A-Za-z0-9]{10,}/g, "[redacted]"],
+  [/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "[redacted]"],
+  // Credentials in a URL: https://user:secret@host, https://x-access-token:TOKEN@host
+  [/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, "$1[redacted]@"],
+];
+
+/**
+ * Free text (a model's question, an error) made fit for a ticket comment, which may be public: token-shaped
+ * strings redacted, no @mention or closing keyword (as for the PR body), and at most 500 characters.
+ */
+export function ticketSafe(text: string): string {
+  let out = text;
+  for (const [pattern, replacement] of SECRETS) out = out.replace(pattern, replacement);
+  out = githubSafe(out);
+  return out.length > TICKET_TEXT_CHARS ? `${out.slice(0, TICKET_TEXT_CHARS - 1)}…` : out;
+}
 
 /** The build starts: the mapped "starts building" status (or its label), and a comment. */
 export function buildStartedUpdates(runId: string): NewUpdate[] {
@@ -15,7 +38,7 @@ export function buildStartedUpdates(runId: string): NewUpdate[] {
 
 /** The run's n-th pause: one comment saying what Phil needs and where to answer. */
 export function needsYouUpdates(runId: string, n: number, reason: string, itemId: string): NewUpdate[] {
-  return [{ key: `run:${runId}:pause:${n}`, kind: "comment", body: `Phil is waiting on you: ${reason}\n\nAnswer in the factory: ${itemUrl(itemId)}` }];
+  return [{ key: `run:${runId}:pause:${n}`, kind: "comment", body: `Phil is waiting on you: ${ticketSafe(reason)}\n\nAnswer in the factory: ${itemUrl(itemId)}` }];
 }
 
 /** The PR opened: the building label goes, the mapped "PR opened" status (or its label) is set, and a comment. */
@@ -32,7 +55,7 @@ export function buildFailedUpdates(runId: string, outcome: string, itemId: strin
   const updates: NewUpdate[] = [];
   if (f.status === "previous") updates.push({ key: `run:${runId}:failed:status`, kind: "status", step: "previous" });
   if (f.label) updates.push({ key: `run:${runId}:failed:label`, kind: "add_label", label: PHIL_LABELS.failed });
-  if (f.comment) updates.push({ key: `run:${runId}:failed:comment`, kind: "comment", body: `Phil's build failed: ${outcome}\n\nDetails: ${itemUrl(itemId)}` });
+  if (f.comment) updates.push({ key: `run:${runId}:failed:comment`, kind: "comment", body: `Phil's build failed: ${ticketSafe(outcome)}\n\nDetails: ${itemUrl(itemId)}` });
   return updates;
 }
 
