@@ -71,6 +71,19 @@ export function retryUpdates(itemId: string, attempt: number): NewUpdate[] {
 }
 
 /**
+ * The ticket ended Phil's work (closed, or the phil label removed): the building and PR labels go, then the
+ * comment. Keyed by the webhook's delivery, so a redelivery adds nothing.
+ */
+export function ticketEndedUpdates(itemId: string, deliveryId: string, comment: string): NewUpdate[] {
+  const key = `event:${deliveryId}`;
+  return [
+    { key: `${key}:unlabel:${PHIL_LABELS.building}`, kind: "remove_label", label: PHIL_LABELS.building },
+    { key: `${key}:unlabel:${PHIL_LABELS.pr}`, kind: "remove_label", label: PHIL_LABELS.pr },
+    { key: `${key}:comment`, kind: "comment", body: comment },
+  ];
+}
+
+/**
  * Stop work: the chosen status (when one is to be written; delivered without compare-and-set), Phil's step
  * labels removed, the phil label removed too unless the item stays in Phil's queue, and the comment (a
  * user's reason is posted as written). `stopId` makes the keys: one per stop.

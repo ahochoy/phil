@@ -5,12 +5,16 @@
 //
 // Event handling, after routing, dedup, the loop guard, ignoring comments, edits and mentions from bots,
 // and ignoring untrusted actors (logged as `untrusted_mention`, or `untrusted_event` for edited,
-// labeled and reopened; an untrusted closed or unlabeled still drops):
+// labeled, reopened and moved; an untrusted closed, deleted or unlabeled still drops):
 //   labeled phil    new ticket → item at `checking`, `entered`, wake; dropped item → revive
 //   unlabeled phil  drop (Linear re-reads the labels first, since the removed label's name is inferred);
-//                   a building item's run is stopped first
-//   closed          drop, whatever the state, `ready` and `pr_open` included (the PR is left alone);
-//                   a building item's run is stopped first
+//                   an item Phil is working on (WORKING_STATES) is stopped (builds.stopWork) and the ticket
+//                   told why (onUnlabeled)
+//   closed          drop, whatever the state; one Phil is working on is stopped and the ticket told, after
+//                   a pr_open item's PR is looked at (onClosed: a merged PR is the merge, not a stop)
+//   deleted         as closed, with nothing said and the ticket's pending updates set aside (onDeleted)
+//   moved           building or pr_open: Stop work keeping the status, unless the move is Phil's own, a
+//                   bot's or an integration following the PR (onMoved)
 //   reopened        dropped item still labelled phil → revive
 //   commented/edited  on a triaging/checking/waiting item → wake; on a building item → a nudge for its
 //                   run, marked as from the ticket (readiness isn't run again)
@@ -75,7 +79,7 @@ import {
   upsertItem,
 } from "./db/repo";
 import { type SqlDb, d1Sql } from "./db/sql";
-import { enqueueTicketUpdates, nextDueAt } from "./db/ticket-updates";
+import { enqueueTicketUpdates, nextDueAt, supersedePending } from "./db/ticket-updates";
 import type { Env } from "./env";
 import {
   type ChatDeps,
@@ -93,7 +97,8 @@ import { type NotifyEvent, notifierFor, notify } from "./notify/notifier";
 import { type PrClient, githubPrClient } from "./run/github-pr";
 import { deliverDue } from "./ticket-sync/delivery";
 import { type TicketSyncSettings, resolveTicketSync } from "./ticket-sync/mapping";
-import { checkOpenPrs, prClosed } from "./ticket-sync/pr";
+import { ticketEndedUpdates } from "./ticket-sync/events";
+import { type ClosedCheck, checkOpenPrs, closedTicketPr, prClosed } from "./ticket-sync/pr";
 import { githubAdapter } from "./tickets/github";
 import { linearAccessToken, linearAdapter } from "./tickets/linear";
 import type { PrEvent, Ticket, TicketAdapter, TicketEvent, TicketStatus } from "./tickets/types";
@@ -115,6 +120,14 @@ const STORAGE_BATCH = 128;
 // The PR safety check: when it runs next (storage key), and how often while a Phil PR is open.
 const PR_CHECK_AT = "prCheckAt";
 const PR_CHECK_MS = 15 * 60_000;
+// A ticket closed while its item's PR was open, when GitHub couldn't be asked whether the PR merged:
+// `closedCheck:<itemId>`, settled by the next PR safety check.
+const CLOSED_CHECK = "closedCheck:";
+// What the ticket hears when it ends Phil's work.
+const ENDED_COMMENTS = {
+  closed: "Stopped because the ticket was closed.",
+  unlabeled: "Stopped because the phil label was removed.",
+} as const;
 
 /** The ticket adapter for a project's source. Linear fetches (or reuses) the app-actor token. */
 export async function adapterFor(env: Env, project: Project): Promise<TicketAdapter> {
@@ -463,18 +476,24 @@ export class ProjectAgent extends DurableObject<Env> {
         console.warn("ticket_sync.pr_check_skipped", { projectId, reason: "the project has no GitHub repo" });
         return;
       }
-      await checkOpenPrs(this.db, project, this.hooks.github ?? githubPrClient(this.env), now);
+      const storage = this.ctx.storage;
+      await checkOpenPrs(this.db, project, this.hooks.github ?? githubPrClient(this.env), now, {
+        list: async () => [...(await storage.list<ClosedCheck>({ prefix: CLOSED_CHECK })).values()],
+        stop: (item, check) => this.endWork(project, item, check.deliveryId, "closed"),
+        settled: (check) => storage.delete(`${CLOSED_CHECK}${check.itemId}`).then(() => undefined),
+      });
     } catch (err) {
       console.error("ticket_sync.pr_check_failed", { projectId, error: errorMessage(err) });
     }
   }
 
-  // When the PR safety check runs next: kept while the project has a PR not yet recorded merged or closed
-  // (set PR_CHECK_MS from now if it wasn't), cleared once none is left.
+  // When the PR safety check runs next: kept while the project has a PR not yet recorded merged or closed,
+  // or a closed ticket's check to settle (set PR_CHECK_MS from now if it wasn't), cleared once none is left.
   private async prCheckAt(projectId: string): Promise<number | null> {
     const storage = this.ctx.storage;
     const at = await storage.get<number>(PR_CHECK_AT);
-    if ((await openPrRuns(this.db, projectId)).length === 0) {
+    const closedChecks = (await storage.list({ prefix: CLOSED_CHECK, limit: 1 })).size;
+    if ((await openPrRuns(this.db, projectId)).length === 0 && closedChecks === 0) {
       if (at !== undefined) await storage.delete(PR_CHECK_AT);
       return null;
     }
@@ -648,15 +667,16 @@ export class ProjectAgent extends DurableObject<Env> {
     const fromText = event.kind === "commented" || event.kind === "edited" || event.kind === "mention";
     if (fromText && event.actor.isBot) return;
     // Untrusted people (anyone, on a public GitHub repo, incl. an issue's own author) can't make Phil
-    // work or spend: no wake, revive, new item or reply. Closing and unlabelling still drop the item,
-    // since that can only reduce spend.
+    // work or spend: no wake, revive, new item or reply. Closing, deleting and unlabelling still drop the
+    // item, since that can only reduce spend. Nor do they stop work by moving the ticket: on Linear that is
+    // an app or integration (Linear's GitHub integration moves tickets on PR events).
     if (!event.actor.trusted) {
       if (event.kind === "mention") {
         await appendEvent(db, item?.id ?? null, "untrusted_mention", { actorId: event.actor.id });
         return;
       }
       if (event.kind === "commented") return;
-      if (event.kind === "edited" || event.kind === "labeled" || event.kind === "reopened") {
+      if (event.kind === "edited" || event.kind === "labeled" || event.kind === "reopened" || event.kind === "moved") {
         await appendEvent(db, item?.id ?? null, "untrusted_event", { kind: event.kind, actorId: event.actor.id });
         return;
       }
@@ -671,10 +691,13 @@ export class ProjectAgent extends DurableObject<Env> {
         await this.onUnlabeled(project, item, event);
         break;
       case "closed":
-        if (item && item.state !== "dropped") {
-          if (item.state === "building") await builds.stopForTicket(this.builds(), item, "closed");
-          await this.drop(item, "closed");
-        }
+        await this.onClosed(project, item, event);
+        break;
+      case "deleted":
+        await this.onDeleted(project, item, event);
+        break;
+      case "moved":
+        await this.onMoved(project, item, event);
         break;
       case "reopened":
         await this.onReopened(project, item, paused);
@@ -726,8 +749,98 @@ export class ProjectAgent extends DurableObject<Env> {
       }
       if (hasPhilLabel(labels)) return;
     }
-    if (item.state === "building") await builds.stopForTicket(this.builds(), item, "unlabeled");
-    await this.drop(item, "unlabeled");
+    if (WORKING_STATES.has(item.state)) await this.endWork(project, item, event.deliveryId, "unlabeled");
+    else await this.drop(item, "unlabeled");
+  }
+
+  // Closed (Done, Canceled, or a GitHub close). An item Phil is working on is stopped and dropped, and the
+  // ticket told; any other item is dropped as before. A pr_open item's PR is looked at first, unless the
+  // ticket was cancelled (GitHub's close has no status and counts as completed): merged, it is the merge
+  // (prClosed), not a stop. GitHub unreachable: the item stays pr_open and the next safety check decides.
+  private async onClosed(project: Project, item: Item | null, event: TicketEvent): Promise<void> {
+    if (!item || item.state === "dropped") return;
+    if (!WORKING_STATES.has(item.state)) {
+      await this.drop(item, "closed");
+      return;
+    }
+    if (item.state === "pr_open" && event.status?.type !== "canceled") {
+      const github = this.hooks.github ?? githubPrClient(this.env);
+      let outcome: "merged" | "stop";
+      try {
+        outcome = await closedTicketPr(this.db, project, item, github, this.now());
+      } catch (err) {
+        await appendEvent(this.db, item.id, "pr_check_failed", { prNumber: (await latestRun(this.db, item.id))?.prNumber ?? null, error: errorMessage(err) });
+        await this.ctx.storage.put(`${CLOSED_CHECK}${item.id}`, { itemId: item.id, deliveryId: event.deliveryId } satisfies ClosedCheck);
+        await this.scheduleNext(project.id);
+        return;
+      }
+      if (outcome === "merged") {
+        await this.deliverUpdates(project.id);
+        await this.scheduleNext(project.id);
+        return;
+      }
+    }
+    await this.endWork(project, item, event.deliveryId, "closed");
+  }
+
+  // Deleted (Linear): as for a cancel, but nothing can be said on the ticket, and what was still waiting to
+  // go to it is set aside (superseded, so no failure and no email).
+  private async onDeleted(project: Project, item: Item | null, event: TicketEvent): Promise<void> {
+    if (!item) return;
+    await supersedePending(this.db, project.id, item.externalId);
+    if (item.state === "dropped") return;
+    if (WORKING_STATES.has(item.state)) await this.endWork(project, item, event.deliveryId, "deleted");
+    else await this.drop(item, "deleted");
+  }
+
+  // Moved to another open status (Linear; trusted people only, see onEvent) while building or pr_open:
+  // Stop work keeping that status, unless the move is Phil's own (the status it last wrote, or the step's
+  // mapped status), a bot's, a pr_open ticket moving between started states (an integration following the
+  // PR), or Phil can't read the team's statuses to tell. Those are recorded as `ticket_move_ignored`. Moves
+  // of items in other states are left alone.
+  private async onMoved(project: Project, item: Item | null, event: TicketEvent): Promise<void> {
+    if (!item || (item.state !== "building" && item.state !== "pr_open")) return;
+    const status = event.status;
+    const ignore = async (reason: string): Promise<void> => {
+      await appendEvent(this.db, item.id, "ticket_move_ignored", { statusId: status?.id ?? null, reason });
+    };
+    if (!status) return ignore("no_status");
+    if (status.id === item.lastWrittenStatus) return ignore("last_written");
+    if (event.actor.isBot) return ignore("bot");
+    if (item.state === "pr_open" && status.type === "started") return ignore("pr_open_started");
+    let mapped: string | null;
+    try {
+      const { settings } = resolveTicketSync(project, await this.ticketStatuses(project));
+      mapped = item.state === "building" ? settings.building : settings.prOpened;
+    } catch (err) {
+      console.error("ticket_sync.statuses_failed", { projectId: project.id, itemId: item.id, error: errorMessage(err) });
+      return ignore("statuses_unreadable");
+    }
+    if (status.id === mapped) return ignore("mapped");
+    await builds.stopWork(this.builds(), project.id, item.id, {
+      stopId: event.deliveryId,
+      comment: `Stopped because the ticket was moved to ${status.name}. Retry in the factory to restart.`,
+      statusId: status.id,
+      writeStatus: false,
+      keepInQueue: true,
+      by: "ticket",
+    });
+  }
+
+  // The ticket ended Phil's work on an item in WORKING_STATES: its run ends, the item is dropped, and the
+  // ticket loses Phil's step labels and hears why (a deleted ticket hears nothing). Keyed by the delivery.
+  private async endWork(project: Project, item: Item, deliveryId: string, reason: "closed" | "deleted" | "unlabeled"): Promise<void> {
+    const comment = reason === "deleted" ? null : ENDED_COMMENTS[reason];
+    const result = await builds.stopWork(this.builds(), project.id, item.id, {
+      stopId: deliveryId,
+      comment: comment ?? "",
+      statusId: null,
+      writeStatus: false,
+      keepInQueue: false,
+      by: "ticket",
+      ended: { reason, updates: comment === null ? [] : ticketEndedUpdates(item.id, deliveryId, comment) },
+    });
+    if (!result.ok) console.error("build.ticket_stop_refused", { itemId: item.id, reason, error: result.error });
   }
 
   // What a building item's run hears of a ticket comment (its text, cut short; nothing for an empty
@@ -1029,7 +1142,7 @@ export class ProjectAgent extends DurableObject<Env> {
 
   // A dropped item leaves the build queue too; revived, it queues again when it is next found ready. The
   // ticket's status from before Phil started is forgotten: a revived item's next build records it afresh.
-  private async drop(item: Item, reason: "closed" | "unlabeled"): Promise<void> {
+  private async drop(item: Item, reason: "closed" | "deleted" | "unlabeled"): Promise<void> {
     await setItem(this.db, item.id, { state: "dropped", pendingSince: null, buildQueuedAt: null, ticketStatusBefore: null });
     await appendEvent(this.db, item.id, "dropped", { reason });
   }

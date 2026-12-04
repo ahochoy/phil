@@ -52,7 +52,7 @@ import { refusalText } from "./budget/hold";
 import type { LedgerPort, Refusal } from "./budget/ledger";
 import { averageBuildCostUsd } from "./db/budget";
 import type { SqlDb } from "./db/sql";
-import { enqueueStatements } from "./db/ticket-updates";
+import { type NewUpdate, enqueueStatements } from "./db/ticket-updates";
 import { retryUpdates, stopUpdates } from "./ticket-sync/events";
 import type { Note } from "./judge/judge";
 import { describeError } from "./model/client";
@@ -457,8 +457,19 @@ export function raiseRunBudget(d: BuildDeps, projectId: string, itemId: string, 
  * Stop work: what the user asked for in the Stop dialog (`by: "user"`), or a ticket moved away while Phil
  * worked on it (`by: "ticket"`). `stopId` keys the ticket's updates: a random UUID for a user's stop, the
  * webhook's delivery ID for a ticket move. `statusId` is written to the ticket only when `writeStatus`.
+ * `ended`: the ticket was closed, deleted or lost the phil label (with keepInQueue false). The run is ended
+ * for that reason, `dropped` is recorded with it, and the ticket gets `updates` instead of stopUpdates
+ * (`comment` is then unused).
  */
-export type StopWork = { stopId: string; comment: string; statusId: string | null; writeStatus: boolean; keepInQueue: boolean; by: "user" | "ticket" };
+export type StopWork = {
+  stopId: string;
+  comment: string;
+  statusId: string | null;
+  writeStatus: boolean;
+  keepInQueue: boolean;
+  by: "user" | "ticket";
+  ended?: { reason: "closed" | "deleted" | "unlabeled"; updates: NewUpdate[] };
+};
 
 /**
  * Stops work on an item Phil is working on (WORKING_STATES): its live run, if any, is ended (failing closed
@@ -473,7 +484,9 @@ export async function stopWork(d: BuildDeps, projectId: string, itemId: string, 
   if (!item || item.projectId !== projectId) return refuse(404, "No such item");
   if (!WORKING_STATES.has(item.state)) return refuse(409, "Only an item Phil is working on can be stopped");
   const run = await latestRun(d.db, item.id);
-  if (run && LIVE_STATUSES.has(run.status)) await endRun(d, run, "user");
+  // A deleted ticket's run ends as for a closed one.
+  const reason: StopReason = !s.ended ? "user" : s.ended.reason === "unlabeled" ? "unlabeled" : "closed";
+  if (run && LIVE_STATUSES.has(run.status)) await endRun(d, run, reason);
   const state = s.keepInQueue ? "stopped" : "dropped";
   const sets = ["state = ?", "pending_since = NULL", "build_queued_at = NULL", "updated_at = ?"];
   const params: unknown[] = [state, Date.now()];
@@ -485,7 +498,8 @@ export async function stopWork(d: BuildDeps, projectId: string, itemId: string, 
   await d.db.batch([
     { sql: `UPDATE items SET ${sets.join(", ")} WHERE id = ?`, params: [...params, item.id] },
     eventStatement(item.id, "work_stopped", { by: s.by, statusId: s.statusId, keepInQueue: s.keepInQueue }),
-    ...enqueueStatements(item, stopUpdates(item.id, s.stopId, s), d.now()),
+    ...(s.ended ? [eventStatement(item.id, "dropped", { reason: s.ended.reason })] : []),
+    ...enqueueStatements(item, s.ended ? s.ended.updates : stopUpdates(item.id, s.stopId, s), d.now()),
   ]);
   await d.deliverTicketUpdates(projectId);
   return ok();
@@ -537,12 +551,6 @@ async function liveRun(d: BuildDeps, projectId: string, itemId: string): Promise
 }
 
 // ---------- The ticket, during a build ----------
-
-/** The ticket was closed or lost the phil label: the item's run stops, pushing nothing. */
-export async function stopForTicket(d: BuildDeps, item: Item, reason: "closed" | "unlabeled"): Promise<void> {
-  const run = await latestRun(d.db, item.id);
-  if (run && LIVE_STATUSES.has(run.status)) await endRun(d, run, reason);
-}
 
 /** What a ticket comment tells a building item's run: its text, cut short. None for an empty comment. */
 export function ticketCommentNudge(body: string | undefined): string | null {

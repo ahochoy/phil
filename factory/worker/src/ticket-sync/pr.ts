@@ -84,11 +84,47 @@ function itemStatements(
 }
 
 /**
- * The safety check: asks GitHub for each of the project's PRs not yet recorded merged or closed (whatever
- * its item's state) and records a close the webhook missed through prClosed. One PR's lookup failing is
- * logged and doesn't stop the others; it is asked again at the next check.
+ * A pr_open item's ticket was closed (not cancelled): GitHub is asked about the item's PR. Merged: recorded
+ * through prClosed ("merged"), and the work isn't stopped. Otherwise (or with no PR): "stop". Throws if
+ * GitHub can't be asked.
  */
-export async function checkOpenPrs(db: SqlDb, project: Project, github: PrClient, now: number): Promise<void> {
+export async function closedTicketPr(db: SqlDb, project: Project, item: Item, github: PrClient, now: number): Promise<"merged" | "stop"> {
+  const run = await latestRun(db, item.id);
+  if (run?.prNumber == null) return "stop";
+  const pr = await github.getPullRequest(project.repo, run.prNumber);
+  if (!pr.merged) return "stop";
+  await prClosed(db, project, { number: run.prNumber, url: run.prUrl ?? `https://github.com/${project.repo}/pull/${run.prNumber}`, merged: true }, now);
+  return "merged";
+}
+
+/**
+ * Closes that GitHub couldn't be asked about when the ticket closed (the ProjectAgent's storage
+ * `closedCheck:<itemId>`): `stop` stops and drops the item, `settled` forgets the check.
+ */
+export type ClosedCheck = { itemId: string; deliveryId: string };
+export type ClosedChecks = {
+  list(): Promise<ClosedCheck[]>;
+  stop(item: Item, check: ClosedCheck): Promise<void>;
+  settled(check: ClosedCheck): Promise<void>;
+};
+
+/**
+ * The safety check: first settles `closed` checks as closedTicketPr would have (one whose item is no longer
+ * pr_open, merged or stopped meanwhile, is only forgotten). Then asks GitHub for each of the project's PRs
+ * not yet recorded merged or closed (whatever its item's state) and records a close the webhook missed
+ * through prClosed. One lookup failing is logged and doesn't stop the others; it is asked again at the next
+ * check.
+ */
+export async function checkOpenPrs(db: SqlDb, project: Project, github: PrClient, now: number, closed?: ClosedChecks): Promise<void> {
+  for (const check of closed ? await closed.list() : []) {
+    try {
+      const item = await getItem(db, check.itemId);
+      if (item?.state === "pr_open" && (await closedTicketPr(db, project, item, github, now)) === "stop") await closed?.stop(item, check);
+      await closed?.settled(check);
+    } catch (err) {
+      console.error("ticket_sync.closed_check_failed", { projectId: project.id, itemId: check.itemId, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
   for (const run of await openPrRuns(db, project.id)) {
     const prNumber = run.prNumber as number;
     try {

@@ -528,8 +528,19 @@ describe("ProjectAgent", { timeout: 30_000 }, () => {
     expect(await t.item(ready.externalId)).toMatchObject({ state: "dropped", pendingSince: null });
     expect(await t.item(waiting.externalId)).toMatchObject({ state: "dropped", pendingSince: null });
     expect((await t.item(other.externalId))?.state).toBe("waiting");
-    expect((await listEvents(db, ready.id)).map((e) => [e.kind, e.detail])).toEqual([["dropped", { reason: "closed" }]]);
-    expect((await listEvents(db, waiting.id)).map((e) => [e.kind, e.detail])).toEqual([["dropped", { reason: "unlabeled" }]]);
+    // Work stopped by the ticket, then the comment saying why was posted.
+    const stopped = { by: "ticket", statusId: null, keepInQueue: false };
+    expect((await listEvents(db, ready.id)).map((e) => [e.kind, e.detail])).toEqual([
+      ["work_stopped", stopped],
+      ["dropped", { reason: "closed" }],
+      ["comment_posted", { commentId: expect.any(String) }],
+    ]);
+    expect((await listEvents(db, waiting.id)).map((e) => [e.kind, e.detail])).toEqual([
+      ["work_stopped", stopped],
+      ["dropped", { reason: "unlabeled" }],
+      ["comment_posted", { commentId: expect.any(String) }],
+    ]);
+    expect(t.adapter.posted.map((p) => p.body)).toEqual(["Stopped because the ticket was closed.", "Stopped because the phil label was removed."]);
   });
 
   test("Linear unlabeled while phil is still on the ticket keeps the item", async () => {
@@ -1241,7 +1252,7 @@ describe("ProjectAgent: the build slot", { timeout: 30_000 }, () => {
 
     expect(t.runs.of("stop")).toEqual([{ runId: runA.id, call: "stop", args: ["closed"] }]);
     expect(await t.item(a.externalId)).toMatchObject({ state: "dropped", buildQueuedAt: null });
-    expect((await listEvents(db, a.id)).at(-1)).toMatchObject({ kind: "dropped", detail: { reason: "closed" } });
+    expect((await listEvents(db, a.id)).find((e) => e.kind === "dropped")).toMatchObject({ detail: { reason: "closed" } });
     expect(await t.runsOf(b.id)).toEqual([]);
 
     // The stopped run finishes up and frees the slot.
@@ -2505,6 +2516,274 @@ describe("ProjectAgent: ticket updates", { timeout: 30_000 }, () => {
 
     t.tickets.failNext("getStatus");
     expect(await t.stub.ticketStatusOptions(pid, fresh.id)).toEqual({ error: "Phil couldn't read this ticket's statuses. Try again." });
+  });
+
+  // ---------- Changes on the ticket while Phil works ----------
+
+  const STATUS = Object.fromEntries(LINEAR_STATUSES.map((s) => [s.id, s]));
+  const CLOSED_COMMENT = "Stopped because the ticket was closed.";
+  // A Linear move of the item's ticket to a status of LINEAR_STATUSES.
+  const moveTo = (t: Awaited<ReturnType<typeof prSetup>>, item: Item, statusId: string, extra: Partial<TicketEvent> = {}) =>
+    t.event("moved", item.externalId, { status: STATUS[statusId], ...extra });
+  const closeTo = (t: Awaited<ReturnType<typeof prSetup>>, item: Item, statusId: string | null) =>
+    t.event("closed", item.externalId, statusId ? { status: STATUS[statusId] } : {});
+  // What a closed, deleted or unlabelled ticket hears: Phil's step labels go, then the comment.
+  const endedRows = (item: Item, deliveryId: string, comment: string) => [
+    [`event:${deliveryId}:unlabel:phil-building`, "remove_label", { label: "phil-building" }, "delivered"],
+    [`event:${deliveryId}:unlabel:phil-pr`, "remove_label", { label: "phil-pr" }, "delivered"],
+    [`event:${deliveryId}:comment`, "comment", { body: comment }, "delivered"],
+  ];
+  const ignoredMoves = async (itemId: string) =>
+    (await listEvents(db, itemId)).filter((e) => e.kind === "ticket_move_ignored").map((e) => e.detail);
+
+  test("closing a building ticket stops, drops and comments Stopped because the ticket was closed.", async () => {
+    const t = await prSetup();
+    const item = await buildingItem(t);
+    const e = closeTo(t, item, "s-done");
+
+    await t.send(e);
+
+    expect(t.runs.of("stop").map((c) => c.args)).toEqual([["closed"]]);
+    expect(await getItem(db, item.id)).toMatchObject({ state: "dropped", buildQueuedAt: null, pendingSince: null });
+    expect((await listEvents(db, item.id)).filter((x) => x.kind === "work_stopped" || x.kind === "dropped").map((x) => [x.kind, x.detail])).toEqual([
+      ["work_stopped", { by: "ticket", statusId: null, keepInQueue: false }],
+      ["dropped", { reason: "closed" }],
+    ]);
+    expect(await stopRows(item.id)).toEqual(endedRows(item, e.deliveryId, CLOSED_COMMENT));
+    expect(ticketOf(t, item).labels).toEqual(["phil"]);
+    expect(t.bodies(item)).toEqual([CLOSED_COMMENT]);
+    expect(t.tickets.statusSets).toEqual([]);
+
+    // A redelivery changes nothing.
+    await t.send(e);
+    expect(t.bodies(item)).toEqual([CLOSED_COMMENT]);
+  });
+
+  test("a deleted ticket stops and drops with nothing enqueued, and its pending updates are set aside without an email", async () => {
+    const t = await prSetup();
+    const sent: unknown[] = [];
+    await runInDurableObject(t.stub, (agent: ProjectAgent) => {
+      agent.hooks = { ...agent.hooks, notify: async (n) => sent.push(n) };
+    });
+    const item = await buildingItem(t);
+    // An update still waiting for its turn.
+    await enqueueTicketUpdates(db, item, [{ key: `later-${item.id}`, kind: "comment", body: "Started building." }], t.clock.t + 60 * MINUTE);
+
+    await t.send(t.event("deleted", item.externalId));
+
+    expect(t.runs.of("stop").map((c) => c.args)).toEqual([["closed"]]);
+    expect(await getItem(db, item.id)).toMatchObject({ state: "dropped", buildQueuedAt: null });
+    expect((await listEvents(db, item.id)).find((x) => x.kind === "dropped")?.detail).toEqual({ reason: "deleted" });
+    expect(await stopRows(item.id)).toEqual([[`later-${item.id}`, "comment", { body: "Started building." }, "superseded"]]);
+    t.advance(24 * 60 * MINUTE);
+    await t.alarm();
+    expect(t.bodies(item)).toEqual([]);
+    expect(sent).toEqual([]);
+  });
+
+  test("removing phil stops, drops and comments", async () => {
+    const t = await prSetup();
+    const item = await buildingItem(t);
+    ticketOf(t, item).labels = ["phil-building"];
+    const e = t.event("unlabeled", item.externalId, { label: "phil" });
+
+    await t.send(e);
+
+    expect(t.runs.of("stop").map((c) => c.args)).toEqual([["unlabeled"]]);
+    expect(await getItem(db, item.id)).toMatchObject({ state: "dropped" });
+    expect((await listEvents(db, item.id)).find((x) => x.kind === "dropped")?.detail).toEqual({ reason: "unlabeled" });
+    expect(await stopRows(item.id)).toEqual(endedRows(item, e.deliveryId, "Stopped because the phil label was removed."));
+    expect(ticketOf(t, item).labels).toEqual([]);
+    expect(t.bodies(item)).toEqual(["Stopped because the phil label was removed."]);
+  });
+
+  test("a Stop that removes phil, echoed back as an unlabel webhook, posts one comment", async () => {
+    const t = await prSetup();
+    const item = await buildingItem(t);
+    expect(await t.stub.stopWork(t.project.id, item.id, { reason: "Not this one", statusId: null, keepInQueue: false })).toEqual({ ok: true });
+    expect(ticketOf(t, item).labels).toEqual([]);
+
+    // The echo of Phil's own label removal, as Phil and as an integration acting for it.
+    await t.send(t.event("unlabeled", item.externalId, { label: "phil", actor: { id: "phil-app", isBot: true, isPhil: true, trusted: false } }));
+    await t.send(t.event("unlabeled", item.externalId, { label: "phil", actor: { id: "integration", isBot: true, isPhil: false, trusted: false } }));
+    await t.send(t.event("unlabeled", item.externalId, { label: "phil" }));
+
+    expect(t.bodies(item)).toEqual(["Not this one"]);
+    expect(t.runs.of("stop")).toHaveLength(1);
+    expect(await getItem(db, item.id)).toMatchObject({ state: "dropped" });
+  });
+
+  test("moving a building ticket back to Todo stops the build, keeps phil and the item retryable, and comments the status", async () => {
+    const t = await prSetup();
+    const item = await buildingItem(t);
+    const comment = "Stopped because the ticket was moved to Todo. Retry in the factory to restart.";
+
+    await t.send(moveTo(t, item, "s-todo"));
+
+    expect(t.runs.of("stop").map((c) => c.args)).toEqual([["user"]]);
+    expect(await getItem(db, item.id)).toMatchObject({ state: "stopped", lastWrittenStatus: "s-todo", buildQueuedAt: null });
+    expect((await listEvents(db, item.id)).find((x) => x.kind === "work_stopped")?.detail).toEqual({ by: "ticket", statusId: "s-todo", keepInQueue: true });
+    expect(await stopRows(item.id)).toEqual([
+      [`item:${item.id}:stop:*:unlabel:phil-building`, "remove_label", { label: "phil-building" }, "delivered"],
+      [`item:${item.id}:stop:*:unlabel:phil-pr`, "remove_label", { label: "phil-pr" }, "delivered"],
+      [`item:${item.id}:stop:*:unlabel:phil-failed`, "remove_label", { label: "phil-failed" }, "delivered"],
+      [`item:${item.id}:stop:*:comment`, "comment", { body: comment }, "delivered"],
+    ]);
+    expect(ticketOf(t, item).labels).toEqual(["phil"]);
+    expect(t.tickets.statusSets).toEqual([]);
+    expect(t.bodies(item)).toEqual([comment]);
+
+    expect(await t.stub.retryBuild(t.project.id, item.id, null)).toEqual({ ok: true });
+    expect((await t.runsOf(item.id)).map((r) => [r.attempt, r.status])).toEqual([
+      [1, "stopped"],
+      [2, "running"],
+    ]);
+  });
+
+  test("a move made by an integration while building is ignored", async () => {
+    const t = await prSetup();
+    const item = await buildingItem(t);
+
+    // An integration (Linear's GitHub integration, say): not a trusted person, and a bot.
+    await t.send(moveTo(t, item, "s-todo", { actor: { id: "integration", isBot: true, isPhil: false, trusted: false } }));
+    await t.send(moveTo(t, item, "s-backlog", { actor: { id: "integration", isBot: true, isPhil: false, trusted: true } }));
+
+    expect(t.runs.of("stop")).toEqual([]);
+    expect(await getItem(db, item.id)).toMatchObject({ state: "building" });
+    expect(await t.kinds(item.id)).toContain("untrusted_event");
+    expect(await ignoredMoves(item.id)).toEqual([{ statusId: "s-backlog", reason: "bot" }]);
+    expect(await stopRows(item.id)).toEqual([]);
+    expect(t.bodies(item)).toEqual([]);
+  });
+
+  test("a move to the status Phil last wrote, or to the step's mapped status, is ignored", async () => {
+    const t = await prSetup();
+    const item = await buildingItem(t);
+    await setItem(db, item.id, { lastWrittenStatus: "s-rev" });
+
+    // The team's statuses can't be read: Phil can't tell, so it leaves the build alone.
+    t.tickets.failNext("listStatuses");
+    await t.send(moveTo(t, item, "s-backlog"));
+    // Phil's own write, echoed back.
+    await t.send(moveTo(t, item, "s-prog", { actor: { id: "phil-app", isBot: true, isPhil: true, trusted: false } }));
+    await t.send(moveTo(t, item, "s-rev"));
+    // The default mapping's "starts building" status.
+    await t.send(moveTo(t, item, "s-prog"));
+
+    expect(t.runs.of("stop")).toEqual([]);
+    expect(await getItem(db, item.id)).toMatchObject({ state: "building" });
+    expect(await ignoredMoves(item.id)).toEqual([
+      { statusId: "s-backlog", reason: "statuses_unreadable" },
+      { statusId: "s-rev", reason: "last_written" },
+      { statusId: "s-prog", reason: "mapped" },
+    ]);
+    expect(t.bodies(item)).toEqual([]);
+  });
+
+  test("a pr_open ticket moved to another started state is ignored", async () => {
+    const t = await prSetup();
+    const { item, run } = await t.withPr("pr_open", 81);
+
+    await t.send(moveTo(t, item, "s-prog"));
+    await t.send(moveTo(t, item, "s-rev"));
+    expect(await getItem(db, item.id)).toMatchObject({ state: "pr_open" });
+    expect(await ignoredMoves(item.id)).toEqual([
+      { statusId: "s-prog", reason: "pr_open_started" },
+      { statusId: "s-rev", reason: "pr_open_started" },
+    ]);
+    expect(t.bodies(item)).toEqual([]);
+
+    // Back to the backlog is Andrew stopping the work: the PR is left alone.
+    await t.send(moveTo(t, item, "s-backlog"));
+    expect(await getItem(db, item.id)).toMatchObject({ state: "stopped", lastWrittenStatus: "s-backlog" });
+    expect(await getRun(db, run.id)).toMatchObject({ status: "pr_open", prState: "open" });
+    expect(t.bodies(item)).toEqual(["Stopped because the ticket was moved to Backlog. Retry in the factory to restart."]);
+    expect(t.looked).toEqual([]);
+  });
+
+  test("a pr_open ticket moved to Done with its PR merged goes through the merge, not a stop", async () => {
+    const t = await prSetup();
+    const { item, run, url } = await t.withPr("pr_open", 82);
+    t.prs.set(82, { state: "closed", merged: true });
+
+    await t.send(closeTo(t, item, "s-done"));
+
+    expect(t.looked).toEqual([82]);
+    expect(await getItem(db, item.id)).toMatchObject({ state: "merged" });
+    expect(await getRun(db, run.id)).toMatchObject({ prState: "merged" });
+    expect(await t.kinds(item.id)).not.toContain("work_stopped");
+    expect(t.bodies(item)).toEqual([`PR merged: ${url}`]);
+  });
+
+  test("a pr_open ticket moved to Done with its PR open is stopped and dropped", async () => {
+    const t = await prSetup();
+    const done = await t.withPr("pr_open", 83);
+    // GitHub's close carries no status: it counts as completed.
+    const closed = await t.withPr("pr_open", 86);
+    const e = closeTo(t, done.item, "s-done");
+
+    await t.send(e);
+    await t.send(closeTo(t, closed.item, null));
+
+    expect(t.looked).toEqual([83, 86]);
+    expect(t.runs.calls).toEqual([]);
+    expect(await getItem(db, done.item.id)).toMatchObject({ state: "dropped" });
+    expect(await getItem(db, closed.item.id)).toMatchObject({ state: "dropped" });
+    expect(await getRun(db, done.run.id)).toMatchObject({ status: "pr_open", prState: "open" });
+    expect(await stopRows(done.item.id)).toEqual(endedRows(done.item, e.deliveryId, CLOSED_COMMENT));
+    expect(t.bodies(closed.item)).toEqual([CLOSED_COMMENT]);
+  });
+
+  test("a pr_open ticket moved to Canceled is dropped without asking GitHub", async () => {
+    const t = await prSetup();
+    const { item } = await t.withPr("pr_open", 84);
+
+    await t.send(closeTo(t, item, "s-cancel"));
+
+    expect(t.looked).toEqual([]);
+    expect(await getItem(db, item.id)).toMatchObject({ state: "dropped" });
+    expect(t.bodies(item)).toEqual([CLOSED_COMMENT]);
+  });
+
+  test("GitHub unreachable on a Done move is settled by the next safety check", async () => {
+    const t = await prSetup();
+    const { item } = await t.withPr("pr_open", 85);
+    t.prs.delete(85);
+
+    await t.send(closeTo(t, item, "s-done"));
+
+    expect(await getItem(db, item.id)).toMatchObject({ state: "pr_open" });
+    expect((await listEvents(db, item.id)).find((x) => x.kind === "pr_check_failed")?.detail).toMatchObject({ prNumber: 85 });
+    expect(t.bodies(item)).toEqual([]);
+    expect(await t.alarmAt()).toBe(t.clock.t + 15 * MINUTE);
+
+    // Reachable again, the PR still open: the close stands, as if GitHub had answered at once.
+    t.prs.set(85, { state: "open", merged: false });
+    t.advance(15 * MINUTE);
+    await t.alarm();
+    expect(await getItem(db, item.id)).toMatchObject({ state: "dropped" });
+    expect(t.bodies(item)).toEqual([CLOSED_COMMENT]);
+
+    // Settled once: the next check only looks at the PR.
+    t.advance(15 * MINUTE);
+    await t.alarm();
+    expect(t.bodies(item)).toEqual([CLOSED_COMMENT]);
+    expect(await t.kinds(item.id)).toEqual(expect.not.arrayContaining(["ticket_move_ignored"]));
+  });
+
+  test("moves of a triaging item are ignored; closing it still drops it with a comment", async () => {
+    const t = await prSetup();
+    const item = await t.syncItem();
+    await setItem(db, item.id, { state: "checking", pendingSince: t.clock.t });
+
+    await t.send(moveTo(t, item, "s-backlog"));
+    expect(await getItem(db, item.id)).toMatchObject({ state: "checking" });
+    expect(await stopRows(item.id)).toEqual([]);
+
+    await t.send(closeTo(t, item, "s-cancel"));
+    expect(t.runs.calls).toEqual([]);
+    expect(await getItem(db, item.id)).toMatchObject({ state: "dropped", pendingSince: null });
+    expect(t.bodies(item)).toEqual([CLOSED_COMMENT]);
   });
 });
 
