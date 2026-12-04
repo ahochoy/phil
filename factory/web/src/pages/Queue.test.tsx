@@ -4,6 +4,28 @@ import { item, renderRoute, runSummary, stubFetch } from "../test/utils";
 import { Queue } from "./Queue";
 
 describe("Queue", () => {
+  it("a budget_wait item shows the waiting reason in the queue, and a factory_budget pause its paused reason", async () => {
+    const waiting = "Waiting for budget: this week's $5.00 limit is nearly used (resets Monday).";
+    const paused = "Paused: this week's budget ($5.00) is reached. It resets Monday 00:00, or raise the limit in Settings.";
+    stubFetch({
+      "GET /api/projects/p1/items": {
+        body: {
+          items: [
+            { ...item({ id: "i1", title: "Waits", state: "ready" }), run: null, budgetReason: waiting },
+            { ...item({ id: "i2", title: "Paused build", state: "building" }), run: runSummary({ status: "needs_you", needsYou: true }), budgetReason: paused },
+            { ...item({ id: "i3", title: "Free", state: "ready" }), run: null, budgetReason: null },
+          ],
+        },
+      },
+    });
+    renderRoute(<Queue projectId="p1" />, "/");
+
+    expect(within((await screen.findByText("Waits")).closest("tr")!).getByText(waiting)).toBeInTheDocument();
+    expect(within(screen.getByText("Paused build").closest("tr")!).getByText(paused)).toBeInTheDocument();
+    const free = screen.getByText("Free").closest("tr")!;
+    expect(within(free).queryByText(/budget/i)).not.toBeInTheDocument();
+  });
+
   it("shows each item's ticket key link, state, path, open questions when waiting, and cost", async () => {
     stubFetch({
       "GET /api/projects/p1/items": {

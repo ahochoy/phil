@@ -3,7 +3,7 @@ import { render } from "@testing-library/react";
 import type { ReactElement } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { vi } from "vitest";
-import type { Item, ModelCall, Project, Run, RunEvent, RunSummary } from "../api";
+import type { Item, ModelCall, Project, Run, RunEvent, RunSummary, SpendResponse } from "../api";
 
 export function renderRoute(element: ReactElement, path: string, url = path) {
   return render(
@@ -134,6 +134,35 @@ export function call(over: Partial<ModelCall>): ModelCall {
     at: 1,
     ...over,
   };
+}
+
+const WEEK_START = Date.parse("2026-11-30T00:00:00Z");
+/** A GET /api/spend answer: this week $3.42 of $5, this month $9.10 of $25, nothing reached. */
+export function spendResponse(over: Partial<SpendResponse> = {}): SpendResponse {
+  return {
+    status: {
+      timezone: "UTC",
+      reached: null,
+      week: { spentUsd: 3.42, limitUsd: 5, holdsUsd: 0, start: WEEK_START, resetsAt: Date.parse("2026-12-07T00:00:00Z"), reached: false },
+      month: { spentUsd: 9.1, limitUsd: 25, holdsUsd: 0, start: Date.parse("2026-12-01T00:00:00Z"), resetsAt: Date.parse("2027-01-01T00:00:00Z"), reached: false },
+    },
+    month: {
+      byProject: [{ projectId: "p1", name: "householder-app", costUsd: 8.7, bySteps: { build: 6.1, triage: 0.4, converse: 2.2 } }],
+      byStepModel: [
+        { step: "review_strong", model: "model-x", costUsd: 4.1 },
+        { step: "build", model: "model-x", costUsd: 2.9 },
+      ],
+    },
+    week: { byProject: [], byStepModel: [] },
+    ...over,
+  };
+}
+
+/** The same, with the weekly limit reached. */
+export function reachedSpend(): SpendResponse {
+  const base = spendResponse();
+  const reached = { limit: "week" as const, spentUsd: 5, limitUsd: 5, resetsAt: Date.parse("2026-12-07T00:00:00Z"), timezone: "UTC" };
+  return { ...base, status: { ...base.status, reached, week: { ...base.status.week, spentUsd: 5, reached: true } } };
 }
 
 /** A WebSocket stand-in. Tests drive it with open(), receive() and drop(). */

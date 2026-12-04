@@ -231,6 +231,54 @@ describe("ItemDetail", () => {
     expect(JSON.parse(String(post[1]?.body))).toEqual({ usd: 8 });
   });
 
+  it("a factory_budget pause shows the reason and Stop, with no raise or answer box", async () => {
+    const user = userEvent.setup();
+    const paused = "Paused: this week's budget ($5.00) is reached. It resets Monday 00:00, or raise the limit in Settings.";
+    const fetchMock = stubFetch({
+      "GET /api/items/i1": { body: detail({ run: run({ status: "needs_you", question: paused, questionKind: "factory_budget" }) }) },
+      "POST /api/items/i1/stop": { body: { ok: true } },
+    });
+    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+
+    expect(await screen.findByText(paused)).toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: "Your answer" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: "New budget (USD)" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Raise budget" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Answer" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Waiting for you/)).not.toBeInTheDocument();
+
+    // One Stop, and it works.
+    await user.click(screen.getByRole("button", { name: "Stop" }));
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(true));
+    expect(String(fetchMock.mock.calls.find(([, init]) => init?.method === "POST")![0])).toBe("/api/items/i1/stop");
+  });
+
+  it("a budget_wait item shows the waiting reason on the item, only while it is the latest event and the item hasn't started", async () => {
+    const text = "Waiting for budget: this week's $5.00 limit is nearly used (resets Monday).";
+    const wait = { id: "e2", itemId: "i1", at: 2, kind: "budget_wait", detail: { limit: "week", text } };
+    const earlier = { id: "e1", itemId: "i1", at: 1, kind: "ready", detail: {} };
+    const later = { id: "e3", itemId: "i1", at: 3, kind: "build_started", detail: {} };
+
+    stubFetch({ "GET /api/items/i1": { body: detail({ item: item({ state: "ready", buildQueuedAt: 5 }), run: null, events: [earlier, wait] }) } });
+    const first = renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    expect(await screen.findByText(text)).toBeInTheDocument();
+    first.unmount();
+
+    // Something happened after the wait.
+    stubFetch({ "GET /api/items/i1": { body: detail({ item: item({ state: "ready", buildQueuedAt: 5 }), run: null, events: [wait, later] }) } });
+    const second = renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    await screen.findByText("Add dark mode");
+    expect(screen.queryByText(text)).not.toBeInTheDocument();
+    second.unmount();
+
+    // A build that started since (no event says so) isn't waiting any more.
+    stubFetch({ "GET /api/items/i1": { body: detail({ item: item({ state: "building" }), run: run({ status: "running" }), events: [wait] }) } });
+    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    await screen.findByText("Add dark mode");
+    expect(screen.queryByText(text)).not.toBeInTheDocument();
+  });
+
   it("stuck shows banner", async () => {
     useClock();
     stubFetch({

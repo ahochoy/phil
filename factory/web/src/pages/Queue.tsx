@@ -97,6 +97,11 @@ export function Queue({ projectId }: { projectId: string }) {
                     )}
                   </Group>
                   {item.run && <RunLine run={item.run} now={now} />}
+                  {item.budgetReason && (
+                    <Text size="xs" c="dimmed">
+                      {item.budgetReason}
+                    </Text>
+                  )}
                 </Table.Td>
                 <Table.Td>{formatPath(item.path)}</Table.Td>
                 <Table.Td>

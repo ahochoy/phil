@@ -539,12 +539,27 @@ export function summarizeRun(run: Run, now: number): RunSummary {
   };
 }
 
-/** A project's items, each with whether it needs attention and its latest run (null if never built). */
+const WAITS_TO_START: ReadonlySet<ItemState> = new Set(["ready", "checking", "waiting"]);
+
+/**
+ * Why the factory budget is holding an item, for the queue: the text of the run's `factory_budget` pause, or
+ * of the item's latest `budget_wait` event while that is still its latest event and the item hasn't started
+ * (no event is appended when a build later starts, so a stale wait must not show on a building item).
+ */
+export function budgetReasonFrom(item: Pick<Item, "state">, run: Run | undefined, latest: { kind: string; detail_json: string } | undefined): string | null {
+  if (run?.status === "needs_you" && run.questionKind === "factory_budget") return run.question;
+  if (latest?.kind !== "budget_wait") return null;
+  if (!WAITS_TO_START.has(item.state) && run?.status !== "queued") return null;
+  const text = (JSON.parse(latest.detail_json) as { text?: unknown }).text;
+  return typeof text === "string" ? text : null;
+}
+
+/** A project's items, each with whether it needs attention, why the factory budget holds it, and its latest run (null if never built). */
 export async function listItemsWithAttention(
   db: SqlDb,
   projectId: string,
   now: number = Date.now(),
-): Promise<Array<Item & { needsAttention: NeedsAttention; run: RunSummary | null }>> {
+): Promise<Array<Item & { needsAttention: NeedsAttention; budgetReason: string | null; run: RunSummary | null }>> {
   const items = await listItems(db, projectId);
   const runRows = await db.all<RunRow>(
     "SELECT * FROM runs r WHERE r.project_id = ? AND r.attempt = (SELECT MAX(attempt) FROM runs WHERE item_id = r.item_id)",
@@ -558,9 +573,20 @@ export async function listItemsWithAttention(
   );
   const kinds = new Map<string, string[]>();
   for (const row of rows) kinds.set(row.item_id, [...(kinds.get(row.item_id) ?? []), row.kind]);
+  const latestRows = await db.all<{ item_id: string; kind: string; detail_json: string }>(
+    `SELECT e.item_id, e.kind, e.detail_json FROM item_events e JOIN items i ON i.id = e.item_id
+     WHERE i.project_id = ? AND e.rowid = (SELECT rowid FROM item_events WHERE item_id = e.item_id ORDER BY at DESC, rowid DESC LIMIT 1)`,
+    [projectId],
+  );
+  const latestEvents = new Map(latestRows.map((row) => [row.item_id, row]));
   return items.map((item) => {
     const run = latestRuns.get(item.id);
-    return { ...item, needsAttention: attentionFrom(item, kinds.get(item.id) ?? []), run: run ? summarizeRun(run, now) : null };
+    return {
+      ...item,
+      needsAttention: attentionFrom(item, kinds.get(item.id) ?? []),
+      budgetReason: budgetReasonFrom(item, run, latestEvents.get(item.id)),
+      run: run ? summarizeRun(run, now) : null,
+    };
   });
 }
 

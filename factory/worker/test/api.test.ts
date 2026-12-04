@@ -292,7 +292,7 @@ describe("items and chats", () => {
     const res = await api(`/api/projects/${project.id}/items`);
     expect(res.status).toBe(200);
     const body = (await res.json()) as { items: { updatedAt: number }[] };
-    expect(body).toEqual({ items: [{ ...item, needsAttention: null, run: null }] });
+    expect(body).toEqual({ items: [{ ...item, needsAttention: null, budgetReason: null, run: null }] });
     // Last activity for the queue page.
     expect(body.items[0].updatedAt).toEqual(expect.any(Number));
     expect(body.items[0].updatedAt).toBeGreaterThan(0);
@@ -313,6 +313,52 @@ describe("items and chats", () => {
     expect(body.events.map((e) => e.kind)).toEqual(["entered"]);
     expect(body.modelCalls).toMatchObject([{ step: "triage", model: "m", inputTokens: 10, costUsd: 0.001 }]);
     expect((await api(`/api/items/${MISSING}`)).status).toBe(404);
+  });
+
+  test("items carry budgetReason: a budget pause, or a budget wait that is still the latest event and the item hasn't started", async () => {
+    const project = await seedProject();
+    const WAIT = "Waiting for budget: this week's $5.00 limit is nearly used (resets Monday).";
+    const make = async (n: number, state: Item["state"]) => {
+      const { item } = await upsertItem(db, project.id, { kind: "github", externalId: String(n), externalKey: `#${n}`, externalUrl: `https://github.com/acme/shop/issues/${n}`, title: `T${n}` });
+      await setItem(db, item.id, { state });
+      return item;
+    };
+    const wait = (id: string) => appendEvent(db, id, "budget_wait", { limit: "week", limitUsd: 5, spentUsd: 4.9, resetsAt: 1, timezone: "UTC", text: WAIT });
+
+    const waiting = await make(1, "ready");
+    await wait(waiting.id);
+    // Something happened after the wait: it is no longer the reason.
+    const moved = await make(2, "ready");
+    await wait(moved.id);
+    await appendEvent(db, moved.id, "ready", {});
+    // The build started after the wait (no event is appended for that): the text would be stale.
+    const building = await make(3, "building");
+    await wait(building.id);
+    await updateRun(db, (await createRun(db, building, { attempt: 1, budgetUsd: 5, branch: "phil/t3" })).id, { status: "running" });
+    // A queued run still waits to start.
+    const queued = await make(4, "building");
+    await wait(queued.id);
+    await createRun(db, queued, { attempt: 1, budgetUsd: 5, branch: "phil/t4" });
+    // A run the factory budget paused shows its question.
+    const paused = await make(5, "building");
+    const pausedRun = await createRun(db, paused, { attempt: 1, budgetUsd: 5, branch: "phil/t5" });
+    await updateRun(db, pausedRun.id, { status: "needs_you", question: "Paused: this week's budget ($5.00) is reached.", questionKind: "factory_budget" });
+    // An ordinary question is not a budget reason.
+    const asking = await make(6, "building");
+    const askingRun = await createRun(db, asking, { attempt: 1, budgetUsd: 5, branch: "phil/t6" });
+    await updateRun(db, askingRun.id, { status: "needs_you", question: "Which one?", questionKind: "ask" });
+
+    const list = (await (await api(`/api/projects/${project.id}/items`)).json()) as { items: { id: string; budgetReason: unknown }[] };
+    expect(new Map(list.items.map((i) => [i.id, i.budgetReason]))).toEqual(
+      new Map<string, unknown>([
+        [waiting.id, WAIT],
+        [moved.id, null],
+        [building.id, null],
+        [queued.id, WAIT],
+        [paused.id, "Paused: this week's budget ($5.00) is reached."],
+        [asking.id, null],
+      ]),
+    );
   });
 
   test("items say whether they need attention: check_failed, parked, or null", async () => {

@@ -69,7 +69,8 @@ export type Run = {
   budgetUsd: number;
   spentUsd: number;
   question: string | null;
-  questionKind: "ask" | "budget" | null;
+  /** "budget" is this run's own limit; "factory_budget" is the factory-wide one (the run's question holds the paused text). */
+  questionKind: "ask" | "budget" | "factory_budget" | null;
   nudges: string[];
   startedAt: number | null;
   endedAt: number | null;
@@ -94,7 +95,11 @@ export type RunSummary = {
   needsYou: boolean;
 };
 /** An item in the queue: its latest run, or null if it was never built. */
-export type QueueItem = Item & { run: RunSummary | null };
+export type QueueItem = Item & {
+  run: RunSummary | null;
+  /** Why the factory budget holds the item (paused, or still waiting to start), from the worker; null otherwise. */
+  budgetReason?: string | null;
+};
 /** An earlier attempt, as the item detail lists it. */
 export type PastRun = Pick<Run, "id" | "attempt" | "status" | "outcome" | "spentUsd" | "startedAt" | "endedAt">;
 export type ItemDetailResponse = {
@@ -124,6 +129,31 @@ export type ModelCall = {
   at: number;
 };
 export type Chat = { id: string; projectId: string; title: string; itemId: string | null; state: string; createdAt: number };
+
+/** The factory budget and email alerts (worker/src/db/budget.ts, budget/ledger.ts). */
+export type BudgetSettings = { weekLimitUsd: number; monthLimitUsd: number; thresholds: number[]; timezone: string };
+export type NotifyEventKind = "budget_threshold" | "budget_reached" | "needs_you" | "pr_opened" | "build_failed";
+export const NOTIFY_EVENT_KINDS: NotifyEventKind[] = ["budget_threshold", "budget_reached", "needs_you", "pr_opened", "build_failed"];
+export type NotificationSettings = { enabled: boolean; email: string; events: Record<NotifyEventKind, boolean> };
+export type NotificationLog = {
+  id: string;
+  key: string;
+  kind: string;
+  subject: string;
+  status: "pending" | "sent" | "failed";
+  attempts: number;
+  error: string | null;
+  createdAt: number;
+  sentAt: number | null;
+};
+export type Refusal = { limit: "week" | "month"; spentUsd: number; limitUsd: number; resetsAt: number; timezone: string };
+export type LimitStatus = { spentUsd: number; limitUsd: number; holdsUsd: number; start: number; resetsAt: number; reached: boolean };
+export type LedgerStatus = { week: LimitStatus; month: LimitStatus; timezone: string; reached: Refusal | null };
+export type SpendBreakdown = {
+  byProject: { projectId: string | null; name: string | null; costUsd: number; bySteps: Record<string, number> }[];
+  byStepModel: { step: string; model: string; costUsd: number }[];
+};
+export type SpendResponse = { status: LedgerStatus; month: SpendBreakdown; week: SpendBreakdown };
 
 export class ApiError extends Error {
   constructor(
@@ -179,6 +209,15 @@ export const api = {
   steer: async (id: string, verb: BuildVerb, body?: Record<string, unknown>) => {
     await request<{ ok: true }>("POST", `/api/items/${encodeURIComponent(id)}/${verb}`, body);
   },
+  getBudgetSettings: async () => (await request<{ budget: BudgetSettings }>("GET", "/api/settings/budget")).budget,
+  putBudgetSettings: async (budget: BudgetSettings) => (await request<{ budget: BudgetSettings }>("PUT", "/api/settings/budget", budget)).budget,
+  getNotificationSettings: async () => (await request<{ notifications: NotificationSettings }>("GET", "/api/settings/notifications")).notifications,
+  putNotificationSettings: async (notifications: NotificationSettings) =>
+    (await request<{ notifications: NotificationSettings }>("PUT", "/api/settings/notifications", notifications)).notifications,
+  sendTestEmail: () => request<{ ok: boolean; error?: string }>("POST", "/api/settings/notifications/test"),
+  listNotifications: async (limit = 20) =>
+    (await request<{ notifications: NotificationLog[] }>("GET", `/api/notifications?limit=${limit}`)).notifications,
+  getSpend: () => request<SpendResponse>("GET", "/api/spend"),
   createChat: async (projectId: string) =>
     (await request<{ chat: Chat }>("POST", `/api/projects/${encodeURIComponent(projectId)}/chats`)).chat,
 };

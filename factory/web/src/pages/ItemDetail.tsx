@@ -96,7 +96,20 @@ function StagePills({ item, run }: { item: Item; run: Run | null }) {
   );
 }
 
+/**
+ * The text of the item's budget wait, when that is still true: `budget_wait` is its latest event and it
+ * hasn't started (no event is appended when a build starts, so a wait can stay the latest on a building item).
+ */
+function budgetWaitText(item: Item, run: Run | null, events: ItemEvent[]): string | null {
+  const latest = events.at(-1);
+  if (latest?.kind !== "budget_wait") return null;
+  const waitingToStart = item.state === "ready" || item.state === "checking" || item.state === "waiting" || run?.status === "queued";
+  if (!waitingToStart) return null;
+  return typeof latest.detail.text === "string" ? latest.detail.text : null;
+}
+
 function statusLine(run: Run, now: number): string {
+  if (run.status === "needs_you" && run.questionKind === "factory_budget") return "Paused for the factory budget";
   switch (run.status) {
     case "queued":
       return "Queued";
@@ -275,7 +288,10 @@ export function ItemDetail() {
   const quietFor = run !== null && run.status === "running" ? now - (run.lastActivityAt ?? run.startedAt ?? now) : 0;
   const stuck = run !== null && run.status === "running" && quietFor > STUCK_AFTER_MS;
   const askingBudget = run?.status === "needs_you" && run.questionKind === "budget";
-  const bannerHasStop = stuck || askingBudget;
+  // Paused on the factory-wide budget: the fix is in Settings, so there is nothing to answer or raise here.
+  const factoryPaused = run?.status === "needs_you" && run.questionKind === "factory_budget";
+  const waitText = budgetWaitText(item, run, events);
+  const bannerHasStop = stuck || askingBudget || factoryPaused;
   const canStart = item.state === "ready" && item.buildQueuedAt === null && !live;
   // What the server will take (retryBuild): a failed or stopped item, one paused on its budget, or an item
   // whose PR the server checks was closed unmerged. A ready item is already queued; a dropped one is done.
@@ -320,7 +336,30 @@ export function ItemDetail() {
         </Text>
       )}
 
-      {run?.status === "needs_you" && (
+      {waitText && (
+        <Text c="dimmed" role="status">
+          {waitText}
+        </Text>
+      )}
+      {factoryPaused && run && (
+        <Alert color="orange" title="Paused" role="status">
+          <Stack gap="xs">
+            <Text style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{run.question}</Text>
+            <Group>
+              <Anchor component={Link} to="/settings/budget" size="sm">
+                Settings
+              </Anchor>
+              {stopButton}
+            </Group>
+            {errors.stop && (
+              <Text c="red" size="sm" role="alert">
+                {errors.stop}
+              </Text>
+            )}
+          </Stack>
+        </Alert>
+      )}
+      {run?.status === "needs_you" && !factoryPaused && (
         <Alert color="yellow" title="Needs you" role="status">
           <Stack gap="xs">
             <Text style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{run.question}</Text>

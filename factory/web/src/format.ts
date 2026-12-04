@@ -39,5 +39,19 @@ export const isLiveRun = (status: RunStatus) => isActiveRun(status) || status ==
 /** A running build with no sign of life for this long looks stuck. Matches STUCK_AFTER_MS in the worker's db/repo.ts. */
 export const STUCK_AFTER_MS = 300_000;
 export const STAGE_LABEL: Record<RunStage, string> = { setup: "Setup", plan: "Plan", build: "Build", review: "Review", pr: "PR" };
+/** "Mon 7 Dec 00:00 (UTC)": a reset time as the budget's timezone reads it, not the browser's. */
+export function formatReset(ms: number, timezone: string): string {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: timezone,
+    weekday: "short",
+    day: "numeric",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(ms);
+  const part = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  return `${part("weekday")} ${part("day")} ${part("month")} ${part("hour")}:${part("minute")} (${timezone})`;
+}
 export const formatTime = (ms: number) => new Date(ms).toLocaleString();
 export const formatPath = (path: string | null) => (path ? path.replace("_", " ") : "–");
