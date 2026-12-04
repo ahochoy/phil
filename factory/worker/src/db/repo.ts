@@ -699,7 +699,7 @@ export type Run = {
   budgetUsd: number;
   spentUsd: number;
   question: string | null;
-  questionKind: "ask" | "budget" | null;
+  questionKind: "ask" | "budget" | "factory_budget" | null;
   nudges: string[];
   startedAt: number | null;
   endedAt: number | null;
@@ -724,7 +724,7 @@ type RunRow = {
   budget_usd: number;
   spent_usd: number;
   question: string | null;
-  question_kind: "ask" | "budget" | null;
+  question_kind: "ask" | "budget" | "factory_budget" | null;
   nudges_json: string;
   started_at: number | null;
   ended_at: number | null;

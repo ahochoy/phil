@@ -53,6 +53,55 @@ test("0005 keeps items and allows the run states", async () => {
   expect(index?.name).toBe("items_by_project");
 });
 
+test("0008 keeps runs and allows factory_budget", async () => {
+  // Back to before 0008: its new tables and index gone, runs as 0005 declared it (the budget kind only), with a
+  // row and a feed event. Then 0008 again.
+  await env.DB.prepare("DROP TABLE factory_settings").run();
+  await env.DB.prepare("DROP TABLE notifications").run();
+  await env.DB.prepare("DROP INDEX model_calls_by_at").run();
+  await env.DB.prepare("DROP TABLE run_events").run();
+  await env.DB.prepare("DROP TABLE runs").run();
+  for (const query of migration("0005").queries) {
+    if (/CREATE TABLE runs\b|CREATE INDEX runs_by_|CREATE TABLE run_events|CREATE INDEX run_events_by_run/.test(query)) {
+      await env.DB.prepare(query).run();
+    }
+  }
+  await db.run(
+    `INSERT INTO runs (id, item_id, project_id, attempt, status, stage, round, branch, budget_usd, spent_usd, question, question_kind, started_at, ended_at, outcome)
+     VALUES ('run-m8', 'item-m8', 'proj-m8', 2, 'needs_you', 'build', 3, 'phil/m8', 4, 1.25, 'More?', 'budget', 10, 20, 'paused')`,
+    [],
+  );
+  await db.run("INSERT INTO run_events (run_id, item_id, at, kind, text) VALUES ('run-m8', 'item-m8', 11, 'note', 'hello')", []);
+  await run(migration("0008"));
+
+  const row = await db.first<Record<string, unknown>>("SELECT * FROM runs WHERE id = 'run-m8'", []);
+  expect(row).toMatchObject({
+    item_id: "item-m8",
+    project_id: "proj-m8",
+    attempt: 2,
+    status: "needs_you",
+    stage: "build",
+    round: 3,
+    branch: "phil/m8",
+    budget_usd: 4,
+    spent_usd: 1.25,
+    question: "More?",
+    question_kind: "budget",
+    started_at: 10,
+    ended_at: 20,
+    outcome: "paused",
+  });
+  expect(await db.all("SELECT text FROM run_events WHERE run_id = 'run-m8'", [])).toEqual([{ text: "hello" }]);
+
+  await db.run("UPDATE runs SET question_kind = 'factory_budget' WHERE id = 'run-m8'", []);
+  await expect(db.run("UPDATE runs SET question_kind = 'other' WHERE id = 'run-m8'", [])).rejects.toThrow();
+  const indexes = await db.all<{ name: string }>(
+    "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('runs_by_item', 'runs_by_project', 'model_calls_by_at', 'notifications_by_created') ORDER BY name",
+    [],
+  );
+  expect(indexes.map((i) => i.name)).toEqual(["model_calls_by_at", "notifications_by_created", "runs_by_item", "runs_by_project"]);
+});
+
 test("0004 keeps the chat_changes rows 0003 made, and adds applying, url and claimed_at", async () => {
   // Back to the table as 0003 left it, with rows in every status, then 0004 again.
   await env.DB.prepare("DROP TABLE chat_changes").run();
