@@ -354,8 +354,9 @@ async function steerBuild(request: Request, env: Env, item: Item, verb: Verb): P
     return errorResponse(502, UNREACHABLE);
   }
   if (result.ok) return json(200, { ok: true });
-  // The agent's own 502s carry detail meant for logs.
-  return errorResponse(result.status, result.status === 502 ? UNREACHABLE : result.error);
+  // The agent's own 502s carry detail meant for logs, except Stop's: its only 502 is the ticket's statuses
+  // that couldn't be read, which the dialog shows.
+  return errorResponse(result.status, result.status === 502 && verb !== "stop" ? UNREACHABLE : result.error);
 }
 
 /**

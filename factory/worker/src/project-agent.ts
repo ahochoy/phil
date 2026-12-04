@@ -309,7 +309,7 @@ export class ProjectAgent extends DurableObject<Env> {
     return this.onBuilds(projectId, async (d) => {
       const item = await getItem(this.db, itemId);
       if (item?.projectId === projectId && item.state === "stopped" && !(await latestRun(this.db, item.id))) {
-        await this.retryTriage(item);
+        await this.retryTriage(item, note);
         return { ok: true };
       }
       return builds.retryBuild(d, projectId, itemId, note);
@@ -317,11 +317,13 @@ export class ProjectAgent extends DurableObject<Env> {
   }
 
   // A stopped item that never built starts again where it stopped: in triage. The ticket hears "Retrying."
-  // (keyed per retry: such an item can be stopped and retried more than once).
-  private async retryTriage(item: Item): Promise<void> {
+  // (keyed per retry: such an item can be stopped and retried more than once). The note, as for any retry,
+  // is its first build's first nudge.
+  private async retryTriage(item: Item, note: string | null): Promise<void> {
     const project = await getProject(this.db, item.projectId);
     await enqueueTicketUpdates(this.db, item, [{ key: `item:${item.id}:retry:triage:${crypto.randomUUID()}:comment`, kind: "comment", body: "Retrying." }], this.now());
-    await appendEvent(this.db, item.id, "retry_requested", { note: null });
+    await builds.rememberRetryNote(this.ctx.storage, item.id, note, 0);
+    await appendEvent(this.db, item.id, "retry_requested", { note });
     const paused = project?.status === "paused";
     await this.unpark(item);
     await this.revive(item, "retry", paused);

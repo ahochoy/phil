@@ -129,7 +129,7 @@ class FakeAdapter implements TicketAdapter {
 // A Stop that keeps the item in the queue and writes no status: what a build-slot test needs.
 const KEEP_STOP = { reason: "Stopping this for now", statusId: null, keepInQueue: true };
 
-const READY: Readiness ={ ready: true, questions: [], missing: [], summary: "Gift wrap at checkout." };
+const READY: Readiness = { ready: true, questions: [], missing: [], summary: "Gift wrap at checkout." };
 
 // Judgement calls answered from scripts: triage defaults to quick, readiness to ready; every mention
 // classification must be scripted.
@@ -2424,17 +2424,45 @@ describe("ProjectAgent: ticket updates", { timeout: 30_000 }, () => {
     // No status was chosen: none is written.
     expect(t.tickets.statusSets).toEqual([]);
 
-    expect(await t.stub.retryBuild(pid, item.id, null)).toEqual({ ok: true });
+    expect(await t.stub.retryBuild(pid, item.id, "Use the cart page")).toEqual({ ok: true });
 
     expect(await getItem(db, item.id)).toMatchObject({ state: "checking", pendingSince: t.clock.t, buildQueuedAt: null });
     expect(await t.runsOf(item.id)).toEqual([]);
     expect(await t.kinds(item.id)).toEqual(expect.arrayContaining(["retry_requested", "revived"]));
+    expect((await listEvents(db, item.id)).find((e) => e.kind === "retry_requested")?.detail).toEqual({ note: "Use the cart page" });
     expect(t.bodies(item)).toEqual(["Later", "Retrying."]);
-    // Triage runs it again, and a ready item builds.
+    // The note waits through triage: a pump meanwhile keeps it.
+    await t.stub.pumpBuilds(pid);
+    // Triage runs it again, and a ready item builds, with the note as its first nudge.
     t.advance(COALESCE_MS);
     await t.alarm();
     expect(t.calls.triage).toBe(1);
     expect((await t.runsOf(item.id)).map((r) => r.attempt)).toEqual([1]);
+    expect(t.runs.of("nudge").map((c) => c.args)).toEqual([["Use the cart page", "user"]]);
+  });
+
+  test("Retry on an item stopped with its PR open is refused while the PR is open, allowed once it closed, refused once merged", async () => {
+    const t = await prSetup();
+    const pid = t.project.id;
+    const keep = { reason: "Pausing this", statusId: null, keepInQueue: true };
+    const open = await t.withPr("pr_open", 71);
+    const merged = await t.withPr("pr_open", 72);
+    expect(await t.stub.stopWork(pid, open.item.id, keep)).toEqual({ ok: true });
+    expect(await t.stub.stopWork(pid, merged.item.id, keep)).toEqual({ ok: true });
+
+    // Open on GitHub: a new attempt would open a second PR for the ticket.
+    expect(await t.stub.retryBuild(pid, open.item.id, null)).toMatchObject({ ok: false, status: 409 });
+    expect(t.looked).toEqual([71]);
+    t.prs.set(71, { state: "closed", merged: false });
+    expect(await t.stub.retryBuild(pid, open.item.id, null)).toEqual({ ok: true });
+    expect((await t.runsOf(open.item.id)).map((r) => r.attempt)).toEqual([1, 2]);
+
+    // Merged, as recorded (the webhook): refused without asking GitHub, and nothing is rebuilt.
+    await t.stub.handlePrEvent(pid, t.prEvent(72, true));
+    expect(await getItem(db, merged.item.id)).toMatchObject({ state: "stopped" });
+    expect(await t.stub.retryBuild(pid, merged.item.id, null)).toMatchObject({ ok: false, status: 409 });
+    expect(t.looked).toEqual([71, 71]);
+    expect(await t.runsOf(merged.item.id)).toHaveLength(1);
   });
 
   test("a status that isn't one of the ticket's is refused with 409; unreadable statuses are 502", async () => {

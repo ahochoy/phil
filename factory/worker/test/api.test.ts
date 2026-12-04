@@ -731,6 +731,18 @@ describe("following and steering a build", () => {
     }
   });
 
+  test("a stop whose statuses can't be read is a 502 that says so", async () => {
+    const project = await seedProject();
+    await fakeRunAgents(project);
+    const tickets = await fakeTickets(project);
+    const item = await seedItem(project, "building");
+    tickets.failNext("listStatuses");
+
+    const res = await post(item.id, "stop", { ...STOP, statusId: "s-todo" });
+    expect(res.status).toBe(502);
+    expect(await errorOf(res)).toBe("Phil couldn't read this ticket's statuses. Try again.");
+  });
+
   test("GET ticket-statuses gives the ticket's statuses and the default; unreadable statuses are 502", async () => {
     const project = await seedProject();
     const tickets = await fakeTickets(project);

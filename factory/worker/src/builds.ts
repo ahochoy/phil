@@ -266,6 +266,8 @@ export async function queueBuild(d: BuildDeps, item: Item): Promise<void> {
 
 // A retry's note, for the item's next attempt: the first run with an attempt above `after`.
 type RetryNote = { note: string; after: number };
+// The states of an item whose retry note still waits for the attempt to be made.
+const WAITS_FOR_ATTEMPT: ReadonlySet<Item["state"]> = new Set<Item["state"]>(["triaging", "checking", "waiting", "ready"]);
 
 // A retry's note goes to the new attempt as the user's first nudge, once that run has started; until
 // it is delivered it waits in storage (however long the new attempt waits for the slot). True if a
@@ -276,9 +278,10 @@ async function deliverRetryNotes(d: BuildDeps): Promise<boolean> {
     const itemId = key.slice(RETRY_NOTE.length);
     const run = await latestRun(d.db, itemId);
     if (!run || run.attempt <= pending.after) {
-      // The new attempt isn't made yet. Its item waits for it, unless the item has moved on.
+      // The new attempt isn't made yet. Its item waits for it, in the queue or (retried before it ever
+      // built) in triage, unless the item has moved on.
       const item = await getItem(d.db, itemId);
-      if (!item || item.state !== "ready") await d.storage.delete(key);
+      if (!item || !WAITS_FOR_ATTEMPT.has(item.state)) await d.storage.delete(key);
       continue;
     }
     if (!LIVE_STATUSES.has(run.status)) {
@@ -384,11 +387,14 @@ export async function retryBuild(d: BuildDeps, projectId: string, itemId: string
   if (!item || item.projectId !== projectId) return refuse(404, "No such item");
   const latest = await latestRun(d.db, item.id);
   const budgetPaused = latest?.status === "needs_you" && latest.questionKind === "budget";
-  if (item.state === "pr_open") {
+  if (item.state !== "pr_open" && item.state !== "failed" && item.state !== "stopped" && !budgetPaused) {
+    return refuse(409, "Only a failed or stopped build, one waiting on its budget, or a closed pull request can be retried");
+  }
+  // A pr_open item, or one stopped while its PR was open: a new attempt would open a second PR for the
+  // ticket (or rebuild merged work), so only a PR closed without merging lets it through.
+  if (item.state === "pr_open" || latest?.prNumber != null) {
     const refused = await refusePrRetry(d, projectId, latest);
     if (refused) return refused;
-  } else if (item.state !== "failed" && item.state !== "stopped" && !budgetPaused) {
-    return refuse(409, "Only a failed or stopped build, one waiting on its budget, or a closed pull request can be retried");
   }
   if (budgetPaused && latest) await endRun(d, latest, "retry");
   // The move to ready and the ticket's "Retrying." go in one batch: either both are recorded or neither.
@@ -397,20 +403,30 @@ export async function retryBuild(d: BuildDeps, projectId: string, itemId: string
     { sql: "UPDATE items SET state = ?, build_queued_at = ?, updated_at = ? WHERE id = ?", params: ["ready", now, Date.now(), item.id] },
     ...enqueueStatements(item, retryUpdates(item.id, (latest?.attempt ?? 0) + 1), now),
   ]);
-  if (note) await d.storage.put(RETRY_NOTE + item.id, { note, after: latest?.attempt ?? 0 } satisfies RetryNote);
-  else await d.storage.delete(RETRY_NOTE + item.id);
+  await rememberRetryNote(d.storage, item.id, note, latest?.attempt ?? 0);
   await appendEvent(d.db, item.id, "retry_requested", { note });
   await pumpQuietly(d, projectId);
   return ok();
 }
 
-// A pr_open item is retried only once its pull request was closed without merging. A close already recorded
-// (webhook or safety check, ticket-sync/pr.ts) is taken as it is; otherwise GitHub is asked.
+/**
+ * A retry's note, kept for the item's first attempt after `after` (its first nudge once that run starts);
+ * none clears a note left from an earlier retry.
+ */
+export async function rememberRetryNote(storage: DurableObjectStorage, itemId: string, note: string | null, after: number): Promise<void> {
+  if (note) await storage.put(RETRY_NOTE + itemId, { note, after } satisfies RetryNote);
+  else await storage.delete(RETRY_NOTE + itemId);
+}
+
+// An item whose latest run opened a pull request is retried only once that PR was closed without merging. A
+// close or merge already recorded (webhook or safety check, ticket-sync/pr.ts) is taken as it is; otherwise
+// GitHub is asked.
 async function refusePrRetry(d: BuildDeps, projectId: string, latest: Run | null): Promise<BuildResult | null> {
   const project = await getProject(d.db, projectId);
   if (!project) return refuse(404, "No such project");
   if (!latest || latest.prNumber === null) return refuse(409, "This item has no pull request");
   if (latest.prState === "closed") return null;
+  if (latest.prState === "merged") return refuse(409, "Its pull request was merged: there is nothing to retry");
   let pr: { state: "open" | "closed"; merged: boolean };
   try {
     pr = await d.github().getPullRequest(project.repo, latest.prNumber);
