@@ -34,7 +34,7 @@ async function call(over: { at: number; cost: number; step?: string; model?: str
 const notifications = {
   enabled: false,
   email: "you@example.com",
-  events: { budget_threshold: false, budget_reached: true, needs_you: false, pr_opened: true, build_failed: false },
+  events: { budget_threshold: false, budget_reached: true, needs_you: false, pr_opened: true, build_failed: false, ticket_sync_failed: false },
 };
 
 test("settings default when no row", async () => {
@@ -43,7 +43,7 @@ test("settings default when no row", async () => {
     notifications: {
       enabled: true,
       email: "me@example.com",
-      events: { budget_threshold: true, budget_reached: true, needs_you: true, pr_opened: true, build_failed: true },
+      events: { budget_threshold: true, budget_reached: true, needs_you: true, pr_opened: true, build_failed: true, ticket_sync_failed: true },
     },
   });
 });
@@ -75,7 +75,7 @@ test("a saved row missing fields takes the defaults for them", async () => {
   expect(settings.notifications).toEqual({
     enabled: true,
     email: "me@example.com",
-    events: { budget_threshold: true, budget_reached: true, needs_you: true, pr_opened: false, build_failed: true },
+    events: { budget_threshold: true, budget_reached: true, needs_you: true, pr_opened: false, build_failed: true, ticket_sync_failed: true },
   });
 });
 

@@ -19,10 +19,12 @@ import {
   listRunEvents,
   listRuns,
   setItem,
+  updateProject,
   updateRun,
   upsertItem,
 } from "../src/db/repo";
 import { type SqlDb, d1Sql } from "../src/db/sql";
+import { enqueueTicketUpdates } from "../src/db/ticket-updates";
 import type { Env } from "../src/env";
 import { JudgeError, type MentionIntent, type Readiness, type Triage } from "../src/judge/judge";
 import { COALESCE_MS, type ProjectAgent, adapterFor } from "../src/project-agent";
@@ -31,6 +33,7 @@ import type { PrClient } from "../src/run/github-pr";
 import { RunAgent } from "../src/run/run-agent";
 import type { PlanningOptions, Ticket, TicketAdapter, TicketEvent } from "../src/tickets/types";
 import { FakeSandbox } from "./support/fake-sandbox";
+import { FakeTicketAdapter, linearTicket } from "./support/fake-ticket-adapter";
 import { FactoryBudgetError, FactoryBudgetUnavailableError } from "../src/budget/hold";
 import { WEEK_REFUSAL, fakeLedger } from "./support/fake-ledger";
 
@@ -2006,6 +2009,97 @@ describe("ProjectAgent with the real RunAgent", { timeout: 30_000 }, () => {
     } finally {
       RunAgent.testDefaults = undefined;
     }
+  });
+});
+
+describe("ProjectAgent: ticket updates", { timeout: 30_000 }, () => {
+  // The project's agent with a FakeTicketAdapter, and items whose tickets it knows.
+  async function syncSetup() {
+    const t = await setup("linear");
+    const tickets = new FakeTicketAdapter();
+    tickets.clock = () => t.clock.t;
+    let lists = 0;
+    const list = tickets.listStatuses.bind(tickets);
+    tickets.listStatuses = async () => {
+      lists++;
+      return list();
+    };
+    await runInDurableObject(t.stub, (agent: ProjectAgent) => {
+      agent.hooks = { ...agent.hooks, adapter: () => tickets };
+    });
+    let n = 0;
+    const syncItem = async (): Promise<Item> => {
+      const ticket = linearTicket(++n, { externalId: `issue-${crypto.randomUUID()}` });
+      tickets.tickets.push(ticket);
+      tickets.statusOf.set(ticket.externalId, "s-todo");
+      const { item } = await upsertItem(db, t.project.id, {
+        kind: "linear",
+        externalId: ticket.externalId,
+        externalKey: ticket.externalKey,
+        externalUrl: ticket.url,
+        title: ticket.title,
+      });
+      return item;
+    };
+    const statusOf = (itemId: string) =>
+      db.all<{ idempotency_key: string; status: string }>("SELECT idempotency_key, status FROM ticket_updates WHERE item_id = ? ORDER BY seq", [itemId]);
+    return { ...t, tickets, syncItem, statusOf, lists: () => lists };
+  }
+
+  test("the alarm delivers due updates, also while the project is paused, and re-arms for the next due row", async () => {
+    const t = await syncSetup();
+    const pid = t.project.id;
+    const a = await t.syncItem();
+    const b = await t.syncItem();
+    await enqueueTicketUpdates(db, a, [{ key: `a-${a.id}`, kind: "comment", body: "Started building." }], t.clock.t);
+    await enqueueTicketUpdates(db, b, [{ key: `b-${b.id}`, kind: "comment", body: "Retrying." }], t.clock.t);
+    // B's comment is due in five minutes (a retry, say).
+    await db.run("UPDATE ticket_updates SET next_attempt_at = ? WHERE item_id = ?", [t.clock.t + 5 * MINUTE, b.id]);
+
+    // The poke delivers what is due and arms the alarm for the rest.
+    await t.stub.deliverTicketUpdates(pid);
+    expect(t.tickets.postedComments.map((c) => c.body)).toEqual(["Started building."]);
+    expect(await t.alarmAt()).toBe(t.clock.t + 5 * MINUTE);
+
+    // Paused: delivery costs no model spend, so it goes on.
+    await updateProject(db, pid, { status: "paused" });
+    t.advance(5 * MINUTE);
+    expect(await t.alarm()).toBe(true);
+    expect(t.tickets.postedComments.map((c) => c.body)).toEqual(["Started building.", "Retrying."]);
+    expect((await t.statusOf(b.id)).map((r) => r.status)).toEqual(["delivered"]);
+    expect(await t.alarmAt()).toBeNull();
+
+    // A row that fails is tried again from the alarm, while still paused.
+    const c = await t.syncItem();
+    await enqueueTicketUpdates(db, c, [{ key: `c-${c.id}`, kind: "comment", body: "PR opened: https://github.com/acme/shop/pull/1" }], t.clock.t);
+    t.tickets.failNext("postComment");
+    await t.stub.deliverTicketUpdates(pid);
+    expect(await t.alarmAt()).toBe(t.clock.t + MINUTE);
+    t.advance(MINUTE);
+    expect(await t.alarm()).toBe(true);
+    expect((await t.statusOf(c.id)).map((r) => r.status)).toEqual(["delivered"]);
+    expect(await t.alarmAt()).toBeNull();
+  });
+
+  test("team statuses are read once per hour", async () => {
+    const t = await syncSetup();
+    const pid = t.project.id;
+    const building = async () => {
+      const item = await t.syncItem();
+      await enqueueTicketUpdates(db, item, [{ key: `b-${item.id}`, kind: "status", step: "building" }], t.clock.t);
+      await t.stub.deliverTicketUpdates(pid);
+      expect((await t.statusOf(item.id)).map((r) => r.status)).toEqual(["delivered"]);
+    };
+
+    await building();
+    expect(t.lists()).toBe(1);
+    t.advance(59 * MINUTE);
+    await building();
+    expect(t.lists()).toBe(1);
+    t.advance(2 * MINUTE);
+    await building();
+    expect(t.lists()).toBe(2);
+    expect(t.tickets.statusSets).toHaveLength(3);
   });
 });
 

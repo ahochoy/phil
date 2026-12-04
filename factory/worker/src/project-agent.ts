@@ -27,6 +27,10 @@
 // A mention is never refused; one whose classification found the Ledger unreachable is kept and
 // classified again from the alarm, with backoff (deferMention).
 //
+// Ticket sync: the project's queue of ticket writes (db/ticket-updates.ts) is delivered here and only here
+// (ticket-sync/delivery.ts), on a poke (deliverTicketUpdates) and first thing on every alarm, also while
+// the project is paused. The alarm is armed for the next update due.
+//
 // Chat: the web app opens a WebSocket here (fetch, then the hibernation API's webSocketMessage). Each
 // chat message runs the chat graph through the same serial chain; a filed chat hands its item to triage
 // through the same lifecycle (new item → `entered`, known item → `revived`) and pause handling, and so
@@ -60,6 +64,7 @@ import {
   upsertItem,
 } from "./db/repo";
 import { type SqlDb, d1Sql } from "./db/sql";
+import { nextDueAt } from "./db/ticket-updates";
 import type { Env } from "./env";
 import {
   type ChatDeps,
@@ -73,10 +78,12 @@ import {
 import { runTriage } from "./graphs/triage";
 import * as judgeModule from "./judge/judge";
 import { describeError } from "./model/client";
+import { type NotifyEvent, notifierFor, notify } from "./notify/notifier";
 import { type PrClient, githubPrClient } from "./run/github-pr";
+import { deliverDue } from "./ticket-sync/delivery";
 import { githubAdapter } from "./tickets/github";
 import { linearAccessToken, linearAdapter } from "./tickets/linear";
-import type { Ticket, TicketAdapter, TicketEvent } from "./tickets/types";
+import type { Ticket, TicketAdapter, TicketEvent, TicketStatus } from "./tickets/types";
 
 /** How long after the last waking event the alarm waits before running an item. */
 export const COALESCE_MS = 120_000;
@@ -122,7 +129,17 @@ export type AgentHooks = {
   github?: PrClient;
   // Replaces the factory budget's Ledger for Phil's own model calls (triage, mentions, chat).
   ledger?: LedgerPort;
+  // Replaces the notifier (the ticket_sync_failed email).
+  notify?: (e: NotifyEvent) => Promise<unknown>;
 };
+
+// The team's ticket statuses, kept in storage under `ticketStatuses` for an hour.
+const TICKET_STATUSES = "ticketStatuses";
+const TICKET_STATUSES_TTL_MS = 3600_000;
+type CachedStatuses = { at: number; statuses: TicketStatus[] };
+// A ticket update still due after a delivery pass (more were due than one pass takes, or settling it
+// failed) is tried again this long after, not at once, so a failing database can't spin the alarm.
+const DELIVERY_AGAIN_MS = 30_000;
 
 // After the nth consecutive triage error, the next attempt waits RETRY_DELAYS_MS[n - 1]. One more
 // error after the last delay parks the item until a trusted pick_up or recheck mention.
@@ -284,6 +301,49 @@ export class ProjectAgent extends DurableObject<Env> {
 
   raiseRunBudget(projectId: string, itemId: string, usd: number): Promise<builds.BuildResult> {
     return this.onBuilds(projectId, (d) => builds.raiseRunBudget(d, projectId, itemId, usd));
+  }
+
+  /**
+   * The poke after updates are added to the ticket queue: delivers what is due, then arms the alarm for
+   * the next one (and whatever else the alarm has to do).
+   */
+  deliverTicketUpdates(projectId: string): Promise<void> {
+    return this.serial(async () => {
+      await this.ctx.storage.put("projectId", projectId);
+      await this.deliverUpdates(projectId);
+      await this.scheduleNext(projectId);
+    });
+  }
+
+  // Delivers the project's due ticket updates, paused or not (sync spends nothing on the model). Never
+  // throws: whatever didn't go stays in the queue for the next alarm.
+  private async deliverUpdates(projectId: string): Promise<void> {
+    try {
+      const project = await getProject(this.db, projectId);
+      if (!project) return;
+      await deliverDue({
+        db: this.db,
+        project,
+        adapter: () => this.adapter(project),
+        statuses: () => this.ticketStatuses(project),
+        now: () => this.now(),
+        notify: this.hooks.notify ?? ((e) => notify(notifierFor(this.env), e)),
+      });
+    } catch (err) {
+      console.error("ticket_sync.deliver_failed", { projectId, error: errorMessage(err) });
+    }
+  }
+
+  // The team's statuses, read at most once an hour unless `fresh`.
+  private async ticketStatuses(project: Project, fresh = false): Promise<TicketStatus[]> {
+    const now = this.now();
+    if (!fresh) {
+      const cached = await this.ctx.storage.get<CachedStatuses>(TICKET_STATUSES);
+      if (cached && now >= cached.at && now - cached.at < TICKET_STATUSES_TTL_MS) return cached.statuses;
+    }
+    const statuses = await (await this.adapter(project)).listStatuses();
+    await this.ctx.storage.put(TICKET_STATUSES, { at: now, statuses } satisfies CachedStatuses);
+    return statuses;
   }
 
   // A build call on the serial chain. The project is recorded first: the alarm that retries a failed
@@ -829,8 +889,19 @@ export class ProjectAgent extends DurableObject<Env> {
     for (const retry of (await this.ctx.storage.list<MentionRetry>({ prefix: MENTION_RETRY })).values()) {
       if (next === undefined || retry.at < next) next = retry.at;
     }
+    // And the ticket updates still to deliver.
+    const due = await this.nextDeliveryAt(projectId);
+    if (due !== null && (next === undefined || due < next)) next = due;
     if (next === undefined) await this.ctx.storage.deleteAlarm();
     else await this.ctx.storage.setAlarm(next);
+  }
+
+  // When the project's next ticket update falls due; one already overdue (see DELIVERY_AGAIN_MS) a little later.
+  private async nextDeliveryAt(projectId: string): Promise<number | null> {
+    const due = await nextDueAt(this.db, projectId);
+    if (due === null) return null;
+    const now = this.now();
+    return due > now ? due : now + DELIVERY_AGAIN_MS;
   }
 
   private async isParked(itemId: string): Promise<boolean> {
@@ -892,6 +963,8 @@ export class ProjectAgent extends DurableObject<Env> {
     const db = this.db;
     const projectId = await this.ctx.storage.get<string>("projectId");
     if (!projectId) return;
+    // Ticket updates first, paused or not.
+    await this.deliverUpdates(projectId);
     const retryAt = await this.ctx.storage.get<number>("pumpRetryAt");
     if (retryAt !== undefined && retryAt <= this.now()) {
       // A pump that failed earlier: try it again (it sets the next retry, with backoff, or clears it).
@@ -905,9 +978,11 @@ export class ProjectAgent extends DurableObject<Env> {
     }
     const project = await getProject(db, projectId);
     // Paused: pending items keep their pending_since; unpausing reschedules. A pump retry stays armed
-    // (a paused project's pump still retries its stops).
+    // (a paused project's pump still retries its stops), and so does the next ticket update.
     if (!project || project.status === "paused") {
-      const at = await this.ctx.storage.get<number>("pumpRetryAt");
+      let at = await this.ctx.storage.get<number>("pumpRetryAt");
+      const delivery = project ? await this.nextDeliveryAt(projectId) : null;
+      if (delivery !== null && (at === undefined || delivery < at)) at = delivery;
       if (at !== undefined) await this.ctx.storage.setAlarm(at);
       return;
     }

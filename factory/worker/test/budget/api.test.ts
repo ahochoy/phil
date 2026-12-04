@@ -47,7 +47,7 @@ const put = (path: string, json: unknown) => api(path, { method: "PUT", json });
 const NOTIFICATIONS: NotificationSettings = {
   enabled: true,
   email: "me@example.com",
-  events: { budget_threshold: true, budget_reached: true, needs_you: true, pr_opened: true, build_failed: false },
+  events: { budget_threshold: true, budget_reached: true, needs_you: true, pr_opened: true, build_failed: false, ticket_sync_failed: false },
 };
 
 describe("settings/budget", () => {
@@ -120,7 +120,7 @@ describe("settings/notifications", () => {
     expect(res.status).toBe(200);
     const { notifications } = (await res.json()) as { notifications: NotificationSettings };
     expect(notifications).toMatchObject({ enabled: true, email: env.NOTIFY_DEFAULT_EMAIL });
-    expect(Object.values(notifications.events)).toEqual([true, true, true, true, true]);
+    expect(Object.values(notifications.events)).toEqual([true, true, true, true, true, true]);
   });
 
   test("PUT rejects a bad email and saves a good one", async () => {
@@ -137,6 +137,12 @@ describe("settings/notifications", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ notifications: NOTIFICATIONS });
     expect((await getFactorySettings(db, "x@example.com")).notifications).toEqual(NOTIFICATIONS);
+
+    // A settings page that doesn't know ticket_sync_failed yet leaves it on.
+    const { ticket_sync_failed: _, ...older } = NOTIFICATIONS.events;
+    const saved = await put("/api/settings/notifications", { ...NOTIFICATIONS, events: older });
+    expect(saved.status).toBe(200);
+    expect((await getFactorySettings(db, "x@example.com")).notifications.events).toEqual({ ...older, ticket_sync_failed: true });
   });
 
   test("saving one half leaves the other", async () => {

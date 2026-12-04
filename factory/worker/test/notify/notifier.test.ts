@@ -3,7 +3,7 @@ import { env } from "cloudflare:workers";
 import { afterEach, beforeAll, expect, test, vi } from "vitest";
 import { getFactorySettings, listNotifications, putNotificationSettings } from "../../src/db/budget";
 import { d1Sql, type SqlDb } from "../../src/db/sql";
-import { notificationKey, notify, sendTest, type NotifierDeps, type NotifyEvent } from "../../src/notify/notifier";
+import { FACTORY_URL, itemUrl, notificationKey, notify, sendTest, type NotifierDeps, type NotifyEvent } from "../../src/notify/notifier";
 
 const db = d1Sql(env.DB);
 const BASE = "https://factory.test";
@@ -165,6 +165,26 @@ test("run keys", () => {
   expect(notificationKey({ kind: "needs_you", runId: "r1", n: 2, itemId: "i", title: "t", reason: "r" })).toBe("run:r1:needs_you:2");
   expect(notificationKey({ kind: "pr_opened", runId: "r1", itemId: "i", title: "t", prUrl: "u" })).toBe("run:r1:pr_opened");
   expect(notificationKey({ kind: "build_failed", runId: "r1", itemId: "i", title: "t", outcome: "o" })).toBe("run:r1:failed");
+});
+
+test("ticket_sync_failed key and email link to the item", async () => {
+  const e: NotifyEvent = { kind: "ticket_sync_failed", itemId: "item-9", title: "Fix the thing", ticketKey: "HHA-9", updateId: "u-1", error: "ticket not found" };
+  expect(notificationKey(e)).toBe("item:item-9:sync_failed:u-1");
+  expect(FACTORY_URL).toBe("https://factory.philagent.dev");
+  expect(itemUrl("item-9")).toBe("https://factory.philagent.dev/items/item-9");
+  // On by default.
+  expect((await getFactorySettings(db, "owner@example.com")).notifications.events.ticket_sync_failed).toBe(true);
+
+  const d = deps();
+  expect(await notify(d, e)).toBe("sent");
+  expect(await notify(d, e)).toBe("duplicate");
+  expect(d.sent).toEqual([
+    {
+      to: "owner@example.com",
+      subject: "Phil couldn't update the ticket: Fix the thing",
+      text: `Phil couldn't update HHA-9 (ticket not found). Later updates carry on; press Retry sync on the item to send this one again.\n\nOpen it: ${BASE}/items/item-9\n`,
+    },
+  ]);
 });
 
 test("emails link to the item or to Settings", async () => {

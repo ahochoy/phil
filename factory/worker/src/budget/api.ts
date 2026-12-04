@@ -43,6 +43,8 @@ const NotificationsBody = z.strictObject({
     needs_you: z.boolean(),
     pr_opened: z.boolean(),
     build_failed: z.boolean(),
+    // Newer than the settings page: a save that doesn't name it leaves it on (its default).
+    ticket_sync_failed: z.boolean().default(true),
   }),
 });
 

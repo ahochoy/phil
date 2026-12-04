@@ -11,7 +11,7 @@ export type BudgetSettings = {
   timezone: string;
 };
 
-export type NotifyEventKind = "budget_threshold" | "budget_reached" | "needs_you" | "pr_opened" | "build_failed";
+export type NotifyEventKind = "budget_threshold" | "budget_reached" | "needs_you" | "pr_opened" | "build_failed" | "ticket_sync_failed";
 
 export type NotificationSettings = {
   enabled: boolean;
@@ -28,7 +28,7 @@ export const DEFAULT_BUDGET: BudgetSettings = {
   timezone: "UTC",
 };
 
-const EVENT_KINDS: NotifyEventKind[] = ["budget_threshold", "budget_reached", "needs_you", "pr_opened", "build_failed"];
+const EVENT_KINDS: NotifyEventKind[] = ["budget_threshold", "budget_reached", "needs_you", "pr_opened", "build_failed", "ticket_sync_failed"];
 
 // The row stores only what was saved; anything missing takes its default when read.
 type StoredSettings = { budget?: Partial<BudgetSettings>; notifications?: Partial<Omit<NotificationSettings, "events">> & { events?: Partial<Record<NotifyEventKind, boolean>> } };

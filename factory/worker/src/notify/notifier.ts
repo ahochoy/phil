@@ -9,7 +9,9 @@ export type NotifyEvent =
   | { kind: "budget_reached"; limit: "week" | "month"; periodLabel: string; limitUsd: number; spentUsd: number; resetsAt: number; timezone: string }
   | { kind: "needs_you"; runId: string; n: number; itemId: string; title: string; reason: string }
   | { kind: "pr_opened"; runId: string; itemId: string; title: string; prUrl: string }
-  | { kind: "build_failed"; runId: string; itemId: string; title: string; outcome: string };
+  | { kind: "build_failed"; runId: string; itemId: string; title: string; outcome: string }
+  // An update to the item's ticket gave up (ticket-sync/delivery.ts); sent once per failure episode.
+  | { kind: "ticket_sync_failed"; itemId: string; title: string; ticketKey: string; updateId: string; error: string };
 
 export type EmailSender = (m: { to: string; subject: string; text: string }) => Promise<void>;
 
@@ -22,7 +24,13 @@ export type NotifierDeps = {
   sleep(ms: number): Promise<void>;
 };
 
-const BASE_URL = "https://factory.philagent.dev";
+export const FACTORY_URL = "https://factory.philagent.dev";
+
+/** The item's page in the factory, for links in emails and ticket comments. */
+export function itemUrl(itemId: string): string {
+  return `${FACTORY_URL}/items/${itemId}`;
+}
+
 const ATTEMPTS = 3;
 // Waits before the second and third attempts.
 const BACKOFF_MS = [1000, 4000];
@@ -43,6 +51,8 @@ export function notificationKey(e: NotifyEvent): string {
       return `run:${e.runId}:pr_opened`;
     case "build_failed":
       return `run:${e.runId}:failed`;
+    case "ticket_sync_failed":
+      return `item:${e.itemId}:sync_failed:${e.updateId}`;
   }
 }
 
@@ -85,6 +95,11 @@ function compose(e: NotifyEvent, baseUrl: string): { subject: string; text: stri
       return {
         subject: `Phil's build failed: ${e.title}`,
         text: `The build for "${e.title}" ended without a PR (${e.outcome}).\n\nOpen it: ${baseUrl}/items/${e.itemId}\n`,
+      };
+    case "ticket_sync_failed":
+      return {
+        subject: `Phil couldn't update the ticket: ${e.title}`,
+        text: `Phil couldn't update ${e.ticketKey} (${e.error}). Later updates carry on; press Retry sync on the item to send this one again.\n\nOpen it: ${baseUrl}/items/${e.itemId}\n`,
       };
   }
 }
@@ -153,7 +168,7 @@ export function notifierFor(env: Env): NotifierDeps {
       await env.EMAIL.send({ to: m.to, from: { email: env.NOTIFY_FROM, name: "Phil" }, subject: m.subject, text: m.text });
     },
     defaultEmail: env.NOTIFY_DEFAULT_EMAIL,
-    baseUrl: BASE_URL,
+    baseUrl: FACTORY_URL,
     now: () => Date.now(),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   };
