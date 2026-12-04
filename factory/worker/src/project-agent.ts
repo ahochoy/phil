@@ -16,7 +16,8 @@
 //   deleted         as closed, with nothing said and the ticket's pending updates set aside (onDeleted)
 //   moved           building or pr_open: Stop work keeping the status, unless the move is Phil's own, a
 //                   bot's or an integration following the PR (onMoved)
-//   reopened        dropped item still labelled phil → revive
+//   reopened        dropped item still labelled phil → revive. Reopened or moved, a close GitHub couldn't
+//                   settle yet (closedCheck) is forgotten
 //   commented/edited  on a triaging/checking/waiting item → wake; on a building item → a nudge for its
 //                   run, marked as from the ticket (readiness isn't run again)
 //   mention         dropped item → revive if open and labelled; otherwise classify and reply, wake, or
@@ -819,7 +820,10 @@ export class ProjectAgent extends DurableObject<Env> {
   // PR), or Phil can't read the team's statuses to tell. Those are recorded as `ticket_move_ignored`. Moves
   // of items in other states are left alone.
   private async onMoved(project: Project, item: Item | null, event: TicketEvent): Promise<void> {
-    if (!item || (item.state !== "building" && item.state !== "pr_open")) return;
+    if (!item) return;
+    // Open again: a close GitHub couldn't settle no longer stands.
+    await this.forgetClosedCheck(item);
+    if (item.state !== "building" && item.state !== "pr_open") return;
     const status = event.status;
     const ignore = async (reason: string): Promise<void> => {
       await appendEvent(this.db, item.id, "ticket_move_ignored", { statusId: status?.id ?? null, reason });
@@ -863,6 +867,12 @@ export class ProjectAgent extends DurableObject<Env> {
     if (!result.ok) console.error("build.ticket_stop_refused", { itemId: item.id, reason, error: result.error });
   }
 
+  // The ticket is open again (reopened, or moved by a trusted person): a close of a pr_open item that GitHub
+  // couldn't settle (CLOSED_CHECK) no longer stands, so the next safety check mustn't stop and drop it.
+  private async forgetClosedCheck(item: Item): Promise<void> {
+    await this.ctx.storage.delete(`${CLOSED_CHECK}${item.id}`);
+  }
+
   // What a building item's run hears of a ticket comment (its text, cut short; nothing for an empty
   // one) or edit (the ticket's new title and the start of its description, read again since the event
   // carries neither).
@@ -878,7 +888,9 @@ export class ProjectAgent extends DurableObject<Env> {
   }
 
   private async onReopened(project: Project, item: Item | null, paused: boolean): Promise<void> {
-    if (!item || item.state !== "dropped") return;
+    if (!item) return;
+    await this.forgetClosedCheck(item);
+    if (item.state !== "dropped") return;
     let labels: string[];
     try {
       labels = (await (await this.adapter(project)).getTicket(item.externalId)).labels;

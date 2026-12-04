@@ -5,6 +5,7 @@ import {
   type Item,
   type ItemState,
   type Project,
+  appendEvent,
   createProject,
   createRun,
   getItem,
@@ -176,6 +177,19 @@ describe("prClosed", () => {
     expect(await getRun(db, runId)).toMatchObject({ prState: "closed" });
     expect(await t.queued(item.id)).toEqual([[`pr:${pid}:15:comment`, "comment", { body: `PR closed without merging: ${url}.` }]]);
     expect((await listEvents(db, item.id)).map((e) => e.kind)).toEqual([]);
+  });
+
+  test.each([true, false])("a PR that merges or closes after its ticket was deleted is recorded, with nothing for the ticket (merged: %s)", async (merged) => {
+    const t = await setup();
+    const n = merged ? 19 : 20;
+    const { item, url, runId } = await t.withPr("dropped", n);
+    await appendEvent(db, item.id, "dropped", { reason: "deleted" });
+
+    expect(await prClosed(db, t.project, { number: n, url, merged }, NOW)).toBe("recorded");
+
+    expect(await getRun(db, runId)).toMatchObject({ prState: merged ? "merged" : "closed" });
+    expect(await t.stateOf(item.id)).toBe("dropped");
+    expect(await t.queued(item.id)).toEqual([]);
   });
 
   test("an older attempt's PR closing doesn't move or flag an item retried onto a newer PR", async () => {

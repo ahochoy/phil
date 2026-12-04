@@ -1,6 +1,6 @@
 import { applyD1Migrations, runDurableObjectAlarm, runInDurableObject, type D1Migration } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { beforeAll, describe, expect, test } from "vitest";
+import { beforeAll, describe, expect, test, vi } from "vitest";
 import { otherComment, retryComment, statusComment, untrackedComment } from "../src/comments";
 import * as builds from "../src/builds";
 import type { RunAgentStub } from "../src/builds";
@@ -1368,11 +1368,35 @@ describe("ProjectAgent: the build slot", { timeout: 30_000 }, () => {
 
     expect(await t.stub.retryBuild(pid, item.id, null)).toEqual({ ok: true });
 
+    const retryKey = (suffix: string) => expect.stringMatching(new RegExp(`^item:${item.id}:retry:[^:]+:${suffix}$`));
     expect((await queued()).map((r) => [r.idempotency_key, r.kind, JSON.parse(r.payload_json)])).toEqual([
-      [`item:${item.id}:retry:2:unlabel`, "remove_label", { label: "phil-failed" }],
-      [`item:${item.id}:retry:2:comment`, "comment", { body: "Retrying." }],
+      [retryKey("unlabel"), "remove_label", { label: "phil-failed" }],
+      [retryKey("comment"), "comment", { body: "Retrying." }],
     ]);
     expect((await t.runsOf(item.id)).map((r) => r.attempt)).toEqual([1, 2]);
+  });
+
+  test("each Retry is keyed on its own, even when the attempt it queued never started", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    // Another build holds the slot, so the retried attempt waits in the queue.
+    const busy = await t.existing("ready");
+    await t.stub.requestBuild(pid, busy.id);
+    const item = await t.existing("failed");
+    const run = await createRun(db, item, { attempt: 1, budgetUsd: 5, branch: `phil/${item.externalId}` });
+    await updateRun(db, run.id, { status: "failed" });
+
+    expect(await t.stub.retryBuild(pid, item.id, null)).toEqual({ ok: true });
+    expect(await t.stub.stopWork(pid, item.id, KEEP_STOP)).toEqual({ ok: true });
+    expect(await t.stub.retryBuild(pid, item.id, null)).toEqual({ ok: true });
+
+    const comments = await db.all<{ idempotency_key: string }>(
+      "SELECT idempotency_key FROM ticket_updates WHERE item_id = ? AND kind = 'comment' AND payload_json LIKE '%Retrying.%' ORDER BY seq",
+      [item.id],
+    );
+    expect(comments).toHaveLength(2);
+    expect(new Set(comments.map((c) => c.idempotency_key)).size).toBe(2);
+    expect(await t.runsOf(item.id)).toHaveLength(1);
   });
 
   test("retry on pr_open requires closed unmerged PR", async () => {
@@ -2032,7 +2056,12 @@ describe("ProjectAgent with the real RunAgent", { timeout: 30_000 }, () => {
       expect(await t.runsOf(b.id)).toEqual([]);
       // The real run agent queued the ticket's start updates (and poked the project to deliver them).
       const keys = await db.all<{ idempotency_key: string }>("SELECT idempotency_key FROM ticket_updates WHERE item_id = ? ORDER BY seq", [a.id]);
-      expect(keys.map((r) => r.idempotency_key)).toEqual([`run:${runA.id}:start:status`, `run:${runA.id}:start:comment`]);
+      expect(keys.map((r) => r.idempotency_key)).toEqual([
+        `run:${runA.id}:start:unlabel:phil-pr`,
+        `run:${runA.id}:start:unlabel:phil-failed`,
+        `run:${runA.id}:start:status`,
+        `run:${runA.id}:start:comment`,
+      ]);
 
       await t.send(t.event("closed", a.externalId));
       expect((await t.item(a.externalId))?.state).toBe("dropped");
@@ -2306,10 +2335,19 @@ describe("ProjectAgent: ticket updates", { timeout: 30_000 }, () => {
     expect(t.bodies(item)).toEqual([`PR closed without merging: ${url}. Needs a decision in the factory.`]);
     expect(t.tickets.tickets.find((x) => x.externalId === item.externalId)?.labels).toContain("phil-failed");
 
-    // The close is recorded, so Retry doesn't ask GitHub again (here GitHub can't even be reached).
+    // Reopened since: Retry asks GitHub before trusting the recorded close, and a second build is refused.
+    t.prs.set(51, { state: "open", merged: false });
+    expect(await t.stub.retryBuild(pid, item.id, null)).toMatchObject({ ok: false, status: 409 });
+    expect(await t.runsOf(item.id)).toHaveLength(1);
+    // GitHub can't be reached: the recorded close is taken as it is.
     t.prs.delete(51);
-    expect(await t.stub.retryBuild(pid, item.id, null)).toEqual({ ok: true });
-    expect(t.looked).toEqual([]);
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      expect(await t.stub.retryBuild(pid, item.id, null)).toEqual({ ok: true });
+    } finally {
+      logged.mockRestore();
+    }
+    expect(t.looked).toEqual([51, 51]);
     const retried = (await getItem(db, item.id)) as Item;
     expect(await itemAttention(db, retried)).toBeNull();
     // Even once the new attempt's PR is open, the old close no longer counts.
@@ -2815,6 +2853,68 @@ describe("ProjectAgent: ticket updates", { timeout: 30_000 }, () => {
     await t.alarm();
     expect(t.bodies(item)).toEqual([CLOSED_COMMENT]);
     expect(await t.kinds(item.id)).toEqual(expect.not.arrayContaining(["ticket_move_ignored"]));
+  });
+
+  test("a closed check that finds the PR merged records the merge, and is forgotten", async () => {
+    const t = await prSetup();
+    const { item, run, url } = await t.withPr("pr_open", 87);
+    t.prs.delete(87);
+    await t.send(closeTo(t, item, "s-done"));
+    expect(await getItem(db, item.id)).toMatchObject({ state: "pr_open" });
+
+    t.prs.set(87, { state: "closed", merged: true });
+    t.advance(15 * MINUTE);
+    await t.alarm();
+
+    expect(await getItem(db, item.id)).toMatchObject({ state: "merged" });
+    expect(await getRun(db, run.id)).toMatchObject({ prState: "merged" });
+    expect(await t.kinds(item.id)).not.toContain("work_stopped");
+    expect(t.bodies(item)).toEqual([`PR merged: ${url}`]);
+    const checks = await runInDurableObject(t.stub, (_a: ProjectAgent, state) => state.storage.list({ prefix: "closedCheck:" }));
+    expect(checks.size).toBe(0);
+    // Nothing is left open or to settle: the check stops.
+    expect(await t.alarmAt()).toBeNull();
+  });
+
+  test.each(["reopened", "moved"] as const)("a ticket %s after a close GitHub couldn't settle forgets the close", async (kind) => {
+    const t = await prSetup();
+    const n = kind === "reopened" ? 88 : 89;
+    const { item } = await t.withPr("pr_open", n);
+    t.prs.delete(n);
+    await t.send(closeTo(t, item, "s-done"));
+    expect(await getItem(db, item.id)).toMatchObject({ state: "pr_open" });
+
+    // Reopened (or moved back to In Review) while GitHub was down.
+    await t.send(kind === "reopened" ? t.event("reopened", item.externalId) : moveTo(t, item, "s-rev"));
+    t.prs.set(n, { state: "open", merged: false });
+    t.advance(15 * MINUTE);
+    await t.alarm();
+
+    expect(await getItem(db, item.id)).toMatchObject({ state: "pr_open" });
+    expect(await t.kinds(item.id)).not.toContain("work_stopped");
+    expect(t.bodies(item)).toEqual([]);
+  });
+
+  test("a paused project still runs the PR safety check and re-arms it", async () => {
+    const t = await prSetup();
+    const pid = t.project.id;
+    const { item, url } = await t.withPr("pr_open", 94);
+    await t.stub.setPaused(pid, true);
+    await t.stub.deliverTicketUpdates(pid);
+    expect(await t.alarmAt()).toBe(t.clock.t + 15 * MINUTE);
+
+    t.advance(15 * MINUTE);
+    await t.alarm();
+    expect(t.looked).toEqual([94]);
+    expect(await t.alarmAt()).toBe(t.clock.t + 15 * MINUTE);
+
+    t.prs.set(94, { state: "closed", merged: true });
+    t.advance(15 * MINUTE);
+    await t.alarm();
+    expect(t.looked).toEqual([94, 94]);
+    expect(await getItem(db, item.id)).toMatchObject({ state: "merged" });
+    expect(t.bodies(item)).toEqual([`PR merged: ${url}`]);
+    expect(await t.alarmAt()).toBeNull();
   });
 
   test("moves of a triaging item are ignored; closing it still drops it with a comment", async () => {

@@ -17,7 +17,8 @@ const SECRETS: [RegExp, string][] = [
   [/\blin_(?:api|oauth)_[A-Za-z0-9]{10,}/g, "[redacted]"],
   [/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "[redacted]"],
   // Credentials in a URL: https://user:secret@host, https://x-access-token:TOKEN@host
-  [/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, "$1[redacted]@"],
+  // (The scheme's length is bounded: unbounded, a long run of scheme characters made this quadratic.)
+  [/(\b[a-z][a-z0-9+.-]{0,30}:\/\/)[^\s/@:]+:[^\s/@]+@/gi, "$1[redacted]@"],
 ];
 
 /**
@@ -31,9 +32,13 @@ export function ticketSafe(text: string): string {
   return out.length > TICKET_TEXT_CHARS ? `${out.slice(0, TICKET_TEXT_CHARS - 1)}…` : out;
 }
 
-/** The build starts: the mapped "starts building" status (or its label), and a comment. */
+/**
+ * The build starts: the PR and failed labels a former attempt left go, then the mapped "starts building"
+ * status (or its label), and a comment.
+ */
 export function buildStartedUpdates(runId: string): NewUpdate[] {
   return [
+    ...[PHIL_LABELS.pr, PHIL_LABELS.failed].map((label): NewUpdate => ({ key: `run:${runId}:start:unlabel:${label}`, kind: "remove_label", label })),
     { key: `run:${runId}:start:status`, kind: "status", step: "building" },
     { key: `run:${runId}:start:comment`, kind: "comment", body: "Started building." },
   ];
@@ -53,20 +58,23 @@ export function prOpenedUpdates(runId: string, prUrl: string): NewUpdate[] {
   ];
 }
 
-/** The run failed: what the project's failure setting asks for, and nothing else. */
+/** The run failed: the building label goes (the build ended), then what the project's failure setting asks for. */
 export function buildFailedUpdates(runId: string, outcome: string, itemId: string, f: FailureSetting): NewUpdate[] {
-  const updates: NewUpdate[] = [];
+  const updates: NewUpdate[] = [{ key: `run:${runId}:failed:unlabel:${PHIL_LABELS.building}`, kind: "remove_label", label: PHIL_LABELS.building }];
   if (f.status === "previous") updates.push({ key: `run:${runId}:failed:status`, kind: "status", step: "previous" });
   if (f.label) updates.push({ key: `run:${runId}:failed:label`, kind: "add_label", label: PHIL_LABELS.failed });
   if (f.comment) updates.push({ key: `run:${runId}:failed:comment`, kind: "comment", body: `Phil's build failed: ${ticketSafe(outcome)}\n\nDetails: ${itemUrl(itemId)}` });
   return updates;
 }
 
-/** Retry from the factory: the failed label goes, and a comment. `attempt` is the new run's number. */
-export function retryUpdates(itemId: string, attempt: number): NewUpdate[] {
+/**
+ * Retry from the factory: the failed label goes, and a comment. `retryId` is one per Retry request (a Retry
+ * stopped before its attempt started, then retried, is a new one: its comment must post too).
+ */
+export function retryUpdates(itemId: string, retryId: string): NewUpdate[] {
   return [
-    { key: `item:${itemId}:retry:${attempt}:unlabel`, kind: "remove_label", label: PHIL_LABELS.failed },
-    { key: `item:${itemId}:retry:${attempt}:comment`, kind: "comment", body: "Retrying." },
+    { key: `item:${itemId}:retry:${retryId}:unlabel`, kind: "remove_label", label: PHIL_LABELS.failed },
+    { key: `item:${itemId}:retry:${retryId}:comment`, kind: "comment", body: "Retrying." },
   ];
 }
 

@@ -22,6 +22,7 @@ export type PrClosedResult = "recorded" | "already" | "unknown";
  * A PR opened before ticket sync (pr_state `legacy`, migration 0009) that GitHub dates closed before sync
  * started (`closedAt` < the run's prSyncFrom) is recorded quietly: runs and item as above, but nothing goes
  * to the ticket. Without a `closedAt` (the webhook, which reports a close as it happens) it is told in full.
+ * Nor is anything queued for an item dropped because its ticket was deleted.
  * "unknown" when no run of the project has that PR; "already" when it was recorded before.
  */
 export async function prClosed(
@@ -48,10 +49,23 @@ export async function prClosed(
     // An item retried since (after a Stop, its PR left open) is on a newer attempt: this PR no longer moves it.
     const current = (await latestRun(db, item.id))?.prNumber === pr.number;
     const { moves, updates } = itemChanges(project, item, current, pr);
-    statements.push(...moves, ...(quiet ? [] : enqueueStatements(item, updates, now)));
+    const tell = !quiet && !(await ticketDeleted(db, item));
+    statements.push(...moves, ...(tell ? enqueueStatements(item, updates, now) : []));
   }
   await db.batch(statements);
   return "recorded";
+}
+
+// The item was dropped because its ticket was deleted: nothing can be written to it (and a write would only
+// fail, and email).
+async function ticketDeleted(db: SqlDb, item: Item): Promise<boolean> {
+  if (item.state !== "dropped") return false;
+  const row = await db.first<{ reason: string | null }>(
+    `SELECT json_extract(detail_json, '$.reason') AS reason FROM item_events
+     WHERE item_id = ? AND kind = 'dropped' ORDER BY at DESC, rowid DESC LIMIT 1`,
+    [item.id],
+  );
+  return row?.reason === "deleted";
 }
 
 // What the close does to the item (moves: its state, its events) and what the ticket hears (updates).

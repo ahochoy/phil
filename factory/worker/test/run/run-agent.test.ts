@@ -460,6 +460,8 @@ describe("RunAgent", { timeout: 30_000 }, () => {
     // The ticket's updates are queued for the project to deliver; the run posts nothing itself.
     expect(t.adapter.comments).toEqual([]);
     expect(await t.queuedKeys()).toEqual([
+      `run:${t.run.id}:start:unlabel:phil-pr`,
+      `run:${t.run.id}:start:unlabel:phil-failed`,
       `run:${t.run.id}:start:status`,
       `run:${t.run.id}:start:comment`,
       `run:${t.run.id}:pr:unlabel`,
@@ -649,8 +651,11 @@ describe("RunAgent", { timeout: 30_000 }, () => {
     expect(t.finished).toEqual([t.project.id]);
     // The default failure setting: the label and a comment with the outcome and the item's link.
     expect(await t.queuedKeys()).toEqual([
+      `run:${t.run.id}:start:unlabel:phil-pr`,
+      `run:${t.run.id}:start:unlabel:phil-failed`,
       `run:${t.run.id}:start:status`,
       `run:${t.run.id}:start:comment`,
+      `run:${t.run.id}:failed:unlabel:phil-building`,
       `run:${t.run.id}:failed:label`,
       `run:${t.run.id}:failed:comment`,
     ]);
@@ -1254,7 +1259,12 @@ describe("RunAgent", { timeout: 30_000 }, () => {
   describe("ticket updates", () => {
     test("a fresh start enqueues the building status and Started building. once, even when replayed", async () => {
       const t = await setup();
-      const start = [`run:${t.run.id}:start:status`, `run:${t.run.id}:start:comment`];
+      const start = [
+        `run:${t.run.id}:start:unlabel:phil-pr`,
+        `run:${t.run.id}:start:unlabel:phil-failed`,
+        `run:${t.run.id}:start:status`,
+        `run:${t.run.id}:start:comment`,
+      ];
       expect(await t.queuedKeys()).toEqual(start);
       expect(t.poked).toEqual([t.project.id]);
 
@@ -1264,6 +1274,8 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect(await t.queuedKeys()).toEqual(start);
       const rows = await db.all<{ kind: string; payload_json: string }>("SELECT kind, payload_json FROM ticket_updates WHERE item_id = ? ORDER BY seq", [t.item.id]);
       expect(rows.map((r) => [r.kind, JSON.parse(r.payload_json)])).toEqual([
+        ["remove_label", { label: "phil-pr" }],
+        ["remove_label", { label: "phil-failed" }],
         ["status", { step: "building" }],
         ["comment", { body: "Started building." }],
       ]);
@@ -1292,7 +1304,13 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       const question = refusalText(WEEK_REFUSAL, "paused");
       const waiting = `Phil is waiting on you: ${question}\n\nAnswer in the factory: https://factory.philagent.dev/items/${t.item.id}`;
       await t.drive();
-      expect(await t.queuedKeys()).toEqual([`run:${t.run.id}:start:status`, `run:${t.run.id}:start:comment`, `run:${t.run.id}:pause:1`]);
+      expect(await t.queuedKeys()).toEqual([
+        `run:${t.run.id}:start:unlabel:phil-pr`,
+        `run:${t.run.id}:start:unlabel:phil-failed`,
+        `run:${t.run.id}:start:status`,
+        `run:${t.run.id}:start:comment`,
+        `run:${t.run.id}:pause:1`,
+      ]);
       expect(await t.queuedComments()).toEqual(["Started building.", waiting]);
 
       // A second alarm over the same pause adds nothing.
@@ -1345,7 +1363,11 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       });
       t.sandbox.scriptFirst(`${BASE_GIT} diff`, { stdout: "" });
       await t.drive();
-      expect((await t.queuedKeys()).filter((k) => k.includes(":failed:"))).toEqual([`run:${t.run.id}:failed:status`, `run:${t.run.id}:failed:comment`]);
+      expect((await t.queuedKeys()).filter((k) => k.includes(":failed:"))).toEqual([
+        `run:${t.run.id}:failed:unlabel:phil-building`,
+        `run:${t.run.id}:failed:status`,
+        `run:${t.run.id}:failed:comment`,
+      ]);
       expect(await t.queuedComments()).toEqual([
         "Started building.",
         `Phil's build failed: No changes made\n\nDetails: https://factory.philagent.dev/items/${t.item.id}`,

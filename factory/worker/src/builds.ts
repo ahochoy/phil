@@ -401,7 +401,7 @@ export async function retryBuild(d: BuildDeps, projectId: string, itemId: string
   const now = d.now();
   await d.db.batch([
     { sql: "UPDATE items SET state = ?, build_queued_at = ?, updated_at = ? WHERE id = ?", params: ["ready", now, Date.now(), item.id] },
-    ...enqueueStatements(item, retryUpdates(item.id, (latest?.attempt ?? 0) + 1), now),
+    ...enqueueStatements(item, retryUpdates(item.id, crypto.randomUUID()), now),
   ]);
   await rememberRetryNote(d.storage, item.id, note, latest?.attempt ?? 0);
   await appendEvent(d.db, item.id, "retry_requested", { note });
@@ -419,19 +419,20 @@ export async function rememberRetryNote(storage: DurableObjectStorage, itemId: s
 }
 
 // An item whose latest run opened a pull request is retried only once that PR was closed without merging. A
-// close or merge already recorded (webhook or safety check, ticket-sync/pr.ts) is taken as it is; otherwise
-// GitHub is asked.
+// merge already recorded (webhook or safety check, ticket-sync/pr.ts) is final; otherwise GitHub is asked,
+// since a PR recorded closed may have been reopened. Only when GitHub can't be reached is a recorded close
+// taken as it is.
 async function refusePrRetry(d: BuildDeps, projectId: string, latest: Run | null): Promise<BuildResult | null> {
   const project = await getProject(d.db, projectId);
   if (!project) return refuse(404, "No such project");
   if (!latest || latest.prNumber === null) return refuse(409, "This item has no pull request");
-  if (latest.prState === "closed") return null;
   if (latest.prState === "merged") return refuse(409, "Its pull request was merged: there is nothing to retry");
   let pr: { state: "open" | "closed"; merged: boolean };
   try {
     pr = await d.github().getPullRequest(project.repo, latest.prNumber);
   } catch (err) {
     logFailure("build.pr_lookup_failed", { runId: latest.id }, err);
+    if (latest.prState === "closed") return null;
     return refuse(502, "Phil couldn't check the pull request on GitHub. Try again.");
   }
   if (pr.state !== "closed" || pr.merged) return refuse(409, "Only a pull request closed without merging can be retried");

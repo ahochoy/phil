@@ -533,7 +533,8 @@ export function ItemDetail() {
           setStopOpen(false);
           void load();
         }}
-      />      {item.state === "ready" && item.buildQueuedAt !== null && !active && <Text c="dimmed">Queued to build.</Text>}
+      />
+      {item.state === "ready" && item.buildQueuedAt !== null && !active && <Text c="dimmed">Queued to build.</Text>}
 
       {run && prHref && (
         <Group gap="xs">
