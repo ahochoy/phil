@@ -10,6 +10,7 @@ const EVENT_LABEL: Record<NotifyEventKind, string> = {
   needs_you: "A build needs me",
   pr_opened: "A pull request was opened",
   build_failed: "A build failed",
+  ticket_sync_failed: "Ticket sync failed",
 };
 
 export function NotificationSettings() {

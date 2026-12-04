@@ -1,7 +1,7 @@
-import { Alert, Button, Fieldset, Group, Input, NativeSelect, Stack, Text, Textarea, TextInput, Title } from "@mantine/core";
+import { Alert, Button, Checkbox, Fieldset, Group, Input, NativeSelect, Radio, Stack, Text, Textarea, TextInput, Title } from "@mantine/core";
 import { useEffect, useState, type ChangeEvent, type FormEvent } from "react";
 import { useNavigate, useParams } from "react-router";
-import { api, STEPS, type Project, type ProjectInput, type Registry, type SourceKind, type Step } from "../api";
+import { api, STEPS, type Project, type ProjectInput, type Registry, type SourceKind, type Step, type TicketStatus, type TicketSyncSettings } from "../api";
 
 type Values = {
   name: string;
@@ -74,11 +74,17 @@ function fromProject(project: Project): Values {
   };
 }
 
-function toInput(values: Values, existing: Project | null): ProjectInput {
+/** The Ticket sync section's state: the mapping in use, and whether it was changed on this page. */
+type SyncState = { settings: TicketSyncSettings; dirty: boolean };
+
+function toInput(values: Values, existing: Project | null, sync: SyncState | null): ProjectInput {
   const models: Partial<Record<Step, string>> = {};
   for (const step of STEPS) if (values.models[step].trim()) models[step] = values.models[step].trim();
   // settings replaces the whole object on the server: keep the parts this form does not edit.
-  const { models: _old, actionMode: _oldMode, buildBudgetUsd: _oldBudget, registries: _oldRegistries, ...rest } = existing?.settings ?? {};
+  const { models: _old, actionMode: _oldMode, buildBudgetUsd: _oldBudget, registries: _oldRegistries, ticketSync: oldSync, ...rest } = existing?.settings ?? {};
+  // Like the budget, the default mapping is stored as the key being absent, unless the project already saved one
+  // or it was changed here. When the statuses could not be loaded the saved mapping is passed on as it was.
+  const ticketSync = sync ? (oldSync !== undefined || sync.dirty ? sync.settings : undefined) : oldSync;
   // The default budget is stored as the key being absent, unless the project already had one set. The server
   // checks the amount; the form only passes on what was typed (an empty or non-numeric box is NaN and is dropped).
   const budget = values.buildBudget.trim() === "" ? Number.NaN : Number(values.buildBudget);
@@ -89,6 +95,7 @@ function toInput(values: Values, existing: Project | null): ProjectInput {
     ...(Object.keys(models).length > 0 ? { models } : {}),
     ...(values.actionMode === "trusted" ? { actionMode: "trusted" as const } : {}),
     ...(keepBudget && Number.isFinite(budget) ? { buildBudgetUsd: budget } : {}),
+    ...(ticketSync ? { ticketSync } : {}),
     ...(values.registries.length > 0 ? { registries: REGISTRIES.map((r) => r.id).filter((id) => values.registries.includes(id)) } : {}),
   };
   const parent = values.sourceKind === "linear" ? values.sourceParentRef.trim() : "";
@@ -115,6 +122,29 @@ export function ProjectForm() {
   const [loading, setLoading] = useState(Boolean(id));
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [statuses, setStatuses] = useState<TicketStatus[]>([]);
+  const [sync, setSync] = useState<SyncState | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+
+  // The ticket statuses come from the ticket system, so they load apart from the project and may fail alone.
+  useEffect(() => {
+    if (!id) return;
+    let live = true;
+    api.getTicketSync(id).then(
+      (result) => {
+        if (!live) return;
+        setStatuses(result.statuses);
+        setSync({ settings: result.settings, dirty: false });
+      },
+      (err) => {
+        if (!live) return;
+        setSyncError(err instanceof Error ? err.message : "unknown error");
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [id]);
 
   useEffect(() => {
     if (!id) return;
@@ -144,6 +174,16 @@ export function ProjectForm() {
 
   const set = <K extends keyof Values>(key: K, value: Values[K]) => setValues((v) => ({ ...v, [key]: value }));
 
+  const changeSync = (change: (s: TicketSyncSettings) => TicketSyncSettings) =>
+    setSync((s) => (s ? { settings: change(s.settings), dirty: true } : s));
+  const statusOptions = [{ value: "", label: "No status change" }, ...statuses.map((s) => ({ value: s.id, label: s.name }))];
+  const syncControls: { key: "building" | "prOpened" | "prMerged"; label: string }[] = [
+    { key: "building", label: "Phil starts building" },
+    { key: "prOpened", label: "PR opened" },
+    { key: "prMerged", label: "PR merged" },
+  ];
+  const syncDisabled = !sync;
+
   async function submit(event: FormEvent) {
     event.preventDefault();
     // The server checks the upper limit; an empty or non-positive budget is caught here rather than quietly dropped.
@@ -154,7 +194,7 @@ export function ProjectForm() {
     setSaving(true);
     setError(null);
     try {
-      const input = toInput(values, existing);
+      const input = toInput(values, existing, sync);
       if (id) {
         await api.updateProject(id, input);
         navigate(`/projects/${id}`);
@@ -257,6 +297,58 @@ export function ProjectForm() {
             ))}
           </Input>
         </Input.Wrapper>
+        {id && (
+          <Fieldset legend={`Ticket sync — ${values.name} (${values.sourceKind === "linear" ? "Linear" : "GitHub"}: ${values.sourceRef})`}>
+            <Stack gap="xs">
+              {syncError && (
+                <Alert color="yellow" role="alert">
+                  Couldn't load the ticket statuses: {syncError}. Ticket sync can't be changed now; the rest of the form still saves.
+                </Alert>
+              )}
+              {syncControls.map(({ key, label }) => (
+                <NativeSelect
+                  key={key}
+                  label={label}
+                  data={statusOptions}
+                  disabled={syncDisabled}
+                  value={sync?.settings[key] ?? ""}
+                  onChange={(e) => {
+                    const value = e.currentTarget.value || null;
+                    changeSync((s) => ({ ...s, [key]: value }));
+                  }}
+                />
+              ))}
+              <Radio.Group
+                label="When Phil's build fails:"
+                value={sync?.settings.onFailure.status ?? "keep"}
+                onChange={(status) => changeSync((s) => ({ ...s, onFailure: { ...s.onFailure, status: status as "keep" | "previous" } }))}
+              >
+                <Stack gap={4} mt={4}>
+                  <Radio value="keep" label="Keep as is" disabled={syncDisabled} />
+                  <Radio value="previous" label="Return to previous status" disabled={syncDisabled} />
+                </Stack>
+              </Radio.Group>
+              <Checkbox
+                label='Add label "phil-failed"'
+                disabled={syncDisabled}
+                checked={sync?.settings.onFailure.label ?? true}
+                onChange={(e) => {
+                  const label = e.currentTarget.checked;
+                  changeSync((s) => ({ ...s, onFailure: { ...s.onFailure, label } }));
+                }}
+              />
+              <Checkbox
+                label="Comment with the reason"
+                disabled={syncDisabled}
+                checked={sync?.settings.onFailure.comment ?? true}
+                onChange={(e) => {
+                  const comment = e.currentTarget.checked;
+                  changeSync((s) => ({ ...s, onFailure: { ...s.onFailure, comment } }));
+                }}
+              />
+            </Stack>
+          </Fieldset>
+        )}
         <Fieldset legend="Model overrides (blank uses the default)">
           <Stack gap="xs">
             {STEPS.map((step) => (

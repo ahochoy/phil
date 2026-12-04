@@ -1,10 +1,122 @@
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
+import type { TicketStatus, TicketSyncSettings } from "../api";
 import { project, renderRoute, stubFetch } from "../test/utils";
 import { ProjectForm } from "./ProjectForm";
 
+const statuses: TicketStatus[] = [
+  { id: "s-todo", name: "Todo", type: "unstarted" },
+  { id: "s-prog", name: "In Progress", type: "started" },
+  { id: "s-rev", name: "In Review", type: "started" },
+  { id: "s-done", name: "Done", type: "completed" },
+];
+const defaults: TicketSyncSettings = {
+  building: "s-prog",
+  prOpened: "s-rev",
+  prMerged: "s-done",
+  onFailure: { status: "keep", label: true, comment: true },
+};
+const ticketSyncStub = (over: { saved?: boolean; settings?: TicketSyncSettings } = {}) => ({
+  "GET /api/projects/p1/ticket-sync": { body: { statuses, settings: over.settings ?? defaults, saved: over.saved ?? false } },
+});
+
 describe("ProjectForm", () => {
+  it("the edit page pre-fills Ticket sync from the defaults and saves nothing for it when untouched", async () => {
+    const fetchMock = stubFetch({
+      "GET /api/projects": { body: { projects: [project] } },
+      ...ticketSyncStub(),
+      "PATCH /api/projects/p1": { body: { project } },
+    });
+    renderRoute(<ProjectForm />, "/projects/:id/edit", "/projects/p1/edit");
+    const user = userEvent.setup();
+    expect(await screen.findByDisplayValue("Acme app")).toBeInTheDocument();
+    expect(await screen.findByText(`Ticket sync — Acme app (Linear: ${project.sourceRef})`)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByLabelText("Phil starts building")).toHaveValue("s-prog"));
+    expect(screen.getByLabelText("PR opened")).toHaveValue("s-rev");
+    expect(screen.getByLabelText("PR merged")).toHaveValue("s-done");
+    const options = [...(screen.getByLabelText("PR opened") as HTMLSelectElement).options].map((o) => o.textContent);
+    expect(options).toEqual(["No status change", "Todo", "In Progress", "In Review", "Done"]);
+    expect(screen.getByLabelText("Keep as is")).toBeChecked();
+    expect(screen.getByLabelText('Add label "phil-failed"')).toBeChecked();
+    expect(screen.getByLabelText("Comment with the reason")).toBeChecked();
+
+    await user.click(screen.getByRole("button", { name: "Save project" }));
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PATCH")).toBe(true));
+    const patch = fetchMock.mock.calls.find(([, init]) => init?.method === "PATCH")!;
+    expect(JSON.parse(String(patch[1]?.body)).settings).not.toHaveProperty("ticketSync");
+  });
+
+  it("changing PR opened to No status change saves ticketSync with prOpened null", async () => {
+    const fetchMock = stubFetch({
+      "GET /api/projects": { body: { projects: [project] } },
+      ...ticketSyncStub(),
+      "PATCH /api/projects/p1": { body: { project } },
+    });
+    renderRoute(<ProjectForm />, "/projects/:id/edit", "/projects/p1/edit");
+    const user = userEvent.setup();
+    await waitFor(() => expect(screen.getByLabelText("PR opened")).toHaveValue("s-rev"));
+    await user.selectOptions(screen.getByLabelText("PR opened"), "No status change");
+    await user.click(screen.getByLabelText("Return to previous status"));
+    await user.click(screen.getByLabelText("Comment with the reason"));
+    await user.click(screen.getByRole("button", { name: "Save project" }));
+
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PATCH")).toBe(true));
+    const patch = fetchMock.mock.calls.find(([, init]) => init?.method === "PATCH")!;
+    expect(JSON.parse(String(patch[1]?.body)).settings.ticketSync).toEqual({
+      building: "s-prog",
+      prOpened: null,
+      prMerged: "s-done",
+      onFailure: { status: "previous", label: true, comment: false },
+    });
+  });
+
+  it("a saved Ticket sync mapping is sent again untouched", async () => {
+    const saved = { ...defaults, prMerged: null };
+    const existing = { ...project, settings: { ...project.settings, ticketSync: saved } };
+    const fetchMock = stubFetch({
+      "GET /api/projects": { body: { projects: [existing] } },
+      ...ticketSyncStub({ saved: true, settings: saved }),
+      "PATCH /api/projects/p1": { body: { project: existing } },
+    });
+    renderRoute(<ProjectForm />, "/projects/:id/edit", "/projects/p1/edit");
+    await waitFor(() => expect(screen.getByLabelText("PR merged")).toHaveValue(""));
+    await userEvent.setup().click(screen.getByRole("button", { name: "Save project" }));
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PATCH")).toBe(true));
+    const patch = fetchMock.mock.calls.find(([, init]) => init?.method === "PATCH")!;
+    expect(JSON.parse(String(patch[1]?.body)).settings.ticketSync).toEqual(saved);
+  });
+
+  it("a failure loading statuses shows an alert and still saves the rest of the form", async () => {
+    const existing = { ...project, settings: { ...project.settings, ticketSync: defaults } };
+    const fetchMock = stubFetch({
+      "GET /api/projects": { body: { projects: [existing] } },
+      "GET /api/projects/p1/ticket-sync": { status: 502, body: { error: "Linear is unreachable" } },
+      "PATCH /api/projects/p1": { body: { project: existing } },
+    });
+    renderRoute(<ProjectForm />, "/projects/:id/edit", "/projects/p1/edit");
+    const user = userEvent.setup();
+    expect(await screen.findByText(/Couldn't load the ticket statuses: Linear is unreachable/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Phil starts building")).toBeDisabled();
+    expect(screen.getByLabelText("Keep as is")).toBeDisabled();
+
+    await user.clear(screen.getByLabelText("Name"));
+    await user.type(screen.getByLabelText("Name"), "Renamed");
+    await user.click(screen.getByRole("button", { name: "Save project" }));
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PATCH")).toBe(true));
+    const patch = fetchMock.mock.calls.find(([, init]) => init?.method === "PATCH")!;
+    const body = JSON.parse(String(patch[1]?.body));
+    expect(body.name).toBe("Renamed");
+    expect(body.settings.ticketSync).toEqual(defaults);
+  });
+
+  it("the new project page has no Ticket sync section", async () => {
+    stubFetch({});
+    renderRoute(<ProjectForm />, "/projects/new");
+    expect(screen.getByLabelText("Name")).toBeInTheDocument();
+    expect(screen.queryByText(/Ticket sync/)).not.toBeInTheDocument();
+  });
+
   it("shows the 409 overlap message", async () => {
     const fetchMock = stubFetch({
       "POST /api/projects": { status: 409, body: { error: "another project already covers this source" } },
@@ -33,6 +145,7 @@ describe("ProjectForm", () => {
     const withPayloads = { ...project, settings: { ...project.settings, logPayloads: false } };
     const fetchMock = stubFetch({
       "GET /api/projects": { body: { projects: [withPayloads] } },
+      ...ticketSyncStub(),
       "PATCH /api/projects/p1": { body: { project: withPayloads } },
     });
     renderRoute(<ProjectForm />, "/projects/:id/edit", "/projects/p1/edit");
@@ -54,6 +167,7 @@ describe("ProjectForm", () => {
     const existing = { ...project, settings: { ...project.settings, buildBudgetUsd: 3, registries: ["go" as const] } };
     const fetchMock = stubFetch({
       "GET /api/projects": { body: { projects: [existing, { ...project, id: "p2" }] } },
+      ...ticketSyncStub(),
       "PATCH /api/projects/p1": { body: { project: existing } },
     });
     renderRoute(<ProjectForm />, "/projects/:id/edit", "/projects/p1/edit");
@@ -103,6 +217,7 @@ describe("ProjectForm", () => {
   it("edits a Linear project: parent ref shown, model overrides sent, status pause is a PATCH", async () => {
     const fetchMock = stubFetch({
       "GET /api/projects": { body: { projects: [project] } },
+      ...ticketSyncStub(),
       "PATCH /api/projects/p1": { body: { project: { ...project, name: "Renamed" } } },
     });
     renderRoute(<ProjectForm />, "/projects/:id/edit", "/projects/p1/edit");

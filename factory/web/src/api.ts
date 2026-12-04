@@ -6,7 +6,17 @@ export type Step = "converse" | "readiness" | "triage" | "classify_mention" | "m
 export const STEPS: Step[] = ["converse", "readiness", "triage", "classify_mention", "match_ticket", "plan", "build", "review", "review_strong"];
 
 export type Registry = "npm" | "pypi" | "crates" | "go" | "rubygems";
+/** A ticket system's status (worker/src/tickets/types.ts). */
+export type TicketStatus = { id: string; name: string; type: "triage" | "backlog" | "unstarted" | "started" | "completed" | "canceled" };
+/** Which ticket status Phil moves a ticket to at each step; null means no change (worker/src/ticket-sync/mapping.ts). */
+export type TicketSyncSettings = {
+  building: string | null;
+  prOpened: string | null;
+  prMerged: string | null;
+  onFailure: { status: "keep" | "previous"; label: boolean; comment: boolean };
+};
 export type ProjectSettings = {
+  ticketSync?: TicketSyncSettings;
   models?: Partial<Record<Step, string>>;
   trace?: boolean;
   logPayloads?: boolean;
@@ -132,8 +142,8 @@ export type Chat = { id: string; projectId: string; title: string; itemId: strin
 
 /** The factory budget and email alerts (worker/src/db/budget.ts, budget/ledger.ts). */
 export type BudgetSettings = { weekLimitUsd: number; monthLimitUsd: number; thresholds: number[]; timezone: string };
-export type NotifyEventKind = "budget_threshold" | "budget_reached" | "needs_you" | "pr_opened" | "build_failed";
-export const NOTIFY_EVENT_KINDS: NotifyEventKind[] = ["budget_threshold", "budget_reached", "needs_you", "pr_opened", "build_failed"];
+export type NotifyEventKind = "budget_threshold" | "budget_reached" | "needs_you" | "pr_opened" | "build_failed" | "ticket_sync_failed";
+export const NOTIFY_EVENT_KINDS: NotifyEventKind[] = ["budget_threshold", "budget_reached", "needs_you", "pr_opened", "build_failed", "ticket_sync_failed"];
 export type NotificationSettings = { enabled: boolean; email: string; events: Record<NotifyEventKind, boolean> };
 export type NotificationLog = {
   id: string;
@@ -201,6 +211,8 @@ export const api = {
   createProject: async (input: ProjectInput) => (await request<{ project: Project }>("POST", "/api/projects", input)).project,
   updateProject: async (id: string, patch: Partial<ProjectInput>) =>
     (await request<{ project: Project }>("PATCH", `/api/projects/${encodeURIComponent(id)}`, patch)).project,
+  getTicketSync: (projectId: string) =>
+    request<{ statuses: TicketStatus[]; settings: TicketSyncSettings; saved: boolean }>("GET", `/api/projects/${encodeURIComponent(projectId)}/ticket-sync`),
   listItems: async (projectId: string) =>
     (await request<{ items: QueueItem[] }>("GET", `/api/projects/${encodeURIComponent(projectId)}/items`)).items,
   /** `after` is the id of the last feed line already held: the response carries only the lines past it. */

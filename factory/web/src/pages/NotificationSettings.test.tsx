@@ -8,7 +8,7 @@ import { NotificationSettings } from "./NotificationSettings";
 const settings: Settings = {
   enabled: true,
   email: "andrew@example.com",
-  events: { budget_threshold: true, budget_reached: true, needs_you: true, pr_opened: true, build_failed: true },
+  events: { budget_threshold: true, budget_reached: true, needs_you: true, pr_opened: true, build_failed: true, ticket_sync_failed: true },
 };
 
 function log(id: string, subject: string, status: NotificationLog["status"], over: Partial<NotificationLog> = {}): NotificationLog {
