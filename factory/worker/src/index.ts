@@ -3,6 +3,7 @@ import { errorResponse, handleApi } from "./api";
 import type { Env } from "./env";
 import { handleWebhook } from "./webhooks";
 
+export { Ledger } from "./budget/ledger";
 export { ProjectAgent } from "./project-agent";
 export { RunAgent } from "./run/run-agent";
 export { CodeSandbox } from "./run/sandbox";

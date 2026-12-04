@@ -193,6 +193,9 @@ export class ProjectAgent extends DurableObject<Env> {
     return this.onBuilds(projectId, (d) => builds.pumpBuilds(d, projectId));
   }
 
+  // The Ledger calls this when the factory budget frees up after refusing this project; Task 7 fills it in.
+  async budgetReleased(_projectId: string): Promise<void> {}
+
   /** Fills the build slot if it is free. */
   pumpBuilds(projectId: string): Promise<void> {
     return this.onBuilds(projectId, (d) => builds.pumpBuilds(d, projectId));

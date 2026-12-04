@@ -97,7 +97,7 @@ type InFlightCall = { usd: number; expiresAt: number };
 
 // A reservation not settled by then is let go (the call's outbound request was lost): longer than any
 // one model call takes.
-const MODEL_CALL_HOLD_MS = 10 * 60_000;
+export const MODEL_CALL_HOLD_MS = 10 * 60_000;
 
 /** How a run ended, recorded before finish applies it. `item` is the item's state for a stop by the user. */
 type Ending = { status: Run["status"]; outcome: string; endedAt: number; stageTimes?: Run["stageTimes"]; item?: "stopped" };
