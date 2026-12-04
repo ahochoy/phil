@@ -1024,6 +1024,39 @@ describe("linearAdapter statuses and sync comments", () => {
     expect(gqlCalls(calls).some((c) => c.json!.query.startsWith("mutation"))).toBe(false);
   });
 
+  test("out-of-scope writes and a malformed id fail with errors that are not retryable", async () => {
+    const outOfScope = makeFetch((c) =>
+      c.json!.query.includes(STATES_QUERY_MARK) ? STATES : { data: { issue: { team: { id: OTHER_TEAM }, project: { id: PROJECT } } } },
+    );
+    const adapter = adapterFor(outOfScope.impl);
+    const writes = [
+      () => adapter.setStatus(ISSUE, "s-prog"),
+      () => adapter.postComment(ISSUE, "x"),
+      () => adapter.addLabel(ISSUE, "phil-pr"),
+      () => adapter.removeLabel(ISSUE, "phil-pr"),
+    ];
+    for (const write of writes) {
+      const error = await write().catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(TicketApiError);
+      expect((error as Error).message).toBe("issue out of scope");
+      expect(isRetryable(error)).toBe(false);
+    }
+    const malformed = await adapter.postComment("not-a-uuid", "x").catch((e: unknown) => e);
+    expect((malformed as Error).message).toBe("invalid issue id");
+    expect(isRetryable(malformed)).toBe(false);
+  });
+
+  test("an issueUpdate that reports success: false is a non-retryable TicketApiError", async () => {
+    const { impl } = makeFetch((c) => {
+      if (c.json!.query.includes(STATES_QUERY_MARK)) return STATES;
+      if (c.json!.query.includes(SCOPE_QUERY_MARK)) return IN_SCOPE;
+      return { data: { issueUpdate: { success: false } } };
+    });
+    const error = await adapterFor(impl).setStatus(ISSUE, "s-prog").catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(TicketApiError);
+    expect(isRetryable(error)).toBe(false);
+  });
+
   test("commentIdFor is a stable version 4 UUID that differs by key", async () => {
     const a = await commentIdFor("item-1:started");
     expect(a).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);

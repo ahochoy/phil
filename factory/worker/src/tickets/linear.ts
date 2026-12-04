@@ -401,7 +401,7 @@ const asPriority = (p: number | null | undefined): Priority | null => (p === 0 |
 const COMMENT_FIELDS = `comments(first: 100) { nodes { id body createdAt user { id guest } botActor { id } } }`;
 
 function issueId(externalId: string): string {
-  if (!UUID.test(externalId)) throw new Error("invalid issue id");
+  if (!UUID.test(externalId)) throw new TicketApiError("invalid issue id", null, false);
   return externalId;
 }
 
@@ -497,7 +497,7 @@ export function linearAdapter(
       { id: externalId },
       "scope check",
     );
-    if (!data.issue || !inScope(data.issue)) throw new Error("issue out of scope");
+    if (!data.issue || !inScope(data.issue)) throw new TicketApiError("issue out of scope", 404, false);
   }
 
   const toComment = (c: NonNullable<GqlIssue["comments"]>["nodes"][number]): TicketComment => ({
@@ -864,7 +864,7 @@ export function linearAdapter(
       const issue = data.issueUpdate.issue;
       if (!data.issueUpdate.success || !issue) throw new Error("Linear update issue failed: not applied");
       // Checked again on the result: a ticket moved out of scope meanwhile is not handed back as ours.
-      if (!inScope(issue)) throw new Error("issue out of scope");
+      if (!inScope(issue)) throw new TicketApiError("issue out of scope", 404, false);
       return toTicket(issue);
     },
   };
