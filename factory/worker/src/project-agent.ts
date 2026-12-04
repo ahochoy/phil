@@ -24,6 +24,8 @@
 // The factory budget: a pass the Ledger refuses records `budget_wait` and waits, not pending, under the
 // storage key `budgetWait:<itemId>`; a build that doesn't fit doesn't start (builds.ts). When the budget
 // frees, the Ledger calls budgetReleased: paused runs resume, the slot is filled, and waiting items wake.
+// A mention is never refused; one whose classification found the Ledger unreachable is kept and
+// classified again from the alarm, with backoff (deferMention).
 //
 // Chat: the web app opens a WebSocket here (fetch, then the hibernation API's webSocketMessage). Each
 // chat message runs the chat graph through the same serial chain; a filed chat hands its item to triage
@@ -35,7 +37,7 @@ import "./langgraph-runtime";
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import { DurableObject } from "cloudflare:workers";
 import { z } from "zod";
-import { FactoryBudgetError, ledgerFor } from "./budget/hold";
+import { BUDGET_UNAVAILABLE_TEXT, FactoryBudgetError, FactoryBudgetUnavailableError, ledgerFor } from "./budget/hold";
 import type { LedgerPort } from "./budget/ledger";
 import * as builds from "./builds";
 import { type ChangesCard, closedRefusal } from "./chat/changes";
@@ -123,6 +125,13 @@ export type AgentHooks = {
 // After the nth consecutive triage error, the next attempt waits RETRY_DELAYS_MS[n - 1]. One more
 // error after the last delay parks the item until a trusted pick_up or recheck mention.
 const RETRY_DELAYS_MS = [2, 4, 8, 16, 32].map((minutes) => minutes * 60_000);
+
+// Mentions whose classification found the Ledger unreachable, kept to classify again:
+// `mentionRetry:<deliveryId>`. `tries`: failed in a row so far; `at`: when it is next due.
+const MENTION_RETRY = "mentionRetry:";
+type MentionRetry = { event: TicketEvent; firstAt: number; tries: number; at: number };
+// A mention the Ledger still can't check this long after it came is given up (mention_failed).
+const MENTION_GIVE_UP_MS = 24 * 3600_000;
 // Events that end a run of triage errors: a pass that finished (asked, ready, or ended on a recorded
 // check_failed), or an un-park. Mid-pass events (`triaged`, `checked`) don't: a pass that triages and
 // then throws in readiness (a provider 429 or timeout) is still a failed pass. Nor does `post_failed`:
@@ -205,17 +214,18 @@ export class ProjectAgent extends DurableObject<Env> {
 
   /**
    * The Ledger calls this when the factory budget frees up after refusing this project (and, since a
-   * build that didn't fit leaves the project on its list, every alarm while nothing is reached). Runs
-   * the budget paused are resumed, the slot filled, and items whose pass it refused woken. Each step is
-   * safe to repeat and changes nothing visible when there is nothing to do. Throws if any step failed,
-   * so the Ledger keeps the project waiting and calls again.
+   * build that didn't fit leaves the project on its list, every alarm while nothing is reached). The
+   * builds are pumped (runs the budget paused are resumed once a build fits, and the slot filled; a run
+   * that can't be reached is retried by the pump's own retry), and items whose pass it refused woken.
+   * Each step is safe to repeat and changes nothing visible when there is nothing to do. Throws if the
+   * pump or the wake failed, so the Ledger keeps the project waiting and calls again.
    */
   budgetReleased(projectId: string): Promise<void> {
     return this.serial(async () => {
       await this.ctx.storage.put("projectId", projectId);
       let failure: { err: unknown } | null = null;
       try {
-        await builds.resumeFactoryBudgetRuns(this.builds(), projectId);
+        await builds.pumpBuilds(this.builds(), projectId);
       } catch (err) {
         failure = { err };
       }
@@ -525,7 +535,7 @@ export class ProjectAgent extends DurableObject<Env> {
    * A status reply on an item that needs attention (parked, or its last pass check_failed) says to
    * try `@phil recheck`.
    */
-  private async onMention(project: Project, item: Item | null, event: TicketEvent): Promise<void> {
+  private async onMention(project: Project, item: Item | null, event: TicketEvent, retry?: MentionRetry): Promise<void> {
     if (item?.state === "dropped") {
       let ticket: Awaited<ReturnType<TicketAdapter["getTicket"]>>;
       try {
@@ -555,6 +565,9 @@ export class ProjectAgent extends DurableObject<Env> {
         event.commentBody ?? "",
       ));
     } catch (err) {
+      // The Ledger couldn't be reached (classify_mention is never refused, only this): the mention is
+      // kept and classified again later, not lost.
+      if (err instanceof FactoryBudgetUnavailableError) return this.deferMention(project, item, event, retry);
       await appendEvent(db, item?.id ?? null, "mention_failed", { ticket: event.ticket.externalId, error: errorMessage(err) });
       return;
     }
@@ -584,6 +597,44 @@ export class ProjectAgent extends DurableObject<Env> {
     }
     await this.unpark(item);
     await this.wake(item, false);
+  }
+
+  // Keeps a mention to classify again (storage `mentionRetry:<deliveryId>`), after RETRY_DELAYS_MS[n - 1]
+  // for its nth try in a row (the last delay repeats). One still failing MENTION_GIVE_UP_MS after it
+  // arrived is given up as mention_failed.
+  private async deferMention(project: Project, item: Item | null, event: TicketEvent, prior: MentionRetry | undefined): Promise<void> {
+    const now = this.now();
+    const key = MENTION_RETRY + event.deliveryId;
+    const firstAt = prior?.firstAt ?? now;
+    if (now - firstAt >= MENTION_GIVE_UP_MS) {
+      await this.ctx.storage.delete(key);
+      await appendEvent(this.db, item?.id ?? null, "mention_failed", { ticket: event.ticket.externalId, error: BUDGET_UNAVAILABLE_TEXT });
+      return;
+    }
+    const tries = (prior?.tries ?? 0) + 1;
+    const at = now + RETRY_DELAYS_MS[Math.min(tries, RETRY_DELAYS_MS.length) - 1];
+    // For Phil's developers.
+    console.error("mention.deferred", { ticket: event.ticket.externalId, tries });
+    await this.ctx.storage.put(key, { event, firstAt, tries, at } satisfies MentionRetry);
+    await this.scheduleNext(project.id);
+  }
+
+  // Mentions kept by deferMention whose time has come: classified again, on the item as it is now.
+  private async retryMentions(project: Project): Promise<void> {
+    const now = this.now();
+    for (const [key, retry] of await this.ctx.storage.list<MentionRetry>({ prefix: MENTION_RETRY })) {
+      if (retry.at > now) continue;
+      // Taken off first: a failed classification puts it back (deferMention).
+      await this.ctx.storage.delete(key);
+      try {
+        const item = await getItemByExternal(this.db, project.id, project.sourceKind, retry.event.ticket.externalId);
+        await this.onMention(project, item, retry.event, retry);
+      } catch (err) {
+        // The database, most likely: kept for another try.
+        console.error("mention.retry_failed", { ticket: retry.event.ticket.externalId, error: errorMessage(err) });
+        await this.ctx.storage.put(key, { ...retry, at: now + RETRY_DELAYS_MS[0] } satisfies MentionRetry);
+      }
+    }
   }
 
   private async reply(project: Project, item: Item | null, externalId: string, body: string): Promise<void> {
@@ -771,6 +822,10 @@ export class ProjectAgent extends DurableObject<Env> {
       next = at > now ? at : now + COALESCE_MS;
     }
     if (retryAt !== undefined && (next === undefined || retryAt < next)) next = retryAt;
+    // So do mentions kept to classify again (see deferMention).
+    for (const retry of (await this.ctx.storage.list<MentionRetry>({ prefix: MENTION_RETRY })).values()) {
+      if (next === undefined || retry.at < next) next = retry.at;
+    }
     if (next === undefined) await this.ctx.storage.deleteAlarm();
     else await this.ctx.storage.setAlarm(next);
   }
@@ -853,6 +908,8 @@ export class ProjectAgent extends DurableObject<Env> {
       if (at !== undefined) await this.ctx.storage.setAlarm(at);
       return;
     }
+    // While paused a mention gets no model call; one kept from before waits for the resume's scheduleNext.
+    await this.retryMentions(project);
 
     const due = await db.all<{ id: string }>(
       "SELECT id FROM items WHERE project_id = ? AND pending_since IS NOT NULL AND pending_since <= ? ORDER BY pending_since",

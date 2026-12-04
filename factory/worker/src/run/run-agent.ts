@@ -386,9 +386,11 @@ export class RunAgent extends DurableObject<Env> {
     try {
       ledgerHold = await this.ledger.reserve(usd, { projectId: run.projectId, itemId: run.itemId, runId: run.id });
     } catch (err) {
-      // For Phil's developers. The call doesn't go out (fail closed); Pi sees a 429 and tries again.
+      // For Phil's developers. The call doesn't go out (fail closed); Pi sees a 429 and tries again. The
+      // round's end reads the marker: a round that then fails is run again, not failed (steps.ts).
       console.error("run.ledger_reserve_failed", { runId: run.id, error: describeError(err) });
       this.releaseHeld(id);
+      this.kv.put("ledgerUnavailable", true);
       return { ok: false, reason: "unavailable" };
     }
     if (!ledgerHold.ok) {
@@ -403,6 +405,7 @@ export class RunAgent extends DurableObject<Env> {
     if (!call) {
       // The run's hold expired while the Ledger was answering: nothing would end the Ledger's hold.
       await this.releaseLedgerHolds([ledgerHold.id]);
+      this.kv.put("ledgerUnavailable", true);
       return { ok: false, reason: "unavailable" };
     }
     this.kv.put("modelCalls", { ...calls, [id]: { ...call, ledgerId: ledgerHold.id } satisfies InFlightCall });

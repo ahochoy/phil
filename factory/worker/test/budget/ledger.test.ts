@@ -1,6 +1,6 @@
 import { applyD1Migrations, runInDurableObject, type D1Migration } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { afterEach, beforeAll, expect, test } from "vitest";
+import { afterEach, beforeAll, expect, test, vi } from "vitest";
 import type { Ledger } from "../../src/budget/ledger";
 import { DEFAULT_BUDGET, putBudgetSettings, type BudgetSettings } from "../../src/db/budget";
 import { recordModelCall } from "../../src/db/repo";
@@ -338,16 +338,53 @@ test("settingsChanged with a limit below spend is reached and releases nothing; 
   await l.stub.settingsChanged();
   expect(l.released).toEqual([]);
 
-  // Equal to spend is still reached.
+  // Equal to spend is still reached: no release is armed.
+  const armed = await l.alarmAt();
   await setBudget({ weekLimitUsd: 3 });
   await l.stub.settingsChanged();
+  expect(await l.alarmAt()).toBe(armed);
+  await l.alarm();
   expect(l.released).toEqual([]);
   expect(await l.kv<string[]>("waiting")).toEqual(["p1"]);
 
   await setBudget({ weekLimitUsd: 4 });
   await l.stub.settingsChanged();
   expect((await l.stub.status()).reached).toBeNull();
+  // The release runs on the alarm, armed for now.
+  expect(await l.alarmAt()).toBe(l.clock.t);
+  await l.alarm();
   expect(l.released).toEqual(["p1"]);
+  expect(await l.kv<string[]>("waiting")).toEqual([]);
+});
+
+test("settingsChanged returns without waiting for a slow release; the alarm it arms for now releases", async () => {
+  await seedCall(WEEK_START + 3600_000, 5);
+  const l = await ledger(WED);
+  expect(await l.stub.reserve(0.1, { projectId: "p1" })).toMatchObject({ ok: false });
+  // p1's project is busy for minutes (its serial chain): its release doesn't answer until told to.
+  let answer: () => void = () => undefined;
+  const answered = new Promise<void>((resolve) => {
+    answer = resolve;
+  });
+  const calls: string[] = [];
+  await runInDurableObject(l.stub, (ledger: Ledger) => {
+    ledger.hooks.release = async (projectId) => {
+      calls.push(projectId);
+      await answered;
+    };
+  });
+
+  await setBudget({ weekLimitUsd: 10 });
+  await l.stub.settingsChanged();
+  // The new limit applies at once; the release is left to the alarm.
+  expect((await l.stub.status()).reached).toBeNull();
+  expect(calls).toEqual([]);
+  expect(await l.alarmAt()).toBe(l.clock.t);
+
+  const alarm = l.alarm();
+  await vi.waitFor(() => expect(calls).toEqual(["p1"]));
+  answer();
+  await alarm;
   expect(await l.kv<string[]>("waiting")).toEqual([]);
 });
 
@@ -362,6 +399,7 @@ test("a project whose release throws stays waiting and is retried on the next al
   l.failing.add("p2");
   await setBudget({ weekLimitUsd: 10 });
   await l.stub.settingsChanged();
+  await l.alarm();
   expect(l.released).toEqual(["p1", "p3"]);
   expect(await l.kv<string[]>("waiting")).toEqual(["p2"]);
 

@@ -44,6 +44,7 @@
 //   modelCalls                        Pi's model calls in flight and what each holds of the budget (run-agent.ts)
 //   budgetRefused                     a model call of this round was refused for the budget (run-agent.ts)
 //   factoryRefusal                    a model call of this round was refused by the factory's budget: the Refusal (run-agent.ts)
+//   ledgerUnavailable, ledgerRelaunches  a call of this round found the Ledger unreachable (run-agent.ts); rounds run again for it in a row
 //   roundBrief, relaunch              the round's notes and feedback; a round to run again (Relaunch)
 //   startCount, afterSetup            the sandbox's start count when last seen; where a re-setup goes
 //   snapshotRound, recovering         the round the snapshot holds; a recovery under way (recovery.ts)
@@ -57,7 +58,7 @@
 //   starting, startFed                a start not yet fully written; its feed line went (run-agent.ts)
 //   stopKill                          stopped: finishing up kills the agent first (run-agent.ts)
 //   ending, prCommented, prFeed       the ending's progress (run-agent.ts)
-import { refusalText } from "../budget/hold";
+import { FactoryBudgetUnavailableError, refusalText } from "../budget/hold";
 import type { Refusal } from "../budget/ledger";
 import {
   type Item,
@@ -152,6 +153,8 @@ export class RunFailure extends Error {
 }
 
 const POLL_MS = 5_000;
+// Rounds run again in a row because the Ledger couldn't be reached, before the run fails.
+const MAX_LEDGER_RELAUNCHES = 20;
 const ROUND_TIMEOUT_MS = 900_000;
 const CLONE_TIMEOUT_S = 300;
 const INSTALL_TIMEOUT_S = 600;
@@ -357,6 +360,7 @@ async function launch(h: RunHost, { run, project, sandbox }: StepCtx): Promise<v
     h.kv.delete("piLog");
     h.kv.delete("budgetRefused");
     h.kv.delete("factoryRefusal");
+    h.kv.delete("ledgerUnavailable");
     h.kv.put("launchedRound", round);
     const started = await sh(sandbox, piLaunch(round), { cwd: REPO_DIR, timeoutS: 30 });
     if (started.exitCode !== 0) throw new RunFailure(`Coding agent didn't start (exit ${started.exitCode})`);
@@ -397,10 +401,28 @@ async function wait(h: RunHost, { run, sandbox }: StepCtx): Promise<void> {
   const budget = result.ok ? null : await budgetRefused(h, run);
   // The run's own budget first (a call it refuses never reaches the Ledger); then the factory's.
   const factory = result.ok || budget !== null ? null : (h.kv.get<Refusal>("factoryRefusal") ?? null);
-  if (!result.ok && budget === null && factory === null) throw new RunFailure(`Coding agent failed: ${result.error}`);
+  // The Ledger couldn't be reached for one of the round's calls, past Pi's own retries (a deploy resets
+  // it): not the agent's failure. The round runs again after the agent's step retry.
+  const unavailable = !result.ok && budget === null && factory === null && h.kv.get<boolean>("ledgerUnavailable") === true;
+  if (!result.ok && budget === null && factory === null && !unavailable) throw new RunFailure(`Coding agent failed: ${result.error}`);
   // Between rounds: no agent process left, then what a resumed run needs is saved.
   await stopAgent(h, run, sandbox);
   await snapshot(h, run, sandbox);
+  if (result.ok) h.kv.delete("ledgerRelaunches");
+  if (unavailable) {
+    // The launch that follows clears the agent's own retry count, so the rounds run again are counted here.
+    const relaunches = (h.kv.get<number>("ledgerRelaunches") ?? 0) + 1;
+    if (relaunches > MAX_LEDGER_RELAUNCHES) {
+      h.kv.delete("ledgerRelaunches");
+      throw new RunFailure("Phil couldn't check the factory budget for this build's model calls");
+    }
+    h.kv.put("ledgerRelaunches", relaunches);
+    h.kv.put("relaunch", { round: run.round, fresh: false } satisfies Relaunch);
+    h.kv.put("step", "launch" satisfies Step);
+    // A passing error (not a RunFailure): the agent re-arms the alarm after RETRY_MS, with a feed line,
+    // up to its cap in a row.
+    throw new FactoryBudgetUnavailableError();
+  }
   // The round was cut short: it runs again once the budget is raised (or the factory's has room).
   if (budget !== null) {
     h.kv.put("relaunch", { round: run.round, fresh: false } satisfies Relaunch);

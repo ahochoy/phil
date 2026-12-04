@@ -5,14 +5,17 @@
 //
 // pumpBuilds, in order:
 //   1. retries stops that couldn't reach their run (see "Failing closed" below)
-//   2. fills a free slot, unless the project is paused or a stop is still pending: first a queued run (answered, budget raised or
+//   2. unless the project is paused or a stop is still pending: queues again the runs the factory budget
+//      paused, if a build's estimate fits (canStart; a refusal lists the project with the Ledger again).
+//      Every pump does this, so a pause written after the Ledger's release still resumes.
+//   3. fills a free slot, unless the project is paused or a stop is still pending: first a queued run (answered, budget raised or
 //      released, oldest first; also a run whose agent couldn't be reached to start it), else the oldest
 //      item queued to build, as a new run. A queued run whose item is no longer building is ended, not
 //      started. The first start that fails ends the pump there (no more items turned into runs).
 //      Before each start the factory's Ledger is asked whether a build's estimate fits (canStart). If it
 //      doesn't, nothing starts and the item records `budget_wait` (once: not again while that is its
 //      latest event); the Ledger calls the project back (budgetReleased) when the budget frees.
-//   3. delivers retry notes not yet delivered to their started run
+//   4. delivers retry notes not yet delivered to their started run
 // Anything that failed, a Ledger that couldn't be asked included, asks the ProjectAgent for another pump
 // later (retryLater, with backoff); a pump with nothing failing clears that (settled). A budget wait is
 // not a failure.
@@ -116,8 +119,10 @@ export async function pumpBuilds(d: BuildDeps, projectId: string): Promise<void>
   if (!project) return;
   // A run whose stop hasn't reached it may still be building: nothing new starts beside it.
   let failed = await retryPendingStops(d);
-  if (!failed && project.status !== "paused" && !(await activeRun(d.db, projectId))) {
-    if (await fillSlot(d, project)) failed = true;
+  if (!failed && project.status !== "paused") {
+    // Whether or not the slot is free: a resumed run is only queued, and waits for it.
+    if (await resumeFactoryBudgetPauses(d, projectId)) failed = true;
+    if (!(await activeRun(d.db, projectId)) && (await fillSlot(d, project))) failed = true;
   }
   if (await deliverRetryNotes(d)) failed = true;
   // A stop still pending (from this pump or an earlier call) keeps its retry armed.
@@ -155,18 +160,23 @@ async function fillSlot(d: BuildDeps, project: Project): Promise<boolean> {
 // the Ledger now has the project on its waiting list and calls budgetReleased when the budget frees);
 // "failed": the Ledger couldn't be asked (unavailable is retried like any failed start, never a wait).
 async function budgetRoom(d: BuildDeps, projectId: string, itemId: string): Promise<"fits" | "wait" | "failed"> {
-  const estimate = await averageBuildCostUsd(d.db);
-  let answer: Awaited<ReturnType<LedgerPort["canStart"]>>;
-  try {
-    answer = await d.ledger.canStart(estimate, { projectId });
-  } catch (err) {
-    logFailure("build.budget_check_failed", { projectId, itemId }, err);
-    return "failed";
-  }
+  const answer = await askCanStart(d, projectId, { itemId });
+  if (answer === "failed") return "failed";
   if (answer.ok) return "fits";
   const { limit, spentUsd, limitUsd, resetsAt, timezone } = answer;
   await recordBudgetWait(d.db, itemId, { limit, spentUsd, limitUsd, resetsAt, timezone });
   return "wait";
+}
+
+// The Ledger's canStart for a build's estimate; "failed" if the estimate couldn't be read or the Ledger
+// couldn't be asked. A refusal puts the project on the Ledger's waiting list.
+async function askCanStart(d: BuildDeps, projectId: string, detail: Record<string, unknown>): Promise<Awaited<ReturnType<LedgerPort["canStart"]>> | "failed"> {
+  try {
+    return await d.ledger.canStart(await averageBuildCostUsd(d.db), { projectId });
+  } catch (err) {
+    logFailure("build.budget_check_failed", { projectId, ...detail }, err);
+    return "failed";
+  }
 }
 
 /**
@@ -190,24 +200,31 @@ export async function recordBudgetWait(db: SqlDb, itemId: string, refusal: Refus
 }
 
 /**
- * The factory budget freed up: runs it paused are queued again, then the slot is filled. A run that
- * can't be reached doesn't stop the others or the pump; it is thrown at the end, so the Ledger keeps
- * the project waiting and asks again (resuming a run already queued is refused, harmlessly).
+ * Runs the factory budget paused are queued again once a build's estimate fits (canStart), by every
+ * pump: so a pause written after the Ledger's release (the refusal lists the project at once, the pause
+ * lands rounds later) is still resumed, by the pump its own pause triggers (runFinished) or a later
+ * one. While the estimate doesn't fit they stay paused, and canStart's refusal lists the project again
+ * for the next release. A run that can't be reached doesn't stop the others or the pump; true if any
+ * couldn't be (the pump is retried later). Resuming a run already queued is refused, harmlessly.
  */
-export async function resumeFactoryBudgetRuns(d: BuildDeps, projectId: string): Promise<void> {
-  let failure: { err: unknown } | null = null;
-  for (const run of await listProjectRuns(d.db, projectId, ["needs_you"])) {
-    if (run.questionKind !== "factory_budget") continue;
+async function resumeFactoryBudgetPauses(d: BuildDeps, projectId: string): Promise<boolean> {
+  const paused = (await listProjectRuns(d.db, projectId, ["needs_you"])).filter((r) => r.questionKind === "factory_budget");
+  if (paused.length === 0) return false;
+  // No budget_wait is recorded for a refusal here: the item shows its run's pause.
+  const answer = await askCanStart(d, projectId, { runIds: paused.map((r) => r.id) });
+  if (answer === "failed") return true;
+  if (!answer.ok) return false;
+  let failed = false;
+  for (const run of paused) {
     try {
       const reply = await d.runAgent(run.id).resumeFromFactoryBudget();
       if (!reply.ok) console.error("build.factory_resume_refused", { runId: run.id, reason: reply.refused });
     } catch (err) {
       logFailure("build.factory_resume_failed", { runId: run.id }, err);
-      failure ??= { err };
+      failed = true;
     }
   }
-  await pumpBuilds(d, projectId);
-  if (failure) throw failure.err;
+  return failed;
 }
 
 // "started" once the project has a run building; "failed" if the agent couldn't be reached (the run

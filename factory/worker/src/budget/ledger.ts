@@ -8,7 +8,8 @@
 // estimate takes it past: the overrun is bounded by the calls already in flight. canStart, asked before a
 // build or a triage pass starts, is stricter: it refuses when the estimate doesn't fit. A refused project
 // goes on the waiting list, and is called back (ProjectAgent.budgetReleased) once neither limit is
-// reached: after a limit is raised past spend, or at a period's reset.
+// reached: by the alarm, at a period's reset, every 15 minutes, and at once after a limit is raised
+// past spend (settingsChanged arms it for now).
 //
 // D1 stays the record. On start and on every alarm (at least every 15 minutes, and at each period
 // boundary) spend is recomputed from model_calls, so a settle that never arrived is caught up; holds
@@ -175,14 +176,16 @@ export class Ledger extends DurableObject<Env> {
 
   /**
    * The settings were saved: new limits and thresholds apply now (the timezone at the next reset).
-   * Thresholds are checked against the new amounts, and waiting work is released if nothing is reached.
+   * Thresholds are checked against the new amounts. Waiting work is released by the alarm, armed for
+   * now, if nothing is reached then: each release waits on that project's serial chain, which can take
+   * minutes, and the request that saved the settings mustn't.
    */
   async settingsChanged(): Promise<void> {
     await this.ensure();
     this.budget = sane((await getFactorySettings(d1Sql(this.env.DB), this.env.NOTIFY_DEFAULT_EMAIL)).budget);
     await this.current();
     this.checkAlerts();
-    await this.releaseIfFree();
+    if ((this.kv.get<string[]>("waiting") ?? []).length > 0 && !this.reachedAt(this.now())) await this.ctx.storage.setAlarm(this.now());
   }
 
   /**

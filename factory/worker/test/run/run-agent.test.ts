@@ -927,6 +927,21 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect(t.finished).toEqual([t.project.id, t.project.id]);
     });
 
+    // The project's pump, run by the pause's own runFinished, resumes a factory_budget pause once a build fits.
+    test("a factory_budget pause resumed and restarted while it is still being applied: the run resumes", async () => {
+      const t = await setup({ plans: [new FactoryBudgetError(WEEK_REFUSAL)] });
+      t.during.onFinished = async () => {
+        expect(await t.agent().resumeFromFactoryBudget()).toEqual({ ok: true });
+        await t.agent().start(t.run.id);
+      };
+
+      await t.drive();
+
+      expect(t.calls.plan).toHaveLength(2);
+      expect(await t.current()).toMatchObject({ status: "pr_open", questionKind: null });
+      expect(t.finished).toEqual([t.project.id, t.project.id]);
+    });
+
     test("a pause replayed after the run was answered and restarted leaves it running", async () => {
       const t = await setup({ plans: [{ question: "Which page?" }] });
       // The project hears the slot is free and the run is answered and started again...
@@ -1097,19 +1112,44 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect((await t.current()).status).toBe("pr_open");
     });
 
-    // Review Focus 1: Pi saw 429s, not 402s, and nothing marks the round refused by the budget.
-    test("a failed round whose calls the Ledger couldn't check fails, never pausing as factory_budget", async () => {
+    // Review Focus 1: Pi saw 429s, not 402s, and nothing marks the round refused by the budget. A Ledger
+    // down longer than Pi's own retries (a deploy resets it) runs the round again; it never fails the run.
+    test("a failed round whose calls the Ledger couldn't check runs again, never failing or pausing as factory_budget", async () => {
       const t = await setup({ logs: { 1: "hang" } });
       await t.until(() => t.launches().length === 1);
       t.ledger.fail.reserve = new Error("Ledger unreachable");
       const call = await runInDurableObject(t.stub, (agent: RunAgent) => agent.reserveModelCall(0.1));
       expect(call).toEqual({ ok: false, reason: "unavailable" });
+      expect(await t.storage("ledgerUnavailable")).toBe(true);
+      t.sandbox.files.set("/tmp/pi/round-1.jsonl", allErrors);
+      t.sandbox.files.set("/tmp/pi/round-1.exit", "0\n");
+      // The Ledger is back for the round run again.
+      t.ledger.fail.reserve = undefined;
+      t.logs[1] = okEdit;
+
+      await t.drive();
+
+      expect(await t.feed()).toContain("Hit a problem, trying again (1/20)");
+      expect(t.launches()).toHaveLength(2);
+      expect(t.launches()[1].command).toContain("/opt/phil/round-1.sh");
+      expect(await t.storage("ledgerUnavailable")).toBeUndefined();
+      expect(t.notified.filter((e) => e.kind === "build_failed")).toEqual([]);
+      expect(await t.current()).toMatchObject({ status: "pr_open", questionKind: null });
+    });
+
+    test("a round the Ledger couldn't check after 20 runs again in a row fails the run", async () => {
+      const t = await setup({ logs: { 1: "hang" } });
+      await t.until(() => t.launches().length === 1);
+      await runInDurableObject(t.stub, (_a: RunAgent, state) => state.storage.kv.put("ledgerRelaunches", 20));
+      t.ledger.fail.reserve = new Error("Ledger unreachable");
+      await runInDurableObject(t.stub, (agent: RunAgent) => agent.reserveModelCall(0.1));
       t.sandbox.files.set("/tmp/pi/round-1.jsonl", allErrors);
       t.sandbox.files.set("/tmp/pi/round-1.exit", "0\n");
 
       await t.drive();
 
-      expect(await t.current()).toMatchObject({ status: "failed", questionKind: null });
+      expect(t.launches()).toHaveLength(1);
+      expect(await t.current()).toMatchObject({ status: "failed", outcome: "Phil couldn't check the factory budget for this build's model calls" });
     });
 
     test("a judge step refused by the factory budget pauses as factory_budget, not failed", async () => {
