@@ -168,8 +168,10 @@ test("run keys", () => {
 });
 
 test("ticket_sync_failed key and email link to the item", async () => {
-  const e: NotifyEvent = { kind: "ticket_sync_failed", itemId: "item-9", title: "Fix the thing", ticketKey: "HHA-9", updateId: "u-1", error: "ticket not found" };
-  expect(notificationKey(e)).toBe("item:item-9:sync_failed:u-1");
+  const e: NotifyEvent = { kind: "ticket_sync_failed", itemId: "item-9", title: "Fix the thing", ticketKey: "HHA-9", updateId: "u-1", episode: 5000, error: "ticket not found" };
+  expect(notificationKey(e)).toBe("item:item-9:sync_failed:u-1:5000");
+  // The same row failing in a later episode (after Retry sync) is a new email.
+  expect(notificationKey({ ...e, episode: 9000 })).toBe("item:item-9:sync_failed:u-1:9000");
   expect(FACTORY_URL).toBe("https://factory.philagent.dev");
   expect(itemUrl("item-9")).toBe("https://factory.philagent.dev/items/item-9");
   // On by default.

@@ -11,7 +11,9 @@ export type NotifyEvent =
   | { kind: "pr_opened"; runId: string; itemId: string; title: string; prUrl: string }
   | { kind: "build_failed"; runId: string; itemId: string; title: string; outcome: string }
   // An update to the item's ticket gave up (ticket-sync/delivery.ts); sent once per failure episode.
-  | { kind: "ticket_sync_failed"; itemId: string; title: string; ticketKey: string; updateId: string; error: string };
+  // `episode` tells episodes of the same row apart: the time its failing try was due, which Retry sync
+  // moves on, so a replay of one failure has the same key and a failure after Retry sync a new one.
+  | { kind: "ticket_sync_failed"; itemId: string; title: string; ticketKey: string; updateId: string; episode: number; error: string };
 
 export type EmailSender = (m: { to: string; subject: string; text: string }) => Promise<void>;
 
@@ -52,7 +54,7 @@ export function notificationKey(e: NotifyEvent): string {
     case "build_failed":
       return `run:${e.runId}:failed`;
     case "ticket_sync_failed":
-      return `item:${e.itemId}:sync_failed:${e.updateId}`;
+      return `item:${e.itemId}:sync_failed:${e.updateId}:${e.episode}`;
   }
 }
 

@@ -4,7 +4,7 @@ import { beforeAll, beforeEach, describe, expect, test } from "vitest";
 import { type Item, type Project, createProject, getItem, listEvents, setItem, upsertItem } from "../../src/db/repo";
 import { d1Sql } from "../../src/db/sql";
 import { type NewUpdate, enqueueTicketUpdates, retryFailedUpdates } from "../../src/db/ticket-updates";
-import type { NotifyEvent } from "../../src/notify/notifier";
+import { type NotifierDeps, type NotifyEvent, notificationKey, notify } from "../../src/notify/notifier";
 import { MAX_ATTEMPTS, deliverDue, retryDelayMs, type DeliveryDeps } from "../../src/ticket-sync/delivery";
 import type { TicketSyncSettings } from "../../src/ticket-sync/mapping";
 import { ChangeRefusedError, TicketApiError } from "../../src/tickets/types";
@@ -265,6 +265,22 @@ describe("deliverDue", { timeout: 30_000 }, () => {
 
   test("one ticket_sync_failed email per failure episode, not per failed row", async () => {
     const t = await setup();
+    // Through the real notifier, so what counts is the emails it sends (it dedupes by key).
+    const emails: { to: string; subject: string; text: string }[] = [];
+    const notifier: NotifierDeps = {
+      db,
+      send: async (m) => {
+        emails.push(m);
+      },
+      defaultEmail: "owner@example.com",
+      baseUrl: "https://factory.test",
+      now: () => t.clock.t,
+      sleep: async () => {},
+    };
+    t.deps.notify = async (e) => {
+      t.notified.push(e);
+      return notify(notifier, e);
+    };
     const it = await t.item();
     await t.enqueue(it, [comment("c1", "one"), comment("c2", "two")]);
     const refused = new ChangeRefusedError("Comments are locked.");
@@ -275,14 +291,45 @@ describe("deliverDue", { timeout: 30_000 }, () => {
     const rows = await t.rows(it.id);
     expect(rows.map((r) => r.status)).toEqual(["failed", "failed"]);
     expect(t.notified).toEqual([
-      { kind: "ticket_sync_failed", itemId: it.id, title: it.title, ticketKey: it.externalKey, updateId: rows[0].id, error: "Comments are locked." },
+      {
+        kind: "ticket_sync_failed",
+        itemId: it.id,
+        title: it.title,
+        ticketKey: it.externalKey,
+        updateId: rows[0].id,
+        episode: expect.any(Number),
+        error: "Comments are locked.",
+      },
     ]);
+    expect(emails).toHaveLength(1);
 
-    // Retry sync puts them back; failing again is a new episode, told once again.
+    // The same failure told again (a replay) sends nothing more.
+    expect(await t.deps.notify(t.notified[0])).toBe("duplicate");
+    expect(emails).toHaveLength(1);
+
+    // Retry sync, later, puts them back; the same row failing again is a new episode, emailed again.
+    t.clock.t += 10 * MINUTE;
     await retryFailedUpdates(db, it.id, t.clock.t);
     t.adapter.failNext("postComment", refused, 2);
     await t.deliver();
-    expect(t.notified).toHaveLength(2);
+    expect(t.notified.map((e) => e.kind === "ticket_sync_failed" && e.updateId)).toEqual([rows[0].id, rows[0].id, rows[0].id]);
+    expect(notificationKey(t.notified[2])).not.toBe(notificationKey(t.notified[0]));
+    expect(emails).toHaveLength(2);
+  });
+
+  test("a comment already on the ticket is not posted again, even on the row's first try", async () => {
+    const t = await setup();
+    const it = await t.item();
+    await t.enqueue(it, [comment("c", "Started building.")]);
+    // The post landed, then the isolate went away before the row was settled: still attempts 0.
+    const landed = await t.adapter.postComment(it.externalId, "Started building.", { key: "c" });
+
+    await t.deliver();
+
+    expect(t.adapter.postedComments).toHaveLength(1);
+    expect((await t.rows(it.id))[0]).toMatchObject({ status: "delivered", attempts: 0 });
+    const posted = (await listEvents(db, it.id)).filter((e) => e.kind === "comment_posted");
+    expect(posted.map((e) => e.detail.commentId)).toEqual([landed.id]);
   });
 
   test("a comment whose post timed out after landing is found by its key and not posted again", async () => {

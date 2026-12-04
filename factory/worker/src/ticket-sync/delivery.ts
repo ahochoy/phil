@@ -81,6 +81,8 @@ async function settleFailure(d: DeliveryDeps, update: TicketUpdate, err: unknown
       title: item?.title ?? update.ticketId,
       ticketKey: item?.externalKey ?? update.ticketId,
       updateId: update.id,
+      // When this try was due: the same for a replay of this failure, later after a Retry sync.
+      episode: update.nextAttemptAt,
       error,
     });
   } catch (notifyErr) {
@@ -101,15 +103,15 @@ async function deliverOne(d: DeliveryDeps, adapter: TicketAdapter, update: Ticke
   }
 }
 
-// A comment carries its key, so a retry after a try whose answer was lost finds the one already posted.
+// A comment carries its key, so a try after one whose answer was lost finds the one already posted.
 // Either way the comment's id is recorded: the webhook loop guard reads it.
 async function deliverComment(d: DeliveryDeps, adapter: TicketAdapter, update: TicketUpdate & { kind: "comment" }): Promise<void> {
-  if (update.attempts > 0) {
-    const found = await adapter.hasComment(update.ticketId, update.key, update.createdAt - COMMENT_LOOKBACK_MS);
-    if (found) {
-      await appendEvent(d.db, update.itemId, "comment_posted", { commentId: found.id });
-      return;
-    }
+  // Looked for before every post, the first try included: the isolate can go away after a post lands
+  // and before the row is settled, leaving attempts at 0.
+  const found = await adapter.hasComment(update.ticketId, update.key, update.createdAt - COMMENT_LOOKBACK_MS);
+  if (found) {
+    await appendEvent(d.db, update.itemId, "comment_posted", { commentId: found.id });
+    return;
   }
   const { id } = await adapter.postComment(update.ticketId, update.body, { key: update.key });
   await appendEvent(d.db, update.itemId, "comment_posted", { commentId: id });
