@@ -247,6 +247,8 @@ describe("ItemDetail", () => {
     expect(screen.queryByRole("button", { name: "Answer" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
     expect(screen.queryByText(/Waiting for you/)).not.toBeInTheDocument();
+    // A nudge would only reach the agent once it builds again: no Nudge box while the budget pauses it.
+    expect(screen.queryByRole("textbox", { name: "Nudge" })).not.toBeInTheDocument();
 
     // One Stop, and it works.
     await user.click(screen.getByRole("button", { name: "Stop" }));

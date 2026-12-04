@@ -456,7 +456,7 @@ export function ItemDetail() {
         </>
       )}
 
-      {nudgeable && (
+      {nudgeable && !factoryPaused && (
         <Stack gap="xs">
           <Textarea label="Nudge" rows={3} resize="vertical" value={nudge} onChange={(e) => setNudge(e.currentTarget.value)} error={errors.nudge} />
           <Group>
