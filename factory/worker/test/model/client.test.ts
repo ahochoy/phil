@@ -1,8 +1,16 @@
 import { AIMessage, HumanMessage } from "@langchain/core/messages";
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { applyD1Migrations, type D1Migration } from "cloudflare:test";
+import { env as workerEnv } from "cloudflare:workers";
+import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
+import { d1Sql } from "../../src/db/sql";
 import type { Env } from "../../src/env";
 import { DEFAULT_MODELS, describeError, makeChatModel, modelFor, streamReply, usageFrom } from "../../src/model/client";
-import { PRICES } from "../../src/model/prices";
+import { FALLBACK_PRICE, priceFor, resetPriceCache } from "../../src/model/prices";
+
+beforeAll(async () => {
+  const { TEST_MIGRATIONS } = workerEnv as unknown as { TEST_MIGRATIONS: D1Migration[] };
+  await applyD1Migrations(workerEnv.DB, TEST_MIGRATIONS);
+});
 
 const secret = (value: string) => ({ get: async () => value }) as unknown as SecretsStoreSecret;
 
@@ -157,7 +165,8 @@ describe("usageFrom", () => {
     expect(usage).toEqual({ inputTokens: 1000, outputTokens: 100, cacheReadTokens: 600, cacheWriteTokens: 0, costUsd: 0.0042 });
   });
 
-  test("usageFrom falls back to PRICES with cache rates", () => {
+  test("usageFrom falls back to the loaded price list with cache rates", async () => {
+    await loadHaikuPrice();
     const message = new AIMessage({
       content: "x",
       usage_metadata: {
@@ -174,10 +183,10 @@ describe("usageFrom", () => {
     expect(usage.cacheReadTokens).toBe(500);
     expect(usage.cacheWriteTokens).toBe(0);
     expect(usage.gatewayLogId).toBeUndefined();
-    expect(PRICES[HAIKU]).toEqual({ in: 1e-7, out: 5e-7, cacheRead: 1e-8, cacheWrite: 1.25e-7 });
   });
 
-  test("usageFrom fallback charges cache writes at the write rate", () => {
+  test("usageFrom fallback charges cache writes at the write rate", async () => {
+    await loadHaikuPrice();
     const message = new AIMessage({
       content: "x",
       usage_metadata: {
@@ -192,7 +201,25 @@ describe("usageFrom", () => {
     expect(usage.costUsd).toBeCloseTo(500 * 1e-7 + 300 * 1e-8 + 200 * 1.25e-7 + 100 * 5e-7, 12);
     expect(usage.cacheWriteTokens).toBe(200);
   });
+
+  test("usageFrom with no cost for a model the list doesn't have charges the conservative fallback, not zero", async () => {
+    await loadHaikuPrice();
+    const message = new AIMessage({
+      content: "x",
+      usage_metadata: { input_tokens: 1000, output_tokens: 100, total_tokens: 1100 },
+      response_metadata: { model_name: "someone/new-model" },
+    });
+    expect(usageFrom(message).costUsd).toBeCloseTo(1000 * FALLBACK_PRICE.in + 100 * FALLBACK_PRICE.out, 12);
+  });
 });
+
+// Loads a price list holding only HAIKU into this isolate's memory, as a first lookup would.
+async function loadHaikuPrice(): Promise<void> {
+  resetPriceCache();
+  const list = { data: [{ id: HAIKU, pricing: { prompt: "0.0000001", completion: "0.0000005", input_cache_read: "0.00000001", input_cache_write: "0.000000125" } }] };
+  const { price } = await priceFor(HAIKU, { db: d1Sql(workerEnv.DB), fetchImpl: async () => Response.json(list) });
+  expect(price).toEqual({ in: 1e-7, out: 5e-7, cacheRead: 1e-8, cacheWrite: 1.25e-7 });
+}
 
 describe("describeError", () => {
   test("adds the provider's own message that OpenRouter keeps in error.metadata.raw", () => {

@@ -39,6 +39,7 @@
 //   startedComment                    "Started building." was posted
 //   checkSkipped, check, feedback     install failure reason; the last check; review feedback for Pi
 //   roundToken, launchedRound, roundStartedAt, piPgid   the current round
+//   roundModel                        the model the round's Pi was launched with (the outbound pin)
 //   modelCalls                        Pi's model calls in flight and what each holds of the budget (run-agent.ts)
 //   budgetRefused                     a model call of this round was refused for the budget (run-agent.ts)
 //   roundBrief, relaunch              the round's notes and feedback; a round to run again (Relaunch)
@@ -331,9 +332,13 @@ async function launch(h: RunHost, { run, project, sandbox }: StepCtx): Promise<v
     // A token valid only for this round: the outbound handler swaps it for the real key.
     const token = randomToken();
     h.kv.put("roundToken", token);
+    // The outbound handler pins the round's calls to this model, so a settings change mid-round doesn't
+    // refuse the rest of them (the next round picks up the new setting).
+    const model = modelFor("build", project.settings);
+    h.kv.put("roundModel", model);
     // A round run again continues Pi's session (restored with the sandbox, or kept while it slept).
     const resume = relaunch ? !relaunch.fresh : round > 1;
-    await sandbox.writeFile(paths.script, piScript(round, modelFor("build", project.settings), token, resume));
+    await sandbox.writeFile(paths.script, piScript(round, model, token, resume));
     // Stopped during the write: no Pi. From this check to the exec below nothing is awaited.
     if (ended(h)) {
       h.kv.delete("roundToken");
@@ -763,7 +768,7 @@ export function feed(
 
 /**
  * A ticket comment. Failing to post doesn't stop the build; the feed says so. The comment's ID is
- * recorded so intake ignores Phil's own comment when its webhook comes back.
+ * recorded so triage ignores Phil's own comment when its webhook comes back.
  */
 export async function comment(h: RunHost, run: Run, item: Item, project: Project, body: string): Promise<void> {
   try {

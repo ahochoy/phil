@@ -17,6 +17,7 @@ import {
 } from "../../src/db/repo";
 import { type SqlDb, d1Sql } from "../../src/db/sql";
 import { BudgetReachedError, JudgeError, type Note, type Plan, type Review } from "../../src/judge/judge";
+import { modelFor } from "../../src/model/client";
 import { AS_AGENT, BASE_GIT, ISOLATED_GIT, SWEEP_COMMAND, inOwnGroup } from "../../src/run/commands";
 import type { PrClient } from "../../src/run/github-pr";
 import type { RunAgent } from "../../src/run/run-agent";
@@ -1756,6 +1757,8 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       const t = await setup();
       for (let i = 0; i < 40 && t.launches().length === 0; i++) await t.alarm();
       expect(await t.storage("roundToken")).toBeDefined();
+      // The launched round keeps the model Pi was started with, for the outbound handler's pin.
+      expect(await t.storage("roundModel")).toBe(modelFor("build", t.project.settings));
       t.dbHides.push((sql) => sql.startsWith("SELECT * FROM projects"));
 
       expect(await t.alarm()).toBe(true);

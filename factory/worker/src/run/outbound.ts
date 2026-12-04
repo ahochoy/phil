@@ -1,5 +1,5 @@
 import type { Env } from "../env";
-import { PRICES } from "../model/prices";
+import { FALLBACK_PRICE, type Price } from "../model/prices";
 import { installationToken } from "../tickets/github";
 
 /**
@@ -29,6 +29,8 @@ export type OutboundCtx = {
   pushSha: string | null;
   // The run's build model: the only model a call may name.
   buildModel: string;
+  // A model's price per token (OpenRouter's list; FALLBACK_PRICE for a model it doesn't list).
+  priceOf: (model: string) => Promise<Price>;
   // Holds `estimateUsd` for one call against the run's budget; refused when too many calls are in
   // flight or spend plus what is already held reaches the budget.
   reserveModelCall: (estimateUsd: number) => Promise<ModelCallReservation>;
@@ -315,14 +317,15 @@ async function modelCall(request: Request, url: URL, ctx: OutboundCtx, env: Env,
   // Only fields known to be safe go out: anything else (OpenRouter routing, plugins, n, ...) could bill
   // more, or another model or provider, than the one recorded.
   const body = allowedFields(sent, ctx.runId);
-  // Text and tools only: a part pointing elsewhere (an image, a file) costs more than its bytes, and a
-  // server tool (web search) bills on its own.
-  const unsupported = unsupportedContent(body) ?? unsupportedTools(body);
+  // Text and tools only: a part pointing elsewhere (an image, a file) costs more than its bytes, so it
+  // goes out as a short text note instead (refusing it would fail the round, and a resumed session
+  // would send it again). A server tool (web search) bills on its own, so it is refused.
+  const unsupported = textOnlyContent(body, ctx.runId) ?? unsupportedTools(body);
   if (unsupported !== null) return text(`model request refused: ${unsupported}\n`, 400);
   body.usage = { include: true };
   capOutputTokens(body);
 
-  const reservation = await ctx.reserveModelCall(reservationUsd(model, bodyBytes));
+  const reservation = await ctx.reserveModelCall(reservationUsd(await safePrice(ctx, model), bodyBytes));
   if (!reservation.ok) {
     if (reservation.reason === "busy") {
       return Response.json({ error: { message: `Too many model calls at once: at most ${MAX_MODEL_CALLS_IN_FLIGHT}. Wait for one to finish.` } }, { status: 429 });
@@ -384,11 +387,22 @@ function capOutputTokens(body: Record<string, unknown>): void {
 
 /**
  * What one call is held at: its input (BYTES_PER_INPUT_TOKEN bytes of request body per token, all uncached) at the
- * model's input price, plus the max_tokens cap at its output price (the fallback price for an unknown model).
+ * model's input price, plus the max_tokens cap at its output price.
  */
-function reservationUsd(model: string, bodyBytes: number): number {
-  const price = Object.hasOwn(PRICES, model) ? PRICES[model] : FALLBACK_PRICE;
+function reservationUsd(price: Price, bodyBytes: number): number {
   return (bodyBytes / BYTES_PER_INPUT_TOKEN) * price.in + MAX_OUTPUT_TOKENS * price.out;
+}
+
+/** The model's price, or FALLBACK_PRICE when the lookup fails or gives an unusable rate: the budget never fails open. */
+async function safePrice(ctx: OutboundCtx, model: string): Promise<Price> {
+  try {
+    const price = await ctx.priceOf(model);
+    const usable = [price.in, price.out, price.cacheRead, price.cacheWrite].every((n) => Number.isFinite(n) && n >= 0);
+    return usable ? price : FALLBACK_PRICE;
+  } catch (cause) {
+    console.warn({ event: "sandbox.model.price_failed", run: ctx.runId, error: errorName(cause) });
+    return FALLBACK_PRICE;
+  }
 }
 
 // Request fields passed on as they are: the OpenAI chat-completions and Anthropic messages fields a
@@ -442,32 +456,45 @@ function allowedFields(sent: Record<string, unknown>, runId: string): Record<str
 // results (both shapes), and Anthropic's thinking blocks (inline text, passed back between turns).
 const CONTENT_PART_TYPES = new Set(["text", "tool_use", "tool_result", "tool_call", "thinking", "redacted_thinking"]);
 
-/** Why the messages or system prompt hold a part other than CONTENT_PART_TYPES (checked in tool results too), or null. */
-function unsupportedContent(body: Record<string, unknown>): string | null {
+/** What a message part other than CONTENT_PART_TYPES (an image, a file, audio) is replaced with. */
+export const OMITTED_PART_TEXT = "[Phil left out an image or file here: this build's model calls carry text only.]";
+
+/**
+ * Replaces, in place, every part of the messages and system prompt that isn't one of CONTENT_PART_TYPES
+ * (tool results' contents included) with a text part saying it was left out. Returns why the content
+ * can't be read as text or a list of parts, or null.
+ */
+function textOnlyContent(body: Record<string, unknown>, runId: string): string | null {
+  const replaced: string[] = [];
   const parts = (content: unknown): string | null => {
     if (content === undefined || content === null || typeof content === "string") return null;
     if (!Array.isArray(content)) return "message content must be text or a list of parts";
-    for (const part of content) {
+    for (let i = 0; i < content.length; i++) {
+      const part: unknown = content[i];
       if (!isPlainObject(part) || typeof part.type !== "string" || !CONTENT_PART_TYPES.has(part.type)) {
-        return `only text and tool parts are allowed (got ${isPlainObject(part) && typeof part.type === "string" ? part.type.slice(0, 40) : "a part with no type"})`;
-      }
-      if (part.type === "tool_result") {
+        replaced.push(isPlainObject(part) && typeof part.type === "string" ? part.type.slice(0, 40) : "untyped");
+        content[i] = { type: "text", text: OMITTED_PART_TEXT };
+      } else if (part.type === "tool_result") {
         const inner = parts(part.content);
         if (inner !== null) return inner;
       }
     }
     return null;
   };
-  const system = parts(body.system);
-  if (system !== null) return system;
-  if (body.messages === undefined) return null;
-  if (!Array.isArray(body.messages)) return "messages must be a list";
-  for (const message of body.messages) {
-    if (!isPlainObject(message)) return "each message must be an object";
-    const problem = parts(message.content);
-    if (problem !== null) return problem;
-  }
-  return null;
+  const problem = ((): string | null => {
+    const system = parts(body.system);
+    if (system !== null) return system;
+    if (body.messages === undefined) return null;
+    if (!Array.isArray(body.messages)) return "messages must be a list";
+    for (const message of body.messages) {
+      if (!isPlainObject(message)) return "each message must be an object";
+      const inner = parts(message.content);
+      if (inner !== null) return inner;
+    }
+    return null;
+  })();
+  if (replaced.length > 0) console.log({ event: "sandbox.model.parts_replaced", run: runId, types: [...new Set(replaced)].slice(0, 10), count: replaced.length });
+  return problem;
 }
 
 /**
@@ -511,8 +538,6 @@ function cappedTokens(value: unknown): number {
 
 // Charged for an ok model response that reported no usage at all, so the budget never fails open.
 const FLAT_UNKNOWN_CALL_USD = 0.1;
-// USD per token, for a model with no PRICES entry; deliberately on the high side.
-const FALLBACK_PRICE = { in: 15e-6, out: 75e-6, cacheRead: 1.5e-6, cacheWrite: 18.75e-6 };
 
 const validCost = (cost: number): boolean => Number.isFinite(cost) && cost >= 0;
 
@@ -532,8 +557,7 @@ async function record(ctx: OutboundCtx, model: string, tally: Tally | null, rese
       let costUsd = reported;
       if (costUsd === undefined || !validCost(costUsd)) {
         console.warn({ event: "sandbox.model.cost_missing", run: ctx.runId, model });
-        // Own keys only: a model named "constructor" or "__proto__" must not find Object.prototype members.
-        const price = Object.hasOwn(PRICES, model) ? PRICES[model] : FALLBACK_PRICE;
+        const price = await safePrice(ctx, model);
         const uncachedInput = Math.max(0, inputTokens - cacheReadTokens - cacheWriteTokens);
         costUsd = uncachedInput * price.in + cacheReadTokens * price.cacheRead + cacheWriteTokens * price.cacheWrite + outputTokens * price.out;
       }

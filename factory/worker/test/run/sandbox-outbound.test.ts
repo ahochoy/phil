@@ -4,6 +4,7 @@ import { beforeAll, describe, expect, test } from "vitest";
 import { createProject, createRun, listModelCalls, updateRun, upsertItem } from "../../src/db/repo";
 import { d1Sql } from "../../src/db/sql";
 import type { Env } from "../../src/env";
+import { FALLBACK_PRICE } from "../../src/model/prices";
 import type { AgentCallUsage, OutboundCtx } from "../../src/run/outbound";
 import type { RunAgent, RunOutboundState } from "../../src/run/run-agent";
 import { type RunAgentPort, outboundContextFor, serveSandboxRequest } from "../../src/run/sandbox-outbound";
@@ -53,7 +54,14 @@ describe("SandboxOutbound context", () => {
   test("builds the outbound context from the run agent, reserving and settling model calls through it", async () => {
     const { agent, calls } = stubAgent();
     const waited: Promise<unknown>[] = [];
-    const ctx = await outboundContextFor("run-1", agent, (p) => waited.push(p));
+    const price = { in: 1e-6, out: 2e-6, cacheRead: 1e-7, cacheWrite: 1e-6 };
+    const priced: string[] = [];
+    const ctx = await outboundContextFor("run-1", agent, (p) => waited.push(p), async (model) => {
+      priced.push(model);
+      return price;
+    });
+    expect(await ctx.priceOf("test/pi-model")).toEqual(price);
+    expect(priced).toEqual(["test/pi-model"]);
 
     expect(ctx).toMatchObject({
       runId: "run-1",
@@ -78,14 +86,14 @@ describe("SandboxOutbound context", () => {
 
   test("a refused host still gets handleOutbound's answer", async () => {
     const { agent } = stubAgent();
-    const response = await serveSandboxRequest(new Request("https://evil.example/x"), {} as Env, () => outboundContextFor("run-1", agent, () => {}));
+    const response = await serveSandboxRequest(new Request("https://evil.example/x"), {} as Env, () => outboundContextFor("run-1", agent, () => {}, async () => FALLBACK_PRICE));
     expect(response.status).toBe(403);
   });
 
   test("a failure building the context is a plain 502 with no details", async () => {
     const { agent } = stubAgent({ outboundContext: async () => Promise.reject(new Error("db down: secret sk-or-123")) });
     const response = await serveSandboxRequest(new Request("https://github.com/acme/widgets/info/refs"), {} as Env, () =>
-      outboundContextFor("run-1", agent, () => {}),
+      outboundContextFor("run-1", agent, () => {}, async () => FALLBACK_PRICE),
     );
     expect(response.status).toBe(502);
     const body = await response.text();
@@ -151,6 +159,12 @@ describe("RunAgent outbound state", () => {
       await agent.recordAgentCall({ ...USAGE, costUsd: 1.25 }, "none");
       expect(await agent.outboundContext()).toMatchObject({ roundToken: "round-xyz", pushBranch: "phil/one", pushSha: "c".repeat(40), budgetLeftUsd: 3.75 });
       expect(await agent.budgetLeftUsd()).toBe(3.75);
+
+      // The round's model is the one Pi was launched with: a settings change mid-round doesn't refuse
+      // the rest of the round's calls.
+      state.storage.kv.put("roundModel", "anthropic/claude-haiku-4.5");
+      expect(await agent.outboundContext()).toMatchObject({ buildModel: "anthropic/claude-haiku-4.5" });
+      state.storage.kv.delete("roundModel");
 
       // Stopped in the database (the project couldn't reach the agent): no grant is honoured from
       // here, even with the agent's own storage still holding them.

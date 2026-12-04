@@ -1,5 +1,7 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
+import { d1Sql } from "../db/sql";
 import type { Env } from "../env";
+import { type Price, priceFor } from "../model/prices";
 import { type AgentCallUsage, type ModelCallReservation, type OutboundCtx, handleOutbound } from "./outbound";
 import type { RunOutboundState } from "./run-agent";
 
@@ -21,12 +23,20 @@ export class SandboxOutbound extends WorkerEntrypoint<Env, { runId: string }> {
   override async fetch(request: Request): Promise<Response> {
     const runId = this.ctx.props.runId;
     const agent = this.env.RUN_AGENT.getByName(runId);
-    return serveSandboxRequest(request, this.env, () => outboundContextFor(runId, agent, (p) => this.ctx.waitUntil(p)));
+    const waitUntil = (p: Promise<unknown>) => this.ctx.waitUntil(p);
+    const db = d1Sql(this.env.DB);
+    const priceOf = async (model: string) => (await priceFor(model, { db, waitUntil })).price;
+    return serveSandboxRequest(request, this.env, () => outboundContextFor(runId, agent, waitUntil, priceOf));
   }
 }
 
 /** The OutboundCtx for one request. Budget and in-flight checks go to the run agent at the moment of each call. */
-export async function outboundContextFor(runId: string, agent: RunAgentPort, waitUntil: (p: Promise<unknown>) => void): Promise<OutboundCtx> {
+export async function outboundContextFor(
+  runId: string,
+  agent: RunAgentPort,
+  waitUntil: (p: Promise<unknown>) => void,
+  priceOf: (model: string) => Promise<Price>,
+): Promise<OutboundCtx> {
   const state = await agent.outboundContext();
   return {
     runId,
@@ -36,6 +46,7 @@ export async function outboundContextFor(runId: string, agent: RunAgentPort, wai
     pushBranch: state.pushBranch,
     pushSha: state.pushSha,
     buildModel: state.buildModel,
+    priceOf,
     reserveModelCall: (usd) => agent.reserveModelCall(usd),
     releaseModelCall: (id) => agent.releaseModelCall(id),
     recordAgentCall: (u, reservation) => agent.recordAgentCall(u, reservation),

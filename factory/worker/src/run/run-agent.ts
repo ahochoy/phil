@@ -295,7 +295,8 @@ export class RunAgent extends DurableObject<Env> {
       roundToken: live ? (this.kv.get<string>("roundToken") ?? null) : null,
       pushBranch: live ? (this.kv.get<string>("pushBranch") ?? null) : null,
       pushSha: live ? (this.kv.get<string>("pushSha") ?? null) : null,
-      buildModel: modelFor("build", project.settings),
+      // The model Pi's current round was launched with; the project's setting outside a round.
+      buildModel: this.kv.get<string>("roundModel") ?? modelFor("build", project.settings),
       budgetLeftUsd: run.budgetUsd - run.spentUsd,
     };
   }

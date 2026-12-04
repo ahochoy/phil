@@ -207,11 +207,12 @@ The test suite (vitest) cannot run containers, so these were never verified agai
 - Linear's GitHub integration may move a ticket to Done when the pull request merges, because the branch name contains the ticket key. Phase 3 deals with this.
 - A change that touches `.github/workflows/*` can't be pushed. GitHub rejects it unless the GitHub App has the **Workflows** permission, which this guide doesn't grant, so such a run fails at the push.
 - Limits on what a build sends out through the outbound handler:
-  - Its model calls must use the run's build model.
+  - Its model calls must use the build model the round started with. A change to the build model in the project's settings applies from the next round.
   - Output is capped at 32,000 tokens a call, and a request body at 4 MiB.
-  - Only text and tool content passes. Only function tools pass: no server-side tools such as web search, and no `openrouter:` tools.
+  - Only text and tool content passes. An image, file or audio part (for example an image file the agent reads) is replaced with a short note saying it was left out. Only function tools pass: no server-side tools such as web search, and no `openrouter:` tools.
   - At most two calls run at once.
   - Each call holds an estimate of its cost against the run's budget until its real cost is recorded. A call that would take the run past its budget is refused (402), and the run pauses on its budget.
+  - The estimate uses OpenRouter's published price for the model, from its public model list (`https://openrouter.ai/api/v1/models`, no key needed). Phil keeps the list in D1 (`price_list`, migration 0007) and fetches it again once a day. A model the list doesn't price, or no list at all, is estimated at a deliberately high fallback rate. Recorded spend is OpenRouter's reported cost for each call, not the estimate.
 - Each poll of a running build reads at most 256 KiB of the coding agent's log for the live feed. Past 1 MiB of log, the feed's lines wait until the round ends. Feed lines over 2,000 characters are cut.
 - When a step hits a passing error (the sandbox or the database), it is retried every 30 seconds, up to 20 times in a row. The feed says "Hit a problem, trying again (n/20)". After that the run fails.
 

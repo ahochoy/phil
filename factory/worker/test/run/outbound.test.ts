@@ -1,6 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, test } from "vitest";
 import type { Env } from "../../src/env";
-import { handleOutbound, type OutboundCtx } from "../../src/run/outbound";
+import { FALLBACK_PRICE } from "../../src/model/prices";
+import { OMITTED_PART_TEXT, handleOutbound, type OutboundCtx } from "../../src/run/outbound";
 import { clearInstallationTokenCache } from "../../src/tickets/github";
 
 const OPENROUTER_KEY = "sk-or-real-key-123";
@@ -73,6 +74,8 @@ function makeCtx(overrides: Partial<OutboundCtx> = {}) {
     pushBranch: "phil/run-1",
     pushSha: "a".repeat(40),
     buildModel: "m",
+    // A price list that has one model; any other gets the fallback, as prices.ts does.
+    priceOf: async (model) => (model === "anthropic/claude-sonnet-5.5" ? { in: 2e-6, out: 1e-5, cacheRead: 1e-7, cacheWrite: 2.5e-6 } : FALLBACK_PRICE),
     reserveModelCall: async (usd) => {
       reservations.asked.push(usd);
       return { ok: true, id: `r${reservations.asked.length}` };
@@ -544,28 +547,45 @@ describe("handleOutbound: model calls", () => {
     expect(unknown.reservations.asked[0]).toBeCloseTo(2.4 + (small / 2) * 15e-6, 9);
   });
 
-  test("message parts other than text and tool calls or results (images, files, audio, URLs) are refused", async () => {
-    const bad = [
-      { role: "user", content: [{ type: "image_url", image_url: { url: "https://example.com/huge.png" } }] },
-      { role: "user", content: [{ type: "text", text: "see" }, { type: "file", file: { file_data: "https://example.com/a.pdf" } }] },
-      { role: "user", content: [{ type: "input_audio", input_audio: { data: "x" } }] },
-      { role: "user", content: [{ type: "image", source: { type: "url", url: "https://example.com/a.png" } }] },
-      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: [{ type: "image", source: { type: "url", url: "https://e.com/x" } }] }] },
-      { role: "user", content: [{ text: "no type" }] },
-      { role: "user", content: [{ type: "document", source: { type: "url", url: "https://example.com/a.pdf" } }] },
+  test("message parts other than text and tool calls or results (images, files, audio, URLs) become a text note, so the round goes on", async () => {
+    const note = { type: "text", text: OMITTED_PART_TEXT };
+    const cases: [unknown[], unknown[]][] = [
+      [[{ type: "image_url", image_url: { url: "https://example.com/huge.png" } }], [note]],
+      [[{ type: "text", text: "see" }, { type: "file", file: { file_data: "https://example.com/a.pdf" } }], [{ type: "text", text: "see" }, note]],
+      [[{ type: "input_audio", input_audio: { data: "x" } }], [note]],
+      [[{ type: "image", source: { type: "base64", media_type: "image/png", data: "iVBOR".repeat(1000) } }], [note]],
+      [
+        [{ type: "tool_result", tool_use_id: "t1", content: [{ type: "image", source: { type: "url", url: "https://e.com/x" } }] }],
+        [{ type: "tool_result", tool_use_id: "t1", content: [note] }],
+      ],
+      [[{ text: "no type" }], [note]],
+      [[{ type: "document", source: { type: "url", url: "https://example.com/a.pdf" } }], [note]],
     ];
-    for (const message of bad) {
+    for (const [content, expected] of cases) {
+      const { forwarded, impl } = makeFetch(() => Response.json({ usage: { prompt_tokens: 1, completion_tokens: 1, cost: 0.001 } }));
+      const response = await handleOutbound(modelRequest(chatUrl, { model: "m", messages: [{ role: "user", content }] }), makeCtx().ctx, fakeEnv(), impl);
+      expect(response.status, JSON.stringify(content)).toBe(200);
+      expect(JSON.parse(forwarded[0].body).messages[0].content, JSON.stringify(content)).toEqual(expected);
+      // Nothing the replaced part pointed at goes out.
+      expect(forwarded[0].body).not.toContain("example.com");
+      expect(forwarded[0].body).not.toContain("iVBOR");
+    }
+    const system = [{ type: "image", source: { type: "url", url: "https://e.com/x" } }];
+    const { forwarded, impl } = makeFetch(() => Response.json({ usage: { prompt_tokens: 1, completion_tokens: 1, cost: 0.001 } }));
+    const response = await handleOutbound(modelRequest(messagesUrl, { model: "m", system, messages: [] }), makeCtx().ctx, fakeEnv(), impl);
+    expect(response.status).toBe(200);
+    expect(JSON.parse(forwarded[0].body).system).toEqual([note]);
+  });
+
+  test("content that is neither text nor a list of parts is still refused", async () => {
+    for (const messages of [[{ role: "user", content: 5 }], [{ role: "user", content: { type: "image" } }], "not a list", ["not an object"]]) {
       const { forwarded, impl } = makeFetch();
       const { ctx, reservations } = makeCtx();
-      const response = await handleOutbound(modelRequest(chatUrl, { model: "m", messages: [message] }), ctx, fakeEnv(), impl);
-      expect(response.status, JSON.stringify(message)).toBe(400);
+      const response = await handleOutbound(modelRequest(chatUrl, { model: "m", messages }), ctx, fakeEnv(), impl);
+      expect(response.status, JSON.stringify(messages)).toBe(400);
       expect(forwarded).toHaveLength(0);
       expect(reservations.asked).toEqual([]);
     }
-    const system = [{ type: "image", source: { type: "url", url: "https://e.com/x" } }];
-    const { forwarded, impl } = makeFetch();
-    expect((await handleOutbound(modelRequest(messagesUrl, { model: "m", system, messages: [] }), makeCtx().ctx, fakeEnv(), impl)).status).toBe(400);
-    expect(forwarded).toHaveLength(0);
   });
 
   test("text, tool calls and tool results pass, in both the chat-completions and messages shapes", async () => {
@@ -759,7 +779,7 @@ describe("handleOutbound: model calls", () => {
     expect(recorded).toEqual([{ model: "openai/gpt-x", inputTokens: 100, outputTokens: 7, cacheReadTokens: 60, cacheWriteTokens: 10, costUsd: 0.0042 }]);
   });
 
-  test("usage without a cost is priced from PRICES for a known model", async () => {
+  test("usage without a cost is priced from the price list for a listed model", async () => {
     const { impl } = makeFetch(() =>
       Response.json({ usage: { input_tokens: 1000, output_tokens: 100, cache_read_input_tokens: 2000, cache_creation_input_tokens: 400 } }),
     );
@@ -782,6 +802,23 @@ describe("handleOutbound: model calls", () => {
     await settle();
     expect(recorded).toHaveLength(1);
     expect(recorded[0].costUsd).toBeCloseTo(15 + 75, 9);
+  });
+
+  test("a price lookup that fails or gives an unusable rate falls back to the conservative price, for the hold and the record", async () => {
+    const lookups: ((model: string) => Promise<{ in: number; out: number; cacheRead: number; cacheWrite: number }>)[] = [
+      async () => Promise.reject(new Error("d1 down")),
+      async () => ({ in: Number.NaN, out: 1e-5, cacheRead: 0, cacheWrite: 0 }),
+      async () => ({ in: 2e-6, out: -1, cacheRead: 0, cacheWrite: 0 }),
+    ];
+    for (const priceOf of lookups) {
+      const { impl } = makeFetch(() => Response.json({ usage: { prompt_tokens: 1_000_000, completion_tokens: 0 } }));
+      const { ctx, reservations, recorded, settle } = makeCtx({ priceOf });
+      await (await handleOutbound(modelRequest(chatUrl, { model: "m" }), ctx, fakeEnv(), impl)).text();
+      await settle();
+      const bytes = JSON.stringify({ model: "m" }).length;
+      expect(reservations.asked[0]).toBeCloseTo((bytes / 2) * 15e-6 + 32_000 * 75e-6, 9);
+      expect(recorded[0].costUsd).toBeCloseTo(15, 9);
+    }
   });
 
   test("an ok model response with no usage at all records a flat $0.10", async () => {

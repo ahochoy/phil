@@ -2,8 +2,9 @@ import type { BaseChatModel } from "@langchain/core/language_models/chat_models"
 import { type AIMessage, AIMessageChunk, type BaseMessage } from "@langchain/core/messages";
 import { ChatOpenAI } from "@langchain/openai";
 import type { ProjectSettings, Step } from "../db/repo";
+import { d1Sql } from "../db/sql";
 import type { Env } from "../env";
-import { PRICES } from "./prices";
+import { FALLBACK_PRICE, cachedPrice, warmPrices } from "./prices";
 
 export const DEFAULT_MODELS: Record<Step, string> = {
   converse: "anthropic/claude-sonnet-5.5",
@@ -31,7 +32,12 @@ export async function makeChatModel(
   env: Env,
   opts: { step: Step; model: string; tag: { item?: string; chat?: string }; logPayloads?: boolean },
 ): Promise<ChatOpenAI> {
-  const [openRouterKey, gatewayToken] = await Promise.all([env.OPENROUTER_KEY.get(), env.AI_GATEWAY_TOKEN.get()]);
+  // The stored price list, for costing a response that reports no cost (usageFrom); no network here.
+  const [openRouterKey, gatewayToken] = await Promise.all([
+    env.OPENROUTER_KEY.get(),
+    env.AI_GATEWAY_TOKEN.get(),
+    env.DB ? warmPrices(d1Sql(env.DB)) : Promise.resolve(),
+  ]);
   const defaultHeaders: Record<string, string> = {
     "cf-aig-authorization": `Bearer ${gatewayToken}`,
     "cf-aig-metadata": JSON.stringify({ ...opts.tag, step: opts.step }),
@@ -83,7 +89,8 @@ function asNumber(value: unknown): number | undefined {
 
 // Reads tokens and cost off a response message. Token counts come from usage_metadata; OpenRouter's
 // reported cost is looked up in the raw usage object LangChain keeps on response_metadata. When no
-// cost was reported, it is computed from PRICES (zero for a model with no price entry).
+// cost was reported, it is computed from OpenRouter's price list as loaded in this isolate
+// (prices.ts), or FALLBACK_PRICE (on the high side) for a model the list doesn't have.
 export function usageFrom(message: Pick<AIMessage | AIMessageChunk, "usage_metadata" | "response_metadata">): Usage {
   const meta = message.usage_metadata;
   const inputTokens = meta?.input_tokens ?? 0;
@@ -96,12 +103,10 @@ export function usageFrom(message: Pick<AIMessage | AIMessageChunk, "usage_metad
   let costUsd = asNumber(rawUsage?.cost) ?? asNumber(responseMeta.cost);
   if (costUsd === undefined) {
     const model = String(responseMeta.model_name ?? responseMeta.model ?? "");
-    const price = PRICES[model];
+    const price = cachedPrice(model) ?? FALLBACK_PRICE;
     // inputTokens (OpenAI format) already includes the cached tokens, so charge those at their own rates.
     const uncachedInput = Math.max(0, inputTokens - cacheReadTokens - cacheWriteTokens);
-    costUsd = price
-      ? uncachedInput * price.in + cacheReadTokens * price.cacheRead + cacheWriteTokens * price.cacheWrite + outputTokens * price.out
-      : 0;
+    costUsd = uncachedInput * price.in + cacheReadTokens * price.cacheRead + cacheWriteTokens * price.cacheWrite + outputTokens * price.out;
   }
 
   const usage: Usage = { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, costUsd };
