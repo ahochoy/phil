@@ -10,8 +10,9 @@
 //   unlabeled phil  drop (Linear re-reads the labels first, since the removed label's name is inferred);
 //                   an item Phil is working on (WORKING_STATES) is stopped (builds.stopWork) and the ticket
 //                   told why (onUnlabeled)
-//   closed          drop, whatever the state; one Phil is working on is stopped and the ticket told, after
-//                   a pr_open item's PR is looked at (onClosed: a merged PR is the merge, not a stop)
+//   closed          drop, whatever the state but merged (its work is done: left alone); one Phil is working
+//                   on is stopped and the ticket told, after a pr_open item's PR is looked at (onClosed: a
+//                   merged PR is the merge, not a stop). Unlabelled and deleted leave a merged item alone too.
 //   deleted         as closed, with nothing said and the ticket's pending updates set aside (onDeleted)
 //   moved           building or pr_open: Stop work keeping the status, unless the move is Phil's own, a
 //                   bot's or an integration following the PR (onMoved)
@@ -79,7 +80,7 @@ import {
   upsertItem,
 } from "./db/repo";
 import { type SqlDb, d1Sql } from "./db/sql";
-import { enqueueTicketUpdates, nextDueAt, retryFailedUpdates, supersedePending } from "./db/ticket-updates";
+import { enqueueTicketUpdates, nextDueAt, retryFailedUpdates, supersedeForwardStatusesStatement, supersedePending } from "./db/ticket-updates";
 import type { Env } from "./env";
 import {
   type ChatDeps,
@@ -754,7 +755,7 @@ export class ProjectAgent extends DurableObject<Env> {
   }
 
   private async onUnlabeled(project: Project, item: Item | null, event: TicketEvent): Promise<void> {
-    if (event.label?.toLowerCase() !== PHIL_LABEL || !item || item.state === "dropped") return;
+    if (event.label?.toLowerCase() !== PHIL_LABEL || !item || item.state === "dropped" || item.state === "merged") return;
     // Linear's update payload has label IDs only, so "phil was removed" is inferred. Check the ticket.
     if (project.sourceKind === "linear") {
       let labels: string[];
@@ -774,8 +775,10 @@ export class ProjectAgent extends DurableObject<Env> {
   // ticket told; any other item is dropped as before. A pr_open item's PR is looked at first, unless the
   // ticket was cancelled (GitHub's close has no status and counts as completed): merged, it is the merge
   // (prClosed), not a stop. GitHub unreachable: the item stays pr_open and the next safety check decides.
+  // A merged item is left as it is: its work is done (Linear's GitHub integration closes the ticket after the
+  // merge), so the close changes nothing, and closing, unlabelling or deleting it never drops it.
   private async onClosed(project: Project, item: Item | null, event: TicketEvent): Promise<void> {
-    if (!item || item.state === "dropped") return;
+    if (!item || item.state === "dropped" || item.state === "merged") return;
     if (!WORKING_STATES.has(item.state)) {
       await this.drop(item, "closed");
       return;
@@ -805,7 +808,7 @@ export class ProjectAgent extends DurableObject<Env> {
   private async onDeleted(project: Project, item: Item | null, event: TicketEvent): Promise<void> {
     if (!item) return;
     await supersedePending(this.db, project.id, item.externalId);
-    if (item.state === "dropped") return;
+    if (item.state === "dropped" || item.state === "merged") return;
     if (WORKING_STATES.has(item.state)) await this.endWork(project, item, event.deliveryId, "deleted");
     else await this.drop(item, "deleted");
   }
@@ -1159,8 +1162,10 @@ export class ProjectAgent extends DurableObject<Env> {
 
   // A dropped item leaves the build queue too; revived, it queues again when it is next found ready. The
   // ticket's status from before Phil started is forgotten: a revived item's next build records it afresh.
+  // Its forward status rows not yet delivered are set aside, as for a stop (builds.stopWork).
   private async drop(item: Item, reason: "closed" | "deleted" | "unlabeled"): Promise<void> {
     await setItem(this.db, item.id, { state: "dropped", pendingSince: null, buildQueuedAt: null, ticketStatusBefore: null });
+    await this.db.batch([supersedeForwardStatusesStatement(item.projectId, item.externalId)]);
     await appendEvent(this.db, item.id, "dropped", { reason });
   }
 

@@ -4,7 +4,7 @@
 // (markFailed's read-then-write depends on that).
 import { type Item, type Project, appendEvent, getItem, setItem } from "../db/repo";
 import type { SqlDb } from "../db/sql";
-import { type TicketUpdate, dueUpdates, enqueueTicketUpdates, markDelivered, markFailed, markRetry } from "../db/ticket-updates";
+import { type StatusStep, type TicketUpdate, dueUpdates, enqueueTicketUpdates, markDelivered, markFailed, markRetry } from "../db/ticket-updates";
 import type { NotifyEvent } from "../notify/notifier";
 import { ChangeRefusedError, type TicketAdapter, type TicketStatus, isRetryable } from "../tickets/types";
 import { PHIL_LABELS, type TicketSyncSettings, resolveTicketSync } from "./mapping";
@@ -117,15 +117,22 @@ async function deliverComment(d: DeliveryDeps, adapter: TicketAdapter, update: T
   await appendEvent(d.db, update.itemId, "comment_posted", { commentId: id });
 }
 
+// The item state a forward step belongs to: once the item has left it (stopped, dropped, failed, merged),
+// the step is out of date and writes nothing.
+const FORWARD_STATE: Partial<Record<StatusStep, Item["state"]>> = { building: "building", pr_opened: "pr_open" };
+
 // A status step, by compare-and-set: the ticket is written only while it sits where Phil left it (or, on
-// the first building write, wherever it was). Stop's chosen status and PR merged are written regardless,
-// PR merged unless the ticket is already completed. A ticket someone moved elsewhere is left there, with a
-// comment saying so, and the update counts as delivered.
+// Phil's first move of it, building or PR opened, wherever it was). Stop's chosen status and PR merged are
+// written regardless, PR merged unless the ticket is already completed. A ticket someone moved elsewhere is
+// left there, with a comment saying so, and the update counts as delivered. A forward step (building, PR
+// opened) whose item has moved on is delivered as nothing.
 async function deliverStatus(d: DeliveryDeps, adapter: TicketAdapter, update: TicketUpdate & { kind: "status" }): Promise<void> {
-  const statuses = await d.statuses();
-  const { settings } = resolveTicketSync(d.project, statuses);
   const item = await getItem(d.db, update.itemId);
   if (!item) throw new ChangeRefusedError("The item for this ticket is gone.");
+  const forward = FORWARD_STATE[update.step];
+  if (forward !== undefined && item.state !== forward) return;
+  const statuses = await d.statuses();
+  const { settings } = resolveTicketSync(d.project, statuses);
   const target = targetOf(update, settings, item);
   if (target === null) {
     if (update.step === "building") await adapter.addLabel(update.ticketId, PHIL_LABELS.building);
@@ -133,7 +140,9 @@ async function deliverStatus(d: DeliveryDeps, adapter: TicketAdapter, update: Ti
     return;
   }
   const current = await adapter.getStatus(update.ticketId);
-  const first = update.step === "building" && item.ticketStatusBefore === null;
+  // Phil hasn't moved this ticket yet (its building status may never have gone out, superseded by PR
+  // opened, or building may be label-only): the move is made from wherever the ticket is, recorded first.
+  const first = forward !== undefined && item.ticketStatusBefore === null;
   if (first) await setItem(d.db, item.id, { ticketStatusBefore: current.id });
   const write = async () => {
     await adapter.setStatus(update.ticketId, target);

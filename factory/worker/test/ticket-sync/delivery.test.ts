@@ -106,7 +106,7 @@ describe("deliverDue", { timeout: 30_000 }, () => {
 
   test("first building write records the previous status and moves the ticket", async () => {
     const t = await setup();
-    const it = await t.item({}, "s-todo");
+    const it = await t.item({ state: "building" }, "s-todo");
     await t.enqueue(it, [status("b", "building")]);
 
     await t.deliver();
@@ -121,7 +121,7 @@ describe("deliverDue", { timeout: 30_000 }, () => {
   test("a status already in place is delivered without a write", async () => {
     const t = await setup();
     // The integration already moved the ticket to In Review.
-    const it = await t.item({ ticketStatusBefore: "s-todo", lastWrittenStatus: "s-prog" }, "s-rev");
+    const it = await t.item({ state: "pr_open", ticketStatusBefore: "s-todo", lastWrittenStatus: "s-prog" }, "s-rev");
     await t.enqueue(it, [status("pr", "pr_opened")]);
 
     await t.deliver();
@@ -134,7 +134,7 @@ describe("deliverDue", { timeout: 30_000 }, () => {
   test("a ticket moved elsewhere is not written: one refusal comment, the update counts as delivered", async () => {
     const t = await setup();
     // Someone moved it back to Backlog after Phil moved it to In Progress.
-    const it = await t.item({ ticketStatusBefore: "s-todo", lastWrittenStatus: "s-prog" }, "s-backlog");
+    const it = await t.item({ state: "pr_open", ticketStatusBefore: "s-todo", lastWrittenStatus: "s-prog" }, "s-backlog");
     await t.enqueue(it, [status("pr", "pr_opened")]);
 
     await t.deliver();
@@ -154,7 +154,7 @@ describe("deliverDue", { timeout: 30_000 }, () => {
   test("retry after a stop: lastWrittenStatus matches the ticket, so building writes again", async () => {
     const t = await setup();
     // Stop moved the ticket to Backlog (Andrew's choice) and recorded it as Phil's last write.
-    const it = await t.item({ ticketStatusBefore: "s-todo", lastWrittenStatus: "s-backlog" }, "s-backlog");
+    const it = await t.item({ state: "building", ticketStatusBefore: "s-todo", lastWrittenStatus: "s-backlog" }, "s-backlog");
     await t.enqueue(it, [status("retry-b", "building")]);
 
     await t.deliver();
@@ -185,8 +185,8 @@ describe("deliverDue", { timeout: 30_000 }, () => {
 
   test("a step with no mapped status adds its label instead (phil-building, phil-pr)", async () => {
     const t = await setup({ building: null, prOpened: null, prMerged: null, onFailure: { status: "keep", label: true, comment: true } });
-    const building = await t.item();
-    const pr = await t.item();
+    const building = await t.item({ state: "building" });
+    const pr = await t.item({ state: "pr_open" });
     const merged = await t.item();
     await t.enqueue(building, [status("b", "building")]);
     t.clock.t += 1;
@@ -205,6 +205,46 @@ describe("deliverDue", { timeout: 30_000 }, () => {
     for (const it of [building, pr, merged]) {
       expect((await t.rows(it.id))[0].status).toBe("delivered");
       expect((await t.reload(it)).ticketStatusBefore).toBeNull();
+    }
+  });
+
+  test("PR opened replacing a building status that never went out moves the ticket as Phil's first move, with no refusal", async () => {
+    const t = await setup();
+    const it = await t.item({ state: "pr_open" }, "s-todo");
+    // The building row was still waiting (an outage) when the PR opened, and is superseded by it.
+    await t.enqueue(it, [status("b", "building"), status("pr", "pr_opened")]);
+
+    await t.deliver();
+
+    expect(t.adapter.statusSets).toEqual([{ externalId: it.externalId, statusId: "s-rev" }]);
+    expect(t.adapter.postedComments).toEqual([]);
+    const after = await t.reload(it);
+    expect(after.ticketStatusBefore).toBe("s-todo");
+    expect(after.lastWrittenStatus).toBe("s-rev");
+    expect((await t.rows(it.id)).map((r) => [r.idempotency_key, r.status])).toEqual([
+      ["b", "superseded"],
+      ["pr", "delivered"],
+    ]);
+  });
+
+  test("a forward step for an item no longer at that step writes nothing (no status, no label)", async () => {
+    const t = await setup();
+    const labelsOnly = await setup({ building: null, prOpened: null, prMerged: null, onFailure: { status: "keep", label: true, comment: true } });
+    const stopped = await t.item({ state: "stopped" }, "s-todo");
+    const dropped = await t.item({ state: "dropped" }, "s-todo");
+    const failed = await labelsOnly.item({ state: "failed" }, "s-todo");
+    await t.enqueue(stopped, [status("sb", "building")]);
+    await t.enqueue(dropped, [status("dp", "pr_opened")]);
+    await labelsOnly.enqueue(failed, [status("fb", "building")]);
+
+    await t.deliver();
+    await labelsOnly.deliver();
+
+    expect(t.adapter.statusSets).toEqual([]);
+    expect(labelsOnly.adapter.labelCalls).toEqual([]);
+    for (const [s, it] of [[t, stopped], [t, dropped], [labelsOnly, failed]] as const) {
+      expect((await s.rows(it.id))[0].status).toBe("delivered");
+      expect((await s.reload(it)).ticketStatusBefore).toBeNull();
     }
   });
 
@@ -241,7 +281,7 @@ describe("deliverDue", { timeout: 30_000 }, () => {
   test("a 404 or an unknown state id fails at once; later updates for the ticket still go", async () => {
     // The mapped building state was deleted from the team.
     const t = await setup({ building: "s-gone", prOpened: "s-rev", prMerged: "s-done", onFailure: { status: "keep", label: true, comment: true } });
-    const it = await t.item();
+    const it = await t.item({ state: "building" });
     await t.enqueue(it, [status("b", "building"), comment("c", "Started building.")]);
 
     await t.deliver();
@@ -255,7 +295,7 @@ describe("deliverDue", { timeout: 30_000 }, () => {
     expect(t.adapter.postedComments.map((c) => c.body)).toEqual(["Started building."]);
 
     // A ticket that is gone (or out of scope) answers 404.
-    const gone = await t.item();
+    const gone = await t.item({ state: "building" });
     t.adapter.tickets = t.adapter.tickets.filter((x) => x.externalId !== gone.externalId);
     await t.enqueue(gone, [status("gb", "building")]);
     await t.deliver();

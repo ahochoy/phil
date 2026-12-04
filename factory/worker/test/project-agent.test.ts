@@ -2172,6 +2172,7 @@ describe("ProjectAgent: ticket updates", { timeout: 30_000 }, () => {
     const pid = t.project.id;
     const building = async () => {
       const item = await t.syncItem();
+      await setItem(db, item.id, { state: "building" });
       await enqueueTicketUpdates(db, item, [{ key: `b-${item.id}`, kind: "status", step: "building" }], t.clock.t);
       await t.stub.deliverTicketUpdates(pid);
       expect((await t.statusOf(item.id)).map((r) => r.status)).toEqual(["delivered"]);
@@ -2829,6 +2830,76 @@ describe("ProjectAgent: ticket updates", { timeout: 30_000 }, () => {
     expect(t.runs.calls).toEqual([]);
     expect(await getItem(db, item.id)).toMatchObject({ state: "dropped", pendingSince: null });
     expect(t.bodies(item)).toEqual([CLOSED_COMMENT]);
+  });
+
+  // Linear's GitHub integration moves the ticket to Done once the PR merges, after the PR webhook.
+  const integration = { id: "linear-github", isBot: true, isPhil: false, trusted: false };
+  test.each([
+    ["closed", 91],
+    ["unlabeled", 92],
+    ["deleted", 93],
+  ] as const)("a merged item stays merged when its ticket is then %s, and labelling it again rebuilds nothing", async (kind, n) => {
+    const t = await prSetup();
+    const { item, url } = await t.withPr("pr_open", n);
+    await t.stub.handlePrEvent(t.project.id, t.prEvent(n, true));
+    expect(await getItem(db, item.id)).toMatchObject({ state: "merged" });
+    ticketOf(t, item).labels = [];
+
+    const e =
+      kind === "closed"
+        ? t.event("closed", item.externalId, { status: STATUS["s-done"], actor: integration })
+        : kind === "unlabeled"
+          ? t.event("unlabeled", item.externalId, { label: "phil", actor: integration })
+          : t.event("deleted", item.externalId, { actor: integration });
+    await t.send(e);
+
+    expect(await getItem(db, item.id)).toMatchObject({ state: "merged" });
+    expect(await t.kinds(item.id)).not.toContain("dropped");
+    expect(t.bodies(item)).toEqual([`PR merged: ${url}`]);
+
+    // Reopened with phil again: the merged work isn't built again.
+    ticketOf(t, item).labels = ["phil"];
+    await t.send(t.event("reopened", item.externalId));
+    await t.send(t.event("labeled", item.externalId, { label: "phil" }));
+    expect(await getItem(db, item.id)).toMatchObject({ state: "merged" });
+  });
+
+  // A building item whose "starts building" status row is held up by an outage (backed off once).
+  const heldUpBuilding = async (t: Awaited<ReturnType<typeof prSetup>>) => {
+    const item = await buildingItem(t);
+    await enqueueTicketUpdates(db, item, [{ key: `run:held-${item.id}:start:status`, kind: "status", step: "building" }], t.clock.t);
+    t.tickets.failNext("getStatus");
+    await t.stub.deliverTicketUpdates(t.project.id);
+    expect((await stopRows(item.id))[0]).toEqual([`run:held-${item.id}:start:status`, "status", { step: "building" }, "pending"]);
+    return item;
+  };
+
+  test("a building status held up by an outage is not written after the ticket closed", async () => {
+    const t = await prSetup();
+    const item = await heldUpBuilding(t);
+
+    await t.send(closeTo(t, item, "s-cancel"));
+    t.advance(60 * MINUTE);
+    await t.alarm();
+
+    expect(await getItem(db, item.id)).toMatchObject({ state: "dropped" });
+    expect((await stopRows(item.id))[0][3]).toBe("superseded");
+    expect(t.tickets.statusSets).toEqual([]);
+    expect(t.bodies(item)).toEqual([CLOSED_COMMENT]);
+  });
+
+  test("a building status held up by an outage is not written after a Stop that sets no status", async () => {
+    const t = await prSetup();
+    const item = await heldUpBuilding(t);
+
+    expect(await t.stub.stopWork(t.project.id, item.id, KEEP_STOP)).toEqual({ ok: true });
+    t.advance(60 * MINUTE);
+    await t.alarm();
+
+    expect(await getItem(db, item.id)).toMatchObject({ state: "stopped" });
+    expect((await stopRows(item.id))[0][3]).toBe("superseded");
+    expect(t.tickets.statusSets).toEqual([]);
+    expect(t.bodies(item)).toEqual([KEEP_STOP.reason]);
   });
 });
 

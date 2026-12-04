@@ -165,6 +165,20 @@ export async function markFailed(db: SqlDb, id: string, r: { attempts: number; e
   return { firstFailure: (others?.n ?? 0) === 0 };
 }
 
+/**
+ * Work on the ticket ended (Stop, close, unlabel, delete, drop): its "starts building" and "PR opened"
+ * status rows not yet delivered are set aside, so one held up by an outage (or failed, then retried) never
+ * moves the ticket forward after the work stopped.
+ */
+export function supersedeForwardStatusesStatement(projectId: string, ticketId: string): { sql: string; params: unknown[] } {
+  return {
+    sql: `UPDATE ticket_updates SET status = 'superseded'
+          WHERE project_id = ? AND ticket_id = ? AND kind = 'status' AND status IN ('pending', 'failed')
+            AND json_extract(payload_json, '$.step') IN ('building', 'pr_opened')`,
+    params: [projectId, ticketId],
+  };
+}
+
 // Drops everything still pending for the ticket (its item went away, so nothing more should be written to it).
 export async function supersedePending(db: SqlDb, projectId: string, ticketId: string): Promise<void> {
   await db.run("UPDATE ticket_updates SET status = 'superseded' WHERE project_id = ? AND ticket_id = ? AND status = 'pending'", [projectId, ticketId]);

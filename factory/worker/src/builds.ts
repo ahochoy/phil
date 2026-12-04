@@ -52,7 +52,7 @@ import { refusalText } from "./budget/hold";
 import type { LedgerPort, Refusal } from "./budget/ledger";
 import { averageBuildCostUsd } from "./db/budget";
 import type { SqlDb } from "./db/sql";
-import { type NewUpdate, enqueueStatements } from "./db/ticket-updates";
+import { type NewUpdate, enqueueStatements, supersedeForwardStatusesStatement } from "./db/ticket-updates";
 import { retryUpdates, stopUpdates } from "./ticket-sync/events";
 import type { Note } from "./judge/judge";
 import { describeError } from "./model/client";
@@ -475,8 +475,8 @@ export type StopWork = {
  * Stops work on an item Phil is working on (WORKING_STATES): its live run, if any, is ended (failing closed
  * if its agent can't be reached; a PR already open is left alone). Then, in one batch, the item becomes
  * `stopped` (kept in Phil's queue, so Retry can start it again) or `dropped` (its ticket_status_before
- * forgotten), leaves the triage and build queues, records `work_stopped`, and queues the ticket's updates
- * (stopUpdates). A stop by the ticket records the status it moved to as Phil's own, so the move it made
+ * forgotten), leaves the triage and build queues, records `work_stopped`, sets aside the ticket's forward
+ * status rows not yet delivered, and queues the ticket's updates (stopUpdates). A stop by the ticket records the status it moved to as Phil's own, so the move it made
  * isn't taken for another. The updates are then delivered.
  */
 export async function stopWork(d: BuildDeps, projectId: string, itemId: string, s: StopWork): Promise<BuildResult> {
@@ -499,6 +499,8 @@ export async function stopWork(d: BuildDeps, projectId: string, itemId: string, 
     { sql: `UPDATE items SET ${sets.join(", ")} WHERE id = ?`, params: [...params, item.id] },
     eventStatement(item.id, "work_stopped", { by: s.by, statusId: s.statusId, keepInQueue: s.keepInQueue }),
     ...(s.ended ? [eventStatement(item.id, "dropped", { reason: s.ended.reason })] : []),
+    // A "starts building" or "PR opened" status still waiting (an outage) must not land after the stop.
+    supersedeForwardStatusesStatement(projectId, item.externalId),
     ...enqueueStatements(item, s.ended ? s.ended.updates : stopUpdates(item.id, s.stopId, s), d.now()),
   ]);
   await d.deliverTicketUpdates(projectId);
