@@ -79,7 +79,7 @@ import {
   upsertItem,
 } from "./db/repo";
 import { type SqlDb, d1Sql } from "./db/sql";
-import { enqueueTicketUpdates, nextDueAt, supersedePending } from "./db/ticket-updates";
+import { enqueueTicketUpdates, nextDueAt, retryFailedUpdates, supersedePending } from "./db/ticket-updates";
 import type { Env } from "./env";
 import {
   type ChatDeps,
@@ -442,6 +442,23 @@ export class ProjectAgent extends DurableObject<Env> {
       await this.ctx.storage.put("projectId", projectId);
       await this.deliverUpdates(projectId);
       await this.scheduleNext(projectId);
+    });
+  }
+
+  /**
+   * Retry sync, from the item's page: the item's failed ticket updates go back in the queue, due now, and
+   * are delivered. On the serial chain, as the only deliverer (marking a failure reads, then writes). A 409
+   * when nothing failed.
+   */
+  retrySync(projectId: string, itemId: string): Promise<builds.BuildResult> {
+    return this.serial(async () => {
+      const item = await getItem(this.db, itemId);
+      if (!item || item.projectId !== projectId) return { ok: false, status: 404, error: "No such item" };
+      if ((await retryFailedUpdates(this.db, itemId, this.now())) === 0) return { ok: false, status: 409, error: "Nothing to retry" };
+      await this.ctx.storage.put("projectId", projectId);
+      await this.deliverUpdates(projectId);
+      await this.scheduleNext(projectId);
+      return { ok: true };
     });
   }
 

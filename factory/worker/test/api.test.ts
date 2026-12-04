@@ -20,6 +20,7 @@ import {
 } from "../src/db/repo";
 import { ACCEPTED, refused, type RunReply } from "../src/run/contract";
 import { d1Sql } from "../src/db/sql";
+import { enqueueTicketUpdates, markFailed, markRetry } from "../src/db/ticket-updates";
 import type { ProjectAgent } from "../src/project-agent";
 import { CERTS_URL, type AccessKey, accessJwt, accessKey, jwksRoute, mockFetch } from "./support/access";
 import { FakeTicketAdapter, LINEAR_STATUSES, linearTicket } from "./support/fake-ticket-adapter";
@@ -308,7 +309,7 @@ describe("items and chats", () => {
     const res = await api(`/api/projects/${project.id}/items`);
     expect(res.status).toBe(200);
     const body = (await res.json()) as { items: { updatedAt: number }[] };
-    expect(body).toEqual({ items: [{ ...item, needsAttention: null, budgetReason: null, run: null }] });
+    expect(body).toEqual({ items: [{ ...item, needsAttention: null, budgetReason: null, run: null, syncState: "in_sync" }] });
     // Last activity for the queue page.
     expect(body.items[0].updatedAt).toEqual(expect.any(Number));
     expect(body.items[0].updatedAt).toBeGreaterThan(0);
@@ -761,6 +762,77 @@ describe("following and steering a build", () => {
 
     expect((await api(`/api/items/${MISSING}/ticket-statuses`)).status).toBe(404);
     expect((await api(`/api/items/${item.id}/ticket-statuses`, { method: "POST", json: {} })).status).toBe(405);
+  });
+
+  // The item's ticket queue: an item with a row failed, one with a row waiting for another try, one with nothing wrong.
+  async function syncRows(project: Project) {
+    const ok = await seedItem(project, "building");
+    const retrying = await seedItem(project, "building");
+    const failed = await seedItem(project, "building");
+    const idOf = async (itemId: string, key: string) => (await db.first<{ id: string }>("SELECT id FROM ticket_updates WHERE item_id = ? AND idempotency_key = ?", [itemId, key]))?.id as string;
+    await enqueueTicketUpdates(db, ok, [{ key: `ok-${ok.id}`, kind: "comment", body: "Started building." }], 1000);
+    await enqueueTicketUpdates(db, retrying, [{ key: `r-${retrying.id}`, kind: "comment", body: "Started building." }], 1000);
+    await markRetry(db, await idOf(retrying.id, `r-${retrying.id}`), { attempts: 2, nextAttemptAt: 9000, error: "HTTP 503" });
+    await enqueueTicketUpdates(db, failed, [{ key: `f1-${failed.id}`, kind: "comment", body: "first" }, { key: `f2-${failed.id}`, kind: "add_label", label: "phil-building" }], 1000);
+    await markFailed(db, await idOf(failed.id, `f1-${failed.id}`), { attempts: 27, error: "HTTP 500 first" });
+    await markFailed(db, await idOf(failed.id, `f2-${failed.id}`), { attempts: 27, error: "HTTP 500 second" });
+    // Newest first: f2 was made after f1.
+    await db.run("UPDATE ticket_updates SET created_at = 2000 WHERE idempotency_key = ?", [`f2-${failed.id}`]);
+    return { ok, retrying, failed };
+  }
+
+  test("the queue and the item show in_sync, retrying and failed", async () => {
+    const project = await seedProject();
+    const { ok, retrying, failed } = await syncRows(project);
+    // A superseded row (its ticket was deleted) is neither failed nor retrying.
+    const gone = await seedItem(project, "dropped");
+    await enqueueTicketUpdates(db, gone, [{ key: `g-${gone.id}`, kind: "comment", body: "x" }], 1000);
+    await db.run("UPDATE ticket_updates SET status = 'superseded', attempts = 3 WHERE item_id = ?", [gone.id]);
+
+    const list = (await (await api(`/api/projects/${project.id}/items`)).json()) as { items: { id: string; syncState: string }[] };
+    const expected = new Map([[ok.id, "in_sync"], [retrying.id, "retrying"], [failed.id, "failed"], [gone.id, "in_sync"]]);
+    expect(new Map(list.items.map((i) => [i.id, i.syncState]))).toEqual(expected);
+    for (const [id, state] of expected) {
+      const detail = (await (await api(`/api/items/${id}`)).json()) as { sync: { state: string } };
+      expect(detail.sync.state, id).toBe(state);
+    }
+  });
+
+  test("the item lists its failed updates with their errors", async () => {
+    const project = await seedProject();
+    const { ok, retrying, failed } = await syncRows(project);
+
+    const detail = (await (await api(`/api/items/${failed.id}`)).json()) as { sync: { state: string; failed: { id: string; kind: string; lastError: string | null; createdAt: number }[] } };
+    expect(detail.sync.state).toBe("failed");
+    expect(detail.sync.failed.map(({ id, ...rest }) => (typeof id === "string" ? rest : null))).toEqual([
+      { kind: "add_label", lastError: "HTTP 500 second", createdAt: 2000 },
+      { kind: "comment", lastError: "HTTP 500 first", createdAt: 1000 },
+    ]);
+    // Only failed rows are listed: a row waiting for another try is not.
+    for (const item of [ok, retrying]) {
+      expect(((await (await api(`/api/items/${item.id}`)).json()) as { sync: { failed: unknown[] } }).sync.failed).toEqual([]);
+    }
+  });
+
+  test("POST sync with nothing failed is 409, and an unknown item is 404", async () => {
+    const project = await seedProject();
+    await fakeTickets(project);
+    const item = await seedItem(project, "building");
+    const res = await post(item.id, "sync");
+    expect(res.status).toBe(409);
+    expect(await errorOf(res)).toBe("Nothing to retry");
+    expect((await post(MISSING, "sync")).status).toBe(404);
+  });
+
+  test("POST sync re-sends the failed updates", async () => {
+    const project = await seedProject();
+    const tickets = await fakeTickets(project);
+    const { failed } = await syncRows(project);
+    tickets.tickets.push(linearTicket(1, { externalId: failed.externalId }));
+    const res = await post(failed.id, "sync");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true });
+    expect(((await (await api(`/api/items/${failed.id}`)).json()) as { sync: { state: string } }).sync.state).toBe("in_sync");
   });
 
   test("GET ticket-sync returns the team's statuses, the defaults and saved false for a project with none saved", async () => {

@@ -2,6 +2,7 @@
 // Timestamps are integer milliseconds; IDs come from crypto.randomUUID().
 import type { TicketSyncSettings } from "../ticket-sync/mapping";
 import type { SqlDb } from "./sql";
+import { type SyncState, syncStates } from "./ticket-updates";
 
 export type SourceKind = "linear" | "github";
 export type ItemState =
@@ -583,13 +584,17 @@ export function budgetReasonFrom(item: Pick<Item, "state">, run: Run | undefined
   return typeof text === "string" ? text : null;
 }
 
-/** A project's items, each with whether it needs attention, why the factory budget holds it, and its latest run (null if never built). */
+/**
+ * A project's items, each with whether it needs attention, why the factory budget holds it, its latest run
+ * (null if never built) and whether its ticket is in sync with the factory.
+ */
 export async function listItemsWithAttention(
   db: SqlDb,
   projectId: string,
   now: number = Date.now(),
-): Promise<Array<Item & { needsAttention: NeedsAttention; budgetReason: string | null; run: RunSummary | null }>> {
+): Promise<Array<Item & { needsAttention: NeedsAttention; budgetReason: string | null; run: RunSummary | null; syncState: SyncState }>> {
   const items = await listItems(db, projectId);
+  const syncOf = await syncStates(db, projectId);
   const runRows = await db.all<RunRow>(
     "SELECT * FROM runs r WHERE r.project_id = ? AND r.attempt = (SELECT MAX(attempt) FROM runs WHERE item_id = r.item_id)",
     [projectId],
@@ -615,6 +620,7 @@ export async function listItemsWithAttention(
       needsAttention: attentionFrom(item, kinds.get(item.id) ?? []),
       budgetReason: budgetReasonFrom(item, run, latestEvents.get(item.id)),
       run: run ? summarizeRun(run, now) : null,
+      syncState: syncOf.get(item.id) ?? "in_sync",
     };
   });
 }

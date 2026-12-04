@@ -200,6 +200,18 @@ export async function syncStates(db: SqlDb, projectId: string): Promise<Map<stri
   return new Map(rows.map((r) => [r.id, r.failed ? "failed" : r.retrying ? "retrying" : "in_sync"]));
 }
 
+// The item's updates that were given up on, newest first, for the item's detail. lastError was stored redacted.
+export async function failedUpdatesOf(
+  db: SqlDb,
+  itemId: string,
+): Promise<{ id: string; kind: UpdateKind; lastError: string | null; createdAt: number }[]> {
+  const rows = await db.all<{ id: string; kind: UpdateKind; last_error: string | null; created_at: number }>(
+    "SELECT id, kind, last_error, created_at FROM ticket_updates WHERE item_id = ? AND status = 'failed' ORDER BY created_at DESC, seq DESC",
+    [itemId],
+  );
+  return rows.map((r) => ({ id: r.id, kind: r.kind, lastError: r.last_error, createdAt: r.created_at }));
+}
+
 export async function syncStateOf(db: SqlDb, itemId: string): Promise<SyncState> {
   const row = await db.first<{ failed: number; retrying: number }>(
     `SELECT COALESCE(MAX(status = 'failed'), 0) AS failed,

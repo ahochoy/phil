@@ -39,6 +39,7 @@ import {
   updateProject,
 } from "./db/repo";
 import { d1Sql } from "./db/sql";
+import { failedUpdatesOf, syncStateOf } from "./db/ticket-updates";
 import type { Env } from "./env";
 import { describeError } from "./model/client";
 
@@ -234,16 +235,18 @@ async function route(request: Request, env: Env): Promise<Response> {
     const item = UUID.test(id) ? await getItem(db, id) : null;
     if (!item) return errorResponse(404, "item not found");
     const after = parseAfter(new URL(request.url).searchParams.get("after"));
-    const [events, modelCalls, needsAttention, attempts] = await Promise.all([
+    const [events, modelCalls, needsAttention, attempts, syncState, failed] = await Promise.all([
       listEvents(db, id),
       listModelCalls(db, id),
       itemAttention(db, item),
       listRuns(db, id),
+      syncStateOf(db, id),
+      failedUpdatesOf(db, id),
     ]);
     const run = attempts.at(-1) ?? null;
     const feed = run ? await listRunEvents(db, run.id, after, MAX_FEED_EVENTS) : [];
     const runs = attempts.slice(0, -1).map(({ id, attempt, status, outcome, spentUsd, startedAt, endedAt }) => ({ id, attempt, status, outcome, spentUsd, startedAt, endedAt }));
-    return json(200, { item: { ...item, needsAttention }, events, modelCalls, run, feed, runs });
+    return json(200, { item: { ...item, needsAttention }, events, modelCalls, run, feed, runs, sync: { state: syncState, failed } });
   }
 
   // /api/items/:id/ticket-statuses: the Stop dialog's status list, from the project's agent
@@ -284,7 +287,7 @@ async function route(request: Request, env: Env): Promise<Response> {
 const MAX_FEED_EVENTS = 500;
 const MAX_NOTE_CHARS = 4000;
 
-const VERBS = ["start", "stop", "answer", "nudge", "retry", "budget"] as const;
+const VERBS = ["start", "stop", "answer", "nudge", "retry", "budget", "sync"] as const;
 type Verb = (typeof VERBS)[number];
 const isVerb = (s: string): s is Verb => (VERBS as readonly string[]).includes(s);
 
@@ -345,6 +348,9 @@ async function steerBuild(request: Request, env: Env, item: Item, verb: Verb): P
       call = () => agent.raiseRunBudget(item.projectId, item.id, usd);
       break;
     }
+    case "sync":
+      call = () => agent.retrySync(item.projectId, item.id);
+      break;
   }
   let result: BuildResult;
   try {

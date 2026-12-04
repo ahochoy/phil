@@ -25,7 +25,7 @@ import {
   upsertItem,
 } from "../src/db/repo";
 import { type SqlDb, d1Sql } from "../src/db/sql";
-import { enqueueTicketUpdates } from "../src/db/ticket-updates";
+import { enqueueTicketUpdates, markDelivered, markFailed, syncStateOf } from "../src/db/ticket-updates";
 import type { Env } from "../src/env";
 import { JudgeError, type MentionIntent, type Readiness, type Triage } from "../src/judge/judge";
 import { COALESCE_MS, type ProjectAgent, adapterFor } from "../src/project-agent";
@@ -2120,6 +2120,51 @@ describe("ProjectAgent: ticket updates", { timeout: 30_000 }, () => {
     expect(await t.alarm()).toBe(true);
     expect((await t.statusOf(c.id)).map((r) => r.status)).toEqual(["delivered"]);
     expect(await t.alarmAt()).toBeNull();
+  });
+
+  test("Retry sync re-sends only the failed updates and the state returns to in_sync", async () => {
+    const t = await syncSetup();
+    const pid = t.project.id;
+    const a = await t.syncItem();
+    const other = await t.syncItem();
+    await enqueueTicketUpdates(
+      db,
+      a,
+      [
+        { key: `done-${a.id}`, kind: "comment", body: "Started building." },
+        { key: `fail-${a.id}`, kind: "comment", body: "PR opened: https://github.com/acme/shop/pull/1" },
+        { key: `label-${a.id}`, kind: "add_label", label: "phil-pr" },
+      ],
+      t.clock.t,
+    );
+    await enqueueTicketUpdates(db, other, [{ key: `other-${other.id}`, kind: "comment", body: "Other ticket" }], t.clock.t);
+    const idOf = async (key: string) => (await db.first<{ id: string }>("SELECT id FROM ticket_updates WHERE idempotency_key = ?", [key]))?.id as string;
+    await markDelivered(db, await idOf(`done-${a.id}`), t.clock.t);
+    await markFailed(db, await idOf(`fail-${a.id}`), { attempts: 27, error: "HTTP 500" });
+    await markFailed(db, await idOf(`other-${other.id}`), { attempts: 27, error: "HTTP 500" });
+    // The label is still waiting for its turn behind the failed comment; it is not re-sent twice.
+    expect(await syncStateOf(db, a.id)).toBe("failed");
+
+    expect(await t.stub.retrySync(pid, a.id)).toEqual({ ok: true });
+    expect(t.tickets.postedComments.map((c) => c.body)).toEqual(["PR opened: https://github.com/acme/shop/pull/1"]);
+    expect((await t.statusOf(a.id)).map((r) => [r.idempotency_key, r.status])).toEqual([
+      [`done-${a.id}`, "delivered"],
+      [`fail-${a.id}`, "delivered"],
+      [`label-${a.id}`, "delivered"],
+    ]);
+    expect(await syncStateOf(db, a.id)).toBe("in_sync");
+    // Another item's failed update is left as it was.
+    expect((await t.statusOf(other.id)).map((r) => r.status)).toEqual(["failed"]);
+  });
+
+  test("Retry sync with nothing failed is 409 and sends nothing", async () => {
+    const t = await syncSetup();
+    const a = await t.syncItem();
+    await enqueueTicketUpdates(db, a, [{ key: `p-${a.id}`, kind: "comment", body: "Pending" }], t.clock.t + MINUTE);
+    expect(await t.stub.retrySync(t.project.id, a.id)).toEqual({ ok: false, status: 409, error: "Nothing to retry" });
+    expect(await t.stub.retrySync(t.project.id, crypto.randomUUID())).toMatchObject({ ok: false, status: 404 });
+    expect(t.tickets.postedComments).toEqual([]);
+    expect((await t.statusOf(a.id)).map((r) => r.status)).toEqual(["pending"]);
   });
 
   test("team statuses are read once per hour", async () => {
