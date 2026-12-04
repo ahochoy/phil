@@ -17,3 +17,8 @@ output "access_aud" {
   description = "Goes in vars.ACCESS_AUD in worker/wrangler.jsonc."
   value       = cloudflare_zero_trust_access_application.factory.aud
 }
+
+output "notify_default_email" {
+  description = "Goes in vars.NOTIFY_DEFAULT_EMAIL in worker/wrangler.jsonc."
+  value       = var.access_email
+}

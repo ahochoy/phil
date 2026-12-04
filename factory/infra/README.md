@@ -137,6 +137,8 @@ Things to know:
 | `vars.LINEAR_CLIENT_ID` | the client ID from step 3 |
 | `vars.LINEAR_APP_USER_ID` | the app user's ID from step 3 |
 | `vars.LINEAR_APP_HANDLE` | the app user's display name from step 3, without the `@` |
+| `vars.NOTIFY_DEFAULT_EMAIL` | output `notify_default_email` (your Access login email). It is the address that gets the factory's emails until you set another one on the notifications screen. It ships empty so your address stays out of the repo; leave it empty and no email goes out until you set one on that screen |
+| `vars.NOTIFY_FROM` | the sending address, `phil@philagent.dev` by default. Change it only if you use another domain (see "Email and the factory budget" below) |
 
 None of these are secret, so committing them is fine. The secret names in `secrets_store_secrets` must stay as they are: they match what Terraform created.
 
@@ -177,6 +179,39 @@ After the deploy:
 
 - Items that were already `ready` now show **Start build**. Nothing starts on its own.
 - Start a build on a small, low-risk ready item and follow the first live run on the item page (steps, log, cost). Then work through the real-sandbox checks below.
+
+## Email and the factory budget
+
+The factory has one budget for all builds, with a weekly and a monthly limit. A Ledger Durable Object enforces it: builds reserve against the budget and wait when it is reached. Phil emails you when a build needs you, opens a PR or fails, and when a limit is reached. Email goes out through Cloudflare Email Service.
+
+If you are upgrading from an earlier phase, do these before or with the deploy in step 7:
+
+1. **Onboard the sending domain.** The `from` address must be on a domain enabled for Email Sending. For the default `phil@philagent.dev`:
+
+   ```sh
+   cd factory/worker
+   npx wrangler email sending enable philagent.dev
+   npx wrangler email sending list
+   ```
+
+   Enabling prints the DNS records (SPF, DKIM and a return path). Cloudflare adds them for you when the domain's DNS is on the same account. Wait until the domain shows as verified in the dashboard (Compute, Email Service, Email Sending) before expecting mail. There is no Terraform step for this: the provider has a `cloudflare_email_sending_subdomain` resource, but it is not wired in here (it manages a subdomain of a zone, and `philagent.dev` is not the factory's zone), so onboarding stays a manual command. To send from another domain, onboard that domain the same way and set `vars.NOTIFY_FROM`.
+2. **Set the vars** in `worker/wrangler.jsonc`: `NOTIFY_DEFAULT_EMAIL` from the `notify_default_email` output (step 5 table) and `NOTIFY_FROM`. The `send_email` binding (`EMAIL`) is already declared. Without a verified domain, sends fail and Phil logs the failure; builds are not affected.
+3. **Apply D1 migration 0008** (settings and notifications tables), on the remote database, before the deploy so the new Worker finds its tables:
+
+   ```sh
+   cd factory/worker
+   npx wrangler d1 migrations apply phil-factory --remote
+   ```
+
+   Take the restore point from step 6 first if you have not already.
+4. **Deploy as usual** (step 7). The deploy adds the `Ledger` Durable Object (wrangler migration `v3`, SQLite-backed). It needs no separate command.
+
+Then open the two new screens in the web app:
+
+- **`/settings/budget`:** set the weekly and monthly limits for the whole factory. Until you do, check what the screen shows as the default. When a limit is reached, a banner appears across the app and waiting builds say why they wait. They resume when budget frees (the next week or month, or a higher limit).
+- **`/settings/notifications`:** the address Phil emails, and which events send mail. It starts from `NOTIFY_DEFAULT_EMAIL`.
+
+**Optional backstop on the OpenRouter key.** The factory budget is enforced by Phil from recorded spend. As a second line of defence, set a weekly or monthly spend limit on the OpenRouter key itself (OpenRouter, Settings, Keys, edit the key, credit limit with a reset interval), a little above the factory's own limits. If Phil's accounting ever misses a call, OpenRouter stops it at the key. Keep the key's limit above the factory's, or the key will cut builds off before Phil can pause them cleanly.
 
 ## 8. Register a first project and verify
 
