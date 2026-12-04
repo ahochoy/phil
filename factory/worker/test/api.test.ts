@@ -22,6 +22,7 @@ import { ACCEPTED, refused, type RunReply } from "../src/run/contract";
 import { d1Sql } from "../src/db/sql";
 import type { ProjectAgent } from "../src/project-agent";
 import { CERTS_URL, type AccessKey, accessJwt, accessKey, jwksRoute, mockFetch } from "./support/access";
+import { FakeTicketAdapter, LINEAR_STATUSES, linearTicket } from "./support/fake-ticket-adapter";
 
 const db = d1Sql(env.DB);
 let key: AccessKey;
@@ -674,16 +675,105 @@ describe("following and steering a build", () => {
     expect(await errorOf(res)).toBe("This item is already building");
   });
 
-  test("stop ends the item's run", async () => {
+  // The project's agent writes to this ticket system instead of GitHub.
+  async function fakeTickets(project: Project): Promise<FakeTicketAdapter> {
+    const tickets = new FakeTicketAdapter();
+    await runInDurableObject(env.PROJECT_AGENT.getByName(project.id), (agent: ProjectAgent) => {
+      agent.hooks = { ...agent.hooks, adapter: () => tickets };
+    });
+    return tickets;
+  }
+
+  const STOP = { reason: "Taking this over", statusId: null, keepInQueue: false };
+
+  test("stop ends the item's run, and posts the reason", async () => {
     const project = await seedProject();
     const calls = await fakeRunAgents(project);
+    const tickets = await fakeTickets(project);
     const item = await seedItem(project, "building");
     await seedRun(item, 1, { status: "running", startedAt: 1 });
 
-    expect((await post(item.id, "stop")).status).toBe(200);
+    expect((await post(item.id, "stop", STOP)).status).toBe(200);
     expect(calls).toEqual([{ method: "stop", args: ["user"] }]);
+    expect(tickets.postedComments.map((c) => [c.externalId, c.body])).toEqual([[item.externalId, "Taking this over"]]);
+    // A ready item with no run can be stopped too.
     const idle = await seedItem(project, "ready");
-    expect((await post(idle.id, "stop")).status).toBe(409);
+    expect((await post(idle.id, "stop", STOP)).status).toBe(200);
+  });
+
+  test("POST stop without a reason is 400; a dropped or merged item is 409", async () => {
+    const project = await seedProject();
+    const calls = await fakeRunAgents(project);
+    await fakeTickets(project);
+    const item = await seedItem(project, "building");
+    await seedRun(item, 1, { status: "running", startedAt: 1 });
+
+    for (const body of [
+      {},
+      { statusId: null, keepInQueue: false },
+      { ...STOP, reason: "   " },
+      { ...STOP, reason: "x".repeat(2001) },
+      { ...STOP, statusId: "" },
+      { ...STOP, statusId: "s".repeat(201) },
+      { reason: "x", keepInQueue: false },
+      { ...STOP, keepInQueue: "yes" },
+      { ...STOP, extra: 1 },
+    ]) {
+      expect((await post(item.id, "stop", body)).status, JSON.stringify(body)).toBe(400);
+    }
+    expect(calls).toEqual([]);
+
+    for (const state of ["dropped", "merged"] as const) {
+      const done = await seedItem(project, state);
+      const res = await post(done.id, "stop", STOP);
+      expect(res.status, state).toBe(409);
+      expect(await errorOf(res)).toBe("Only an item Phil is working on can be stopped");
+    }
+  });
+
+  test("GET ticket-statuses gives the ticket's statuses and the default; unreadable statuses are 502", async () => {
+    const project = await seedProject();
+    const tickets = await fakeTickets(project);
+    const item = await seedItem(project, "building");
+    tickets.tickets.push(linearTicket(1, { externalId: item.externalId }));
+    tickets.statusOf.set(item.externalId, "s-prog");
+
+    const res = await api(`/api/items/${item.id}/ticket-statuses`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ statuses: LINEAR_STATUSES, defaultStatusId: "s-prog" });
+
+    tickets.failNext("getStatus");
+    const failed = await api(`/api/items/${item.id}/ticket-statuses`);
+    expect(failed.status).toBe(502);
+    expect(await errorOf(failed)).toBe("Phil couldn't read this ticket's statuses. Try again.");
+
+    expect((await api(`/api/items/${MISSING}/ticket-statuses`)).status).toBe(404);
+    expect((await api(`/api/items/${item.id}/ticket-statuses`, { method: "POST", json: {} })).status).toBe(405);
+  });
+
+  test("GET ticket-sync returns the team's statuses, the defaults and saved false for a project with none saved", async () => {
+    const project = await seedProject({ sourceKind: "linear", sourceRef: LINEAR_TEAM() });
+    const tickets = await fakeTickets(project);
+
+    const res = await api(`/api/projects/${project.id}/ticket-sync`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      statuses: LINEAR_STATUSES,
+      settings: { building: "s-prog", prOpened: "s-rev", prMerged: "s-done", onFailure: { status: "keep", label: true, comment: true } },
+      saved: false,
+    });
+
+    tickets.failNext("listStatuses");
+    // The statuses read a moment ago are kept for an hour.
+    expect((await api(`/api/projects/${project.id}/ticket-sync`)).status).toBe(200);
+    const fresh = await seedProject({ sourceKind: "linear", sourceRef: LINEAR_TEAM() });
+    (await fakeTickets(fresh)).failNext("listStatuses");
+    const failed = await api(`/api/projects/${fresh.id}/ticket-sync`);
+    expect(failed.status).toBe(502);
+    expect(await errorOf(failed)).toBe("Phil couldn't read the team's statuses. Try again.");
+
+    expect((await api(`/api/projects/${MISSING}/ticket-sync`)).status).toBe(404);
+    expect((await api(`/api/projects/${project.id}/ticket-sync`, { method: "POST", json: {} })).status).toBe(405);
   });
 
   test("an unreachable build is a plain 502, never the internal error", async () => {

@@ -31,11 +31,13 @@ import {
   type Item,
   type Project,
   type Run,
+  WORKING_STATES,
   activeRun,
   appendEvent,
   appendRunEvent,
   buildBudget,
   createRun,
+  eventStatement,
   getItem,
   getProject,
   latestRun,
@@ -51,7 +53,7 @@ import type { LedgerPort, Refusal } from "./budget/ledger";
 import { averageBuildCostUsd } from "./db/budget";
 import type { SqlDb } from "./db/sql";
 import { enqueueStatements } from "./db/ticket-updates";
-import { retryUpdates } from "./ticket-sync/events";
+import { retryUpdates, stopUpdates } from "./ticket-sync/events";
 import type { Note } from "./judge/judge";
 import { describeError } from "./model/client";
 import { LIVE_STATUSES, type RunReply, STOP_OUTCOMES, type StopReason } from "./run/contract";
@@ -86,6 +88,8 @@ export type BuildDeps = {
   retryLater: () => Promise<void>;
   // Nothing failed: no pump is due for a retry.
   settled: () => Promise<void>;
+  // Delivers the project's due ticket updates now (the ProjectAgent's delivery; never throws).
+  deliverTicketUpdates: (projectId: string) => Promise<void>;
 };
 
 // Ticket text is untrusted: what reaches the agent from the ticket is kept short.
@@ -433,11 +437,41 @@ export function raiseRunBudget(d: BuildDeps, projectId: string, itemId: string, 
   return callRun(d, projectId, itemId, (agent) => agent.raiseBudget(usd), true);
 }
 
-/** Stops the item's run, running or paused (failing closed if its agent can't be reached). */
-export async function stopRun(d: BuildDeps, projectId: string, itemId: string): Promise<BuildResult> {
-  const found = await liveRun(d, projectId, itemId);
-  if ("refused" in found) return found.refused;
-  await endRun(d, found.run, "user");
+/**
+ * Stop work: what the user asked for in the Stop dialog (`by: "user"`), or a ticket moved away while Phil
+ * worked on it (`by: "ticket"`). `stopId` keys the ticket's updates: a random UUID for a user's stop, the
+ * webhook's delivery ID for a ticket move. `statusId` is written to the ticket only when `writeStatus`.
+ */
+export type StopWork = { stopId: string; comment: string; statusId: string | null; writeStatus: boolean; keepInQueue: boolean; by: "user" | "ticket" };
+
+/**
+ * Stops work on an item Phil is working on (WORKING_STATES): its live run, if any, is ended (failing closed
+ * if its agent can't be reached; a PR already open is left alone). Then, in one batch, the item becomes
+ * `stopped` (kept in Phil's queue, so Retry can start it again) or `dropped` (its ticket_status_before
+ * forgotten), leaves the triage and build queues, records `work_stopped`, and queues the ticket's updates
+ * (stopUpdates). A stop by the ticket records the status it moved to as Phil's own, so the move it made
+ * isn't taken for another. The updates are then delivered.
+ */
+export async function stopWork(d: BuildDeps, projectId: string, itemId: string, s: StopWork): Promise<BuildResult> {
+  const item = await getItem(d.db, itemId);
+  if (!item || item.projectId !== projectId) return refuse(404, "No such item");
+  if (!WORKING_STATES.has(item.state)) return refuse(409, "Only an item Phil is working on can be stopped");
+  const run = await latestRun(d.db, item.id);
+  if (run && LIVE_STATUSES.has(run.status)) await endRun(d, run, "user");
+  const state = s.keepInQueue ? "stopped" : "dropped";
+  const sets = ["state = ?", "pending_since = NULL", "build_queued_at = NULL", "updated_at = ?"];
+  const params: unknown[] = [state, Date.now()];
+  if (state === "dropped") sets.push("ticket_status_before = NULL");
+  if (s.by === "ticket") {
+    sets.push("last_written_status = ?");
+    params.push(s.statusId);
+  }
+  await d.db.batch([
+    { sql: `UPDATE items SET ${sets.join(", ")} WHERE id = ?`, params: [...params, item.id] },
+    eventStatement(item.id, "work_stopped", { by: s.by, statusId: s.statusId, keepInQueue: s.keepInQueue }),
+    ...enqueueStatements(item, stopUpdates(item.id, s.stopId, s), d.now()),
+  ]);
+  await d.deliverTicketUpdates(projectId);
   return ok();
 }
 

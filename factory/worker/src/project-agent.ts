@@ -31,6 +31,9 @@
 // (ticket-sync/delivery.ts), on a poke (deliverTicketUpdates) and first thing on every alarm, also while
 // the project is paused. The alarm is armed for the next update due.
 //
+// Stop work (stopWork, from the item's Stop dialog): the run ends, the item is `stopped` (kept in Phil's queue)
+// or `dropped`, and the ticket gets the chosen status, loses Phil's labels and hears the reason (builds.ts).
+//
 // Phil's PRs: a merge or close comes from the GitHub webhook (handlePrEvent) or, in case one is missed, from
 // the safety check (ticket-sync/pr.ts), which asks GitHub every PR_CHECK_MS while the project has a PR not
 // yet recorded merged or closed (storage `prCheckAt`), also while paused. Both go through prClosed, which
@@ -56,11 +59,13 @@ import {
   type ItemState,
   type Project,
   type Step,
+  WORKING_STATES,
   appendEvent,
   getItem,
   getItemByExternal,
   getProject,
   itemAttention,
+  latestRun,
   listEvents,
   philCommentIds,
   openPrRuns,
@@ -70,7 +75,7 @@ import {
   upsertItem,
 } from "./db/repo";
 import { type SqlDb, d1Sql } from "./db/sql";
-import { nextDueAt } from "./db/ticket-updates";
+import { enqueueTicketUpdates, nextDueAt } from "./db/ticket-updates";
 import type { Env } from "./env";
 import {
   type ChatDeps,
@@ -87,6 +92,7 @@ import { describeError } from "./model/client";
 import { type NotifyEvent, notifierFor, notify } from "./notify/notifier";
 import { type PrClient, githubPrClient } from "./run/github-pr";
 import { deliverDue } from "./ticket-sync/delivery";
+import { type TicketSyncSettings, resolveTicketSync } from "./ticket-sync/mapping";
 import { checkOpenPrs, prClosed } from "./ticket-sync/pr";
 import { githubAdapter } from "./tickets/github";
 import { linearAccessToken, linearAdapter } from "./tickets/linear";
@@ -148,6 +154,8 @@ export type AgentHooks = {
 const TICKET_STATUSES = "ticketStatuses";
 const TICKET_STATUSES_TTL_MS = 3600_000;
 type CachedStatuses = { at: number; statuses: TicketStatus[] };
+const STATUSES_UNREADABLE = "Phil couldn't read this ticket's statuses. Try again.";
+const TEAM_STATUSES_UNREADABLE = "Phil couldn't read the team's statuses. Try again.";
 // A ticket update still due after a delivery pass (more were due than one pass takes, or settling it
 // failed) is tried again this long after, not at once, so a failing database can't spin the alarm.
 const DELIVERY_AGAIN_MS = 30_000;
@@ -293,9 +301,34 @@ export class ProjectAgent extends DurableObject<Env> {
     return this.onBuilds(projectId, (d) => builds.requestBuild(d, projectId, itemId));
   }
 
-  /** Retry: a new attempt of a failed, stopped or budget-paused build, or of a closed PR. */
+  /**
+   * Retry: a new attempt of a failed, stopped or budget-paused build, or of a closed PR. An item stopped
+   * before it ever built goes back through triage instead (from `checking`), with "Retrying." on its ticket.
+   */
   retryBuild(projectId: string, itemId: string, note: string | null): Promise<builds.BuildResult> {
-    return this.onBuilds(projectId, (d) => builds.retryBuild(d, projectId, itemId, note));
+    return this.onBuilds(projectId, async (d) => {
+      const item = await getItem(this.db, itemId);
+      if (item?.projectId === projectId && item.state === "stopped" && !(await latestRun(this.db, item.id))) {
+        await this.retryTriage(item);
+        return { ok: true };
+      }
+      return builds.retryBuild(d, projectId, itemId, note);
+    });
+  }
+
+  // A stopped item that never built starts again where it stopped: in triage. The ticket hears "Retrying."
+  // (keyed per retry: such an item can be stopped and retried more than once).
+  private async retryTriage(item: Item): Promise<void> {
+    const project = await getProject(this.db, item.projectId);
+    await enqueueTicketUpdates(this.db, item, [{ key: `item:${item.id}:retry:triage:${crypto.randomUUID()}:comment`, kind: "comment", body: "Retrying." }], this.now());
+    await appendEvent(this.db, item.id, "retry_requested", { note: null });
+    const paused = project?.status === "paused";
+    await this.unpark(item);
+    await this.revive(item, "retry", paused);
+    // While paused nothing is scheduled; resuming looks for this.
+    if (paused) await appendEvent(this.db, item.id, "received_while_paused", { kind: "retry" });
+    await this.deliverUpdates(item.projectId);
+    await this.scheduleNext(item.projectId);
   }
 
   answerRun(projectId: string, itemId: string, text: string): Promise<builds.BuildResult> {
@@ -306,8 +339,79 @@ export class ProjectAgent extends DurableObject<Env> {
     return this.onBuilds(projectId, (d) => builds.nudgeRun(d, projectId, itemId, text));
   }
 
-  stopRun(projectId: string, itemId: string): Promise<builds.BuildResult> {
-    return this.onBuilds(projectId, (d) => builds.stopRun(d, projectId, itemId));
+  /**
+   * Stop work, from the Stop dialog: the user's reason becomes the ticket's comment, and `statusId` (one of
+   * the ticket's statuses, or null for none) is written to the ticket. A status not among them is a 409; if
+   * they can't be read, a 502. See builds.stopWork for the rest.
+   */
+  stopWork(projectId: string, itemId: string, s: { reason: string; statusId: string | null; keepInQueue: boolean }): Promise<builds.BuildResult> {
+    return this.onBuilds(projectId, async (d) => {
+      const item = await getItem(this.db, itemId);
+      // An item that can't be stopped is refused by builds.stopWork, without asking the ticket system.
+      if (item?.projectId === projectId && WORKING_STATES.has(item.state) && s.statusId !== null) {
+        const refused = await this.refuseStatus(projectId, s.statusId);
+        if (refused) return refused;
+      }
+      return builds.stopWork(d, projectId, itemId, {
+        stopId: crypto.randomUUID(),
+        comment: s.reason,
+        statusId: s.statusId,
+        writeStatus: true,
+        keepInQueue: s.keepInQueue,
+        by: "user",
+      });
+    });
+  }
+
+  // Null if `statusId` is one of the team's statuses. The cached list is read again before a refusal, in case
+  // the status was added within the hour.
+  private async refuseStatus(projectId: string, statusId: string): Promise<builds.BuildResult | null> {
+    const project = await getProject(this.db, projectId);
+    if (!project) return { ok: false, status: 404, error: "No such project" };
+    try {
+      if ((await this.ticketStatuses(project)).some((st) => st.id === statusId)) return null;
+      if ((await this.ticketStatuses(project, true)).some((st) => st.id === statusId)) return null;
+    } catch (err) {
+      console.error("ticket_sync.statuses_failed", { projectId, error: errorMessage(err) });
+      return { ok: false, status: 502, error: STATUSES_UNREADABLE };
+    }
+    return { ok: false, status: 409, error: "That isn't one of this ticket's statuses" };
+  }
+
+  /**
+   * The Stop dialog's status list: the ticket's statuses (Linear: its team's states; GitHub: open and
+   * closed), and the one to offer first: the status the ticket had before Phil started building, else its
+   * current one. `{ error }` if they can't be read. Read-only, so not on the serial chain (a triage pass
+   * there can take minutes).
+   */
+  async ticketStatusOptions(projectId: string, itemId: string): Promise<{ statuses: TicketStatus[]; defaultStatusId: string | null } | { error: string }> {
+    try {
+      const project = await getProject(this.db, projectId);
+      const item = await getItem(this.db, itemId);
+      if (!project || !item || item.projectId !== projectId) return { error: "No such item" };
+      const statuses = await this.ticketStatuses(project);
+      const defaultStatusId = item.ticketStatusBefore ?? (await (await this.adapter(project)).getStatus(item.externalId)).id;
+      return { statuses, defaultStatusId };
+    } catch (err) {
+      console.error("ticket_sync.statuses_failed", { projectId, itemId, error: errorMessage(err) });
+      return { error: STATUSES_UNREADABLE };
+    }
+  }
+
+  /**
+   * The project's Ticket sync section: the team's statuses, the mapping in use (the saved one, or the
+   * default for the ticket system) and whether it was saved. `{ error }` if the statuses can't be read.
+   */
+  async ticketSyncOptions(projectId: string): Promise<{ statuses: TicketStatus[]; settings: TicketSyncSettings; saved: boolean } | { error: string }> {
+    try {
+      const project = await getProject(this.db, projectId);
+      if (!project) return { error: "No such project" };
+      const statuses = await this.ticketStatuses(project);
+      return { statuses, ...resolveTicketSync(project, statuses) };
+    } catch (err) {
+      console.error("ticket_sync.statuses_failed", { projectId, error: errorMessage(err) });
+      return { error: TEAM_STATUSES_UNREADABLE };
+    }
   }
 
   raiseRunBudget(projectId: string, itemId: string, usd: number): Promise<builds.BuildResult> {
@@ -484,6 +588,10 @@ export class ProjectAgent extends DurableObject<Env> {
       ledger: this.hooks.ledger ?? ledgerFor(this.env),
       retryLater: () => this.retryPumpLater(),
       settled: () => this.pumpSettled(),
+      deliverTicketUpdates: async (projectId) => {
+        await this.deliverUpdates(projectId);
+        await this.scheduleNext(projectId);
+      },
     };
   }
 
@@ -911,15 +1019,16 @@ export class ProjectAgent extends DurableObject<Env> {
   }
 
   // Reopened while labelled, relabelled, mentioned, or filed again from chat: the same item starts again at `checking`.
-  private async revive(item: Item, reason: "reopened" | "relabeled" | "mention" | "chat", paused: boolean): Promise<void> {
+  private async revive(item: Item, reason: "reopened" | "relabeled" | "mention" | "chat" | "retry", paused: boolean): Promise<void> {
     await setItem(this.db, item.id, { state: "checking" });
     await appendEvent(this.db, item.id, "revived", { reason });
     await this.wake(item, paused);
   }
 
-  // A dropped item leaves the build queue too; revived, it queues again when it is next found ready.
+  // A dropped item leaves the build queue too; revived, it queues again when it is next found ready. The
+  // ticket's status from before Phil started is forgotten: a revived item's next build records it afresh.
   private async drop(item: Item, reason: "closed" | "unlabeled"): Promise<void> {
-    await setItem(this.db, item.id, { state: "dropped", pendingSince: null, buildQueuedAt: null });
+    await setItem(this.db, item.id, { state: "dropped", pendingSince: null, buildQueuedAt: null, ticketStatusBefore: null });
     await appendEvent(this.db, item.id, "dropped", { reason });
   }
 

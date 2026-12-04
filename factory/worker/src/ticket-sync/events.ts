@@ -4,7 +4,10 @@
 import type { NewUpdate } from "../db/ticket-updates";
 import { itemUrl } from "../notify/notifier";
 import { githubSafe } from "../run/github-pr";
-import { type FailureSetting, PHIL_LABELS } from "./mapping";
+import { type FailureSetting, PHIL_LABELS, STEP_LABELS } from "./mapping";
+
+// The label that has Phil pick a ticket up.
+const TRIGGER_LABEL = "phil";
 
 const TICKET_TEXT_CHARS = 500;
 // Shapes of credentials that could turn up in error text or model output.
@@ -64,5 +67,24 @@ export function retryUpdates(itemId: string, attempt: number): NewUpdate[] {
   return [
     { key: `item:${itemId}:retry:${attempt}:unlabel`, kind: "remove_label", label: PHIL_LABELS.failed },
     { key: `item:${itemId}:retry:${attempt}:comment`, kind: "comment", body: "Retrying." },
+  ];
+}
+
+/**
+ * Stop work: the chosen status (when one is to be written; delivered without compare-and-set), Phil's step
+ * labels removed, the phil label removed too unless the item stays in Phil's queue, and the comment (a
+ * user's reason is posted as written). `stopId` makes the keys: one per stop.
+ */
+export function stopUpdates(
+  itemId: string,
+  stopId: string,
+  s: { comment: string; statusId: string | null; writeStatus: boolean; keepInQueue: boolean },
+): NewUpdate[] {
+  const key = `item:${itemId}:stop:${stopId}`;
+  const labels = s.keepInQueue ? STEP_LABELS : [...STEP_LABELS, TRIGGER_LABEL];
+  return [
+    ...(s.writeStatus && s.statusId ? [{ key: `${key}:status`, kind: "status", step: "chosen", statusId: s.statusId } satisfies NewUpdate] : []),
+    ...labels.map((label): NewUpdate => ({ key: `${key}:unlabel:${label}`, kind: "remove_label", label })),
+    { key: `${key}:comment`, kind: "comment", body: s.comment },
   ];
 }

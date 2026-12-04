@@ -5,13 +5,17 @@
 //   POST  /api/projects                 → 201 {project}; 409 on an overlapping source
 //   PATCH /api/projects/:id             → 200 {project}; status goes through the agent's setPaused
 //   GET   /api/projects/:id/items       → 200 {items}, each with needsAttention (repo.ts, NeedsAttention)
+//   GET   /api/projects/:id/ticket-sync → 200 {statuses, settings, saved}: the team's statuses and the mapping in
+//                                         use; 502 {error} when the statuses can't be read
 //   POST  /api/projects/:id/chats       → 201 {chat}
 //   GET   /api/projects/:id/chat        → 101, the chat WebSocket, handled by the project's ProjectAgent
 //                                         and each item's latest `run` summary (null if never built)
 //   GET   /api/items/:id[?after=<id>]   → 200 {item (with needsAttention), events, modelCalls, run, feed, runs};
 //                                         feed is the latest run's lines (the latest 500, or the next 500 after `after`)
+//   GET   /api/items/:id/ticket-statuses → 200 {statuses, defaultStatusId}, for the Stop dialog; 502 {error} when unreadable
 //   POST  /api/items/:id/<verb>         → 200 {ok}; verb is start | stop | answer | nudge | retry | budget;
-//                                         409 {error: reason} when the build can't take it, 502 when it can't be reached
+//                                         409 {error: reason} when the build can't take it, 502 when it can't be reached.
+//                                         stop takes {reason, statusId (or null), keepInQueue}
 //   GET|PUT /api/settings/budget, GET|PUT /api/settings/notifications, POST /api/settings/notifications/test,
 //   GET /api/notifications?limit=N, GET /api/spend    → budget/api.ts
 import { z } from "zod";
@@ -199,6 +203,12 @@ async function route(request: Request, env: Env): Promise<Response> {
       if (!(await getProject(db, id))) return errorResponse(404, "project not found");
       return json(200, { items: await listItemsWithAttention(db, id) });
     }
+    if (sub === "ticket-sync") {
+      const refused = allow("GET");
+      if (refused) return refused;
+      if (!(await getProject(db, id))) return errorResponse(404, "project not found");
+      return agentRead(() => env.PROJECT_AGENT.getByName(id).ticketSyncOptions(id), { projectId: id });
+    }
     if (sub === "chats") {
       const refused = allow("POST");
       if (refused) return refused;
@@ -236,6 +246,16 @@ async function route(request: Request, env: Env): Promise<Response> {
     return json(200, { item: { ...item, needsAttention }, events, modelCalls, run, feed, runs });
   }
 
+  // /api/items/:id/ticket-statuses: the Stop dialog's status list, from the project's agent
+  if (segments.length === 3 && segments[0] === "items" && segments[2] === "ticket-statuses") {
+    const refused = allow("GET");
+    if (refused) return refused;
+    const id = segments[1];
+    const item = UUID.test(id) ? await getItem(db, id) : null;
+    if (!item) return errorResponse(404, "item not found");
+    return agentRead(() => env.PROJECT_AGENT.getByName(item.projectId).ticketStatusOptions(item.projectId, item.id), { itemId: id });
+  }
+
   // /api/items/:id/<verb>
   if (segments.length === 3 && segments[0] === "items") {
     const id = segments[1];
@@ -271,6 +291,12 @@ const isVerb = (s: string): s is Verb => (VERBS as readonly string[]).includes(s
 const TextBody = z.strictObject({ text: z.string().min(1).max(MAX_NOTE_CHARS) });
 const RetryBody = z.strictObject({ note: z.string().max(MAX_NOTE_CHARS).optional() });
 const BudgetBody = z.strictObject({ usd: z.number().positive().max(1000) });
+// The Stop dialog: the reason becomes the ticket's comment; statusId is one of the ticket's statuses, or null.
+const StopBody = z.strictObject({
+  reason: z.string().trim().min(1).max(2000),
+  statusId: z.string().min(1).max(200).nullable(),
+  keepInQueue: z.boolean(),
+});
 
 const UNREACHABLE = "Couldn't reach the build. Try again.";
 
@@ -294,9 +320,11 @@ async function steerBuild(request: Request, env: Env, item: Item, verb: Verb): P
     case "start":
       call = () => agent.requestBuild(item.projectId, item.id);
       break;
-    case "stop":
-      call = () => agent.stopRun(item.projectId, item.id);
+    case "stop": {
+      const stop = parse(StopBody, await readBody(request));
+      call = () => agent.stopWork(item.projectId, item.id, stop);
       break;
+    }
     case "answer": {
       const { text } = parse(TextBody, await readBody(request));
       call = () => agent.answerRun(item.projectId, item.id, text);
@@ -328,6 +356,23 @@ async function steerBuild(request: Request, env: Env, item: Item, verb: Verb): P
   if (result.ok) return json(200, { ok: true });
   // The agent's own 502s carry detail meant for logs.
   return errorResponse(result.status, result.status === 502 ? UNREACHABLE : result.error);
+}
+
+/**
+ * A read the project's agent answers with data or `{ error }` (the ticket system couldn't be read): data is
+ * a 200, `{ error }` a 502 with the agent's message (written for the user), and an agent that can't be
+ * reached a plain 502.
+ */
+async function agentRead<T extends object>(call: () => Promise<T | { error: string }>, detail: Record<string, string>): Promise<Response> {
+  let result: T | { error: string };
+  try {
+    result = await call();
+  } catch (err) {
+    console.error("api.agent_read_failed", { ...detail, error: describeError(err) });
+    return errorResponse(502, "Couldn't reach Phil. Try again.");
+  }
+  if ("error" in result) return errorResponse(502, result.error);
+  return json(200, result);
 }
 
 /**

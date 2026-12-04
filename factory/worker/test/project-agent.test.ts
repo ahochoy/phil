@@ -2,6 +2,7 @@ import { applyD1Migrations, runDurableObjectAlarm, runInDurableObject, type D1Mi
 import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, test } from "vitest";
 import { otherComment, retryComment, statusComment, untrackedComment } from "../src/comments";
+import * as builds from "../src/builds";
 import type { RunAgentStub } from "../src/builds";
 import {
   type Item,
@@ -33,7 +34,7 @@ import type { PrClient } from "../src/run/github-pr";
 import { RunAgent } from "../src/run/run-agent";
 import type { PlanningOptions, PrEvent, Ticket, TicketAdapter, TicketEvent } from "../src/tickets/types";
 import { FakeSandbox } from "./support/fake-sandbox";
-import { FakeTicketAdapter, linearTicket } from "./support/fake-ticket-adapter";
+import { FakeTicketAdapter, LINEAR_STATUSES, linearTicket } from "./support/fake-ticket-adapter";
 import { FactoryBudgetError, FactoryBudgetUnavailableError } from "../src/budget/hold";
 import { WEEK_REFUSAL, fakeLedger } from "./support/fake-ledger";
 
@@ -94,9 +95,8 @@ class FakeAdapter implements TicketAdapter {
   async addLabel(): Promise<void> {
     throw new Error("not used");
   }
-  async removeLabel(): Promise<void> {
-    throw new Error("not used");
-  }
+  // A Stop's label removals, delivered at once.
+  async removeLabel(): Promise<void> {}
   async findTicket(): Promise<Ticket | null> {
     throw new Error("not used");
   }
@@ -115,8 +115,8 @@ class FakeAdapter implements TicketAdapter {
   async setStatus(): Promise<never> {
     throw new Error("not used");
   }
-  async hasComment(): Promise<never> {
-    throw new Error("not used");
+  async hasComment(): Promise<null> {
+    return null;
   }
   async validateChanges(): Promise<void> {
     throw new Error("not used");
@@ -126,7 +126,10 @@ class FakeAdapter implements TicketAdapter {
   }
 }
 
-const READY: Readiness = { ready: true, questions: [], missing: [], summary: "Gift wrap at checkout." };
+// A Stop that keeps the item in the queue and writes no status: what a build-slot test needs.
+const KEEP_STOP = { reason: "Stopping this for now", statusId: null, keepInQueue: true };
+
+const READY: Readiness ={ ready: true, questions: [], missing: [], summary: "Gift wrap at checkout." };
 
 // Judgement calls answered from scripts: triage defaults to quick, readiness to ready; every mention
 // classification must be scripted.
@@ -1405,7 +1408,7 @@ describe("ProjectAgent: the build slot", { timeout: 30_000 }, () => {
     expect(second).toMatchObject({ attempt: 2, status: "running" });
   });
 
-  test("nudgeRun and stopRun reach the item's live run; a finished run refuses them", async () => {
+  test("nudgeRun and stopWork reach the item's live run; a stopped item refuses them", async () => {
     const t = await setup();
     const pid = t.project.id;
     const a = await t.existing("ready");
@@ -1413,13 +1416,11 @@ describe("ProjectAgent: the build slot", { timeout: 30_000 }, () => {
 
     expect(await t.stub.nudgeRun(pid, a.id, "Use the Redis client")).toEqual({ ok: true });
     expect(t.runs.of("nudge").map((c) => c.args)).toEqual([["Use the Redis client", "user"]]);
-    expect(await t.stub.stopRun(pid, a.id)).toEqual({ ok: true });
+    expect(await t.stub.stopWork(pid, a.id, KEEP_STOP)).toEqual({ ok: true });
     expect(t.runs.of("stop").map((c) => c.args)).toEqual([["user"]]);
 
     expect(await t.stub.nudgeRun(pid, a.id, "late")).toMatchObject({ ok: false, status: 409 });
-    expect(await t.stub.stopRun(pid, a.id)).toMatchObject({ ok: false, status: 409 });
-    const never = await t.existing("ready");
-    expect(await t.stub.stopRun(pid, never.id)).toMatchObject({ ok: false, status: 409 });
+    expect(await t.stub.stopWork(pid, a.id, KEEP_STOP)).toMatchObject({ ok: false, status: 409 });
   });
 
   test("pause holds the active run; resume releases and pumps", async () => {
@@ -1577,7 +1578,7 @@ describe("ProjectAgent: the build slot", { timeout: 30_000 }, () => {
     expect(await getRun(db, run.id)).toMatchObject({ status: "pr_open", outcome: "PR #7 opened" });
   });
 
-  test("a user's Stop that loses the race to a PR leaves the item as it was, not stopped", async () => {
+  test("a user's Stop that loses the race to a PR never overwrites the PR's ending; the item is stopped as asked", async () => {
     const t = await setup();
     const pid = t.project.id;
     const a = await t.existing("ready");
@@ -1586,10 +1587,11 @@ describe("ProjectAgent: the build slot", { timeout: 30_000 }, () => {
     t.runs.faults.stop = 1;
     t.faults.beforeRunStop = () => updateRun(db, run.id, { status: "pr_open", outcome: "PR #7 opened" });
 
-    expect(await t.stub.stopRun(pid, a.id)).toEqual({ ok: true });
+    expect(await t.stub.stopWork(pid, a.id, KEEP_STOP)).toEqual({ ok: true });
 
     expect(await getRun(db, run.id)).toMatchObject({ status: "pr_open", outcome: "PR #7 opened" });
-    expect(await getItem(db, a.id)).toMatchObject({ state: "building" });
+    // Stop applies to a pr_open item too (its PR is left alone), so losing the race changes nothing for the item.
+    expect(await getItem(db, a.id)).toMatchObject({ state: "stopped" });
   });
 
   test("a stop that still can't reach its run after 3 retries says so in the run's feed, once", async () => {
@@ -2268,6 +2270,213 @@ describe("ProjectAgent: ticket updates", { timeout: 30_000 }, () => {
     expect(t.adapter.posted.map((p) => p.body)).toEqual([retryComment(item)]);
     expect(retryComment(item)).not.toMatch(/Retry/);
     expect(await t.item(item.externalId)).toMatchObject({ state: "merged", pendingSince: null });
+  });
+
+  // ---------- Stop work ----------
+
+  // The item's queued ticket updates, with the stop's id (a random UUID) written as `*`.
+  const stopRows = (itemId: string) =>
+    db
+      .all<{ idempotency_key: string; kind: string; payload_json: string; status: string }>(
+        "SELECT idempotency_key, kind, payload_json, status FROM ticket_updates WHERE item_id = ? ORDER BY seq",
+        [itemId],
+      )
+      .then((rows) => rows.map((r) => [r.idempotency_key.replace(/:stop:[^:]+:/, ":stop:*:"), r.kind, JSON.parse(r.payload_json), r.status]));
+  const ticketOf = (t: Awaited<ReturnType<typeof prSetup>>, item: Item) => t.tickets.tickets.find((x) => x.externalId === item.externalId) as Ticket;
+  // An item of the sync project, building: queued from ready and started by a fake run agent.
+  const buildingItem = async (t: Awaited<ReturnType<typeof prSetup>>) => {
+    const item = await t.syncItem();
+    ticketOf(t, item).labels = ["phil", "phil-building"];
+    await setItem(db, item.id, { state: "ready" });
+    await t.stub.requestBuild(t.project.id, item.id);
+    expect(await getItem(db, item.id)).toMatchObject({ state: "building" });
+    return (await getItem(db, item.id)) as Item;
+  };
+
+  test("stopping a building item ends its run, drops the item and enqueues the chosen status, label removals incl. phil, and the reason", async () => {
+    const t = await prSetup();
+    const pid = t.project.id;
+    const item = await buildingItem(t);
+    await setItem(db, item.id, { ticketStatusBefore: "s-todo", lastWrittenStatus: "s-prog" });
+    const reason = "Taking this over in my own session. @bob fixes #12";
+
+    expect(await t.stub.stopWork(pid, item.id, { reason, statusId: "s-backlog", keepInQueue: false })).toEqual({ ok: true });
+
+    expect(t.runs.of("stop").map((c) => c.args)).toEqual([["user"]]);
+    expect(await getItem(db, item.id)).toMatchObject({
+      state: "dropped",
+      ticketStatusBefore: null,
+      pendingSince: null,
+      buildQueuedAt: null,
+      // Recorded by the delivery that wrote it.
+      lastWrittenStatus: "s-backlog",
+    });
+    const stopped = (await listEvents(db, item.id)).find((e) => e.kind === "work_stopped");
+    expect(stopped?.detail).toEqual({ by: "user", statusId: "s-backlog", keepInQueue: false });
+    // Delivered at once: the status is written whatever the ticket's status (no compare-and-set), the
+    // labels go, and the reason is posted as written.
+    expect(await stopRows(item.id)).toEqual([
+      [`item:${item.id}:stop:*:status`, "status", { step: "chosen", statusId: "s-backlog" }, "delivered"],
+      [`item:${item.id}:stop:*:unlabel:phil-building`, "remove_label", { label: "phil-building" }, "delivered"],
+      [`item:${item.id}:stop:*:unlabel:phil-pr`, "remove_label", { label: "phil-pr" }, "delivered"],
+      [`item:${item.id}:stop:*:unlabel:phil-failed`, "remove_label", { label: "phil-failed" }, "delivered"],
+      [`item:${item.id}:stop:*:unlabel:phil`, "remove_label", { label: "phil" }, "delivered"],
+      [`item:${item.id}:stop:*:comment`, "comment", { body: reason }, "delivered"],
+    ]);
+    expect(t.tickets.statusOf.get(item.externalId)).toBe("s-backlog");
+    expect(ticketOf(t, item).labels).toEqual([]);
+    expect(t.bodies(item)).toEqual([reason]);
+  });
+
+  test("Keep it in Phil's queue leaves the phil label and the item stopped, and Retry builds again", async () => {
+    const t = await prSetup();
+    const pid = t.project.id;
+    const item = await buildingItem(t);
+
+    expect(await t.stub.stopWork(pid, item.id, { reason: "Not now", statusId: "s-todo", keepInQueue: true })).toEqual({ ok: true });
+
+    expect(await getItem(db, item.id)).toMatchObject({ state: "stopped", buildQueuedAt: null });
+    expect((await stopRows(item.id)).map(([key]) => key)).toEqual([
+      `item:${item.id}:stop:*:status`,
+      `item:${item.id}:stop:*:unlabel:phil-building`,
+      `item:${item.id}:stop:*:unlabel:phil-pr`,
+      `item:${item.id}:stop:*:unlabel:phil-failed`,
+      `item:${item.id}:stop:*:comment`,
+    ]);
+    expect(ticketOf(t, item).labels).toEqual(["phil"]);
+    expect(t.tickets.statusOf.get(item.externalId)).toBe("s-todo");
+
+    expect(await t.stub.retryBuild(pid, item.id, null)).toEqual({ ok: true });
+    expect((await t.runsOf(item.id)).map((r) => [r.attempt, r.status])).toEqual([
+      [1, "stopped"],
+      [2, "running"],
+    ]);
+  });
+
+  test("stopping a triaging item with no run skips the run and still comments, sets the status and drops it", async () => {
+    const t = await prSetup();
+    const pid = t.project.id;
+    const item = await t.syncItem();
+    await setItem(db, item.id, { state: "checking", pendingSince: t.clock.t });
+
+    expect(await t.stub.stopWork(pid, item.id, { reason: "Duplicate of HHA-7", statusId: "s-cancel", keepInQueue: false })).toEqual({ ok: true });
+
+    expect(t.runs.calls).toEqual([]);
+    expect(await getItem(db, item.id)).toMatchObject({ state: "dropped", pendingSince: null });
+    expect(t.tickets.statusOf.get(item.externalId)).toBe("s-cancel");
+    expect(t.bodies(item)).toEqual(["Duplicate of HHA-7"]);
+    // Nothing is left to run for it.
+    t.advance(COALESCE_MS);
+    await t.alarm();
+    expect(t.calls.triage).toBe(0);
+  });
+
+  test("a stop by a ticket move writes no status and records the ticket's new status as Phil's own", async () => {
+    const t = await prSetup();
+    const item = await buildingItem(t);
+    const comment = "Stopped because the ticket was moved to Backlog. Retry in the factory to restart.";
+
+    const result = await runInDurableObject(t.stub, (agent: ProjectAgent) =>
+      builds.stopWork((agent as unknown as { builds(): builds.BuildDeps }).builds(), t.project.id, item.id, {
+        stopId: "delivery-1",
+        comment,
+        statusId: "s-backlog",
+        writeStatus: false,
+        keepInQueue: true,
+        by: "ticket",
+      }),
+    );
+
+    expect(result).toEqual({ ok: true });
+    expect(await getItem(db, item.id)).toMatchObject({ state: "stopped", lastWrittenStatus: "s-backlog" });
+    expect((await stopRows(item.id)).map(([key]) => key)).toEqual([
+      `item:${item.id}:stop:*:unlabel:phil-building`,
+      `item:${item.id}:stop:*:unlabel:phil-pr`,
+      `item:${item.id}:stop:*:unlabel:phil-failed`,
+      `item:${item.id}:stop:*:comment`,
+    ]);
+    expect(t.tickets.statusSets).toEqual([]);
+    expect(t.bodies(item)).toEqual([comment]);
+    expect((await listEvents(db, item.id)).find((e) => e.kind === "work_stopped")?.detail).toEqual({ by: "ticket", statusId: "s-backlog", keepInQueue: true });
+  });
+
+  test("stopping a pr_open item leaves the PR alone", async () => {
+    const t = await prSetup();
+    const pid = t.project.id;
+    const { item, run } = await t.withPr("pr_open", 61);
+
+    expect(await t.stub.stopWork(pid, item.id, { reason: "Reworking it by hand", statusId: "s-prog", keepInQueue: false })).toEqual({ ok: true });
+
+    expect(t.runs.calls).toEqual([]);
+    expect(t.looked).toEqual([]);
+    expect(await getRun(db, run.id)).toMatchObject({ status: "pr_open", prState: "open", prNumber: 61 });
+    expect(await getItem(db, item.id)).toMatchObject({ state: "dropped" });
+    expect(t.bodies(item)).toEqual(["Reworking it by hand"]);
+  });
+
+  test("a stopped item that never built is retried through triage", async () => {
+    const t = await prSetup();
+    const pid = t.project.id;
+    const item = await t.syncItem();
+    await setItem(db, item.id, { state: "waiting" });
+    expect(await t.stub.stopWork(pid, item.id, { reason: "Later", statusId: null, keepInQueue: true })).toEqual({ ok: true });
+    expect(await getItem(db, item.id)).toMatchObject({ state: "stopped" });
+    // No status was chosen: none is written.
+    expect(t.tickets.statusSets).toEqual([]);
+
+    expect(await t.stub.retryBuild(pid, item.id, null)).toEqual({ ok: true });
+
+    expect(await getItem(db, item.id)).toMatchObject({ state: "checking", pendingSince: t.clock.t, buildQueuedAt: null });
+    expect(await t.runsOf(item.id)).toEqual([]);
+    expect(await t.kinds(item.id)).toEqual(expect.arrayContaining(["retry_requested", "revived"]));
+    expect(t.bodies(item)).toEqual(["Later", "Retrying."]);
+    // Triage runs it again, and a ready item builds.
+    t.advance(COALESCE_MS);
+    await t.alarm();
+    expect(t.calls.triage).toBe(1);
+    expect((await t.runsOf(item.id)).map((r) => r.attempt)).toEqual([1]);
+  });
+
+  test("a status that isn't one of the ticket's is refused with 409; unreadable statuses are 502", async () => {
+    const t = await prSetup();
+    const pid = t.project.id;
+    const item = await t.syncItem();
+    await setItem(db, item.id, { state: "waiting" });
+
+    t.tickets.failNext("listStatuses");
+    expect(await t.stub.stopWork(pid, item.id, { reason: "x", statusId: "s-todo", keepInQueue: false })).toMatchObject({ ok: false, status: 502 });
+    expect(await t.stub.stopWork(pid, item.id, { reason: "x", statusId: "s-elsewhere", keepInQueue: false })).toEqual({
+      ok: false,
+      status: 409,
+      error: "That isn't one of this ticket's statuses",
+    });
+    expect(await getItem(db, item.id)).toMatchObject({ state: "waiting" });
+    expect(await stopRows(item.id)).toEqual([]);
+
+    // A dropped or merged item isn't being worked on; nor is an unknown item found.
+    await setItem(db, item.id, { state: "dropped" });
+    expect(await t.stub.stopWork(pid, item.id, { reason: "x", statusId: null, keepInQueue: false })).toEqual({
+      ok: false,
+      status: 409,
+      error: "Only an item Phil is working on can be stopped",
+    });
+    expect(await t.stub.stopWork(pid, crypto.randomUUID(), { reason: "x", statusId: null, keepInQueue: false })).toMatchObject({ ok: false, status: 404 });
+  });
+
+  test("ticket-statuses defaults to the status before Phil started, else the current one", async () => {
+    const t = await prSetup();
+    const pid = t.project.id;
+    const before = await t.syncItem();
+    await setItem(db, before.id, { state: "building", ticketStatusBefore: "s-todo" });
+    t.tickets.statusOf.set(before.externalId, "s-prog");
+    const fresh = await t.syncItem();
+    t.tickets.statusOf.set(fresh.externalId, "s-backlog");
+
+    expect(await t.stub.ticketStatusOptions(pid, before.id)).toEqual({ statuses: LINEAR_STATUSES, defaultStatusId: "s-todo" });
+    expect(await t.stub.ticketStatusOptions(pid, fresh.id)).toEqual({ statuses: LINEAR_STATUSES, defaultStatusId: "s-backlog" });
+
+    t.tickets.failNext("getStatus");
+    expect(await t.stub.ticketStatusOptions(pid, fresh.id)).toEqual({ error: "Phil couldn't read this ticket's statuses. Try again." });
   });
 });
 
