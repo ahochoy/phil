@@ -3,15 +3,16 @@ import type { LedgerPort, LedgerStatus, Refusal, Who } from "../../src/budget/le
 export type LedgerCall =
   | { op: "reserve"; estimateUsd: number; who: Who; exempt: boolean }
   | { op: "settle"; id: string; usd: number }
-  | { op: "release"; id: string };
+  | { op: "release"; id: string }
+  | { op: "canStart"; estimateUsd: number; who: Who };
 
 export type FakeLedger = {
   ledger: LedgerPort;
   calls: LedgerCall[];
-  // Set to refuse every non-exempt reserve with this refusal.
+  // Set to refuse every non-exempt reserve, and every canStart, with this refusal.
   refuse: Refusal | null;
-  // Set to make reserve (or settle, release) throw, as an unreachable Ledger does.
-  fail: { reserve?: Error; settle?: Error; release?: Error };
+  // Set to make reserve (or settle, release, canStart) throw, as an unreachable Ledger does.
+  fail: { reserve?: Error; settle?: Error; release?: Error; canStart?: Error };
   // Runs at the start of each settle, before it is recorded, so a test can look at what is stored then.
   onSettle?: (id: string, usd: number) => Promise<void>;
 };
@@ -49,7 +50,9 @@ export function fakeLedger(): FakeLedger {
         if (fake.fail.release) throw fake.fail.release;
         fake.calls.push({ op: "release", id });
       },
-      async canStart() {
+      async canStart(estimateUsd: number, who: Who) {
+        if (fake.fail.canStart) throw fake.fail.canStart;
+        fake.calls.push({ op: "canStart", estimateUsd, who });
         return fake.refuse ? { ok: false as const, ...fake.refuse } : { ok: true as const };
       },
       async status() {

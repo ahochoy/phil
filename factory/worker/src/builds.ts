@@ -9,9 +9,13 @@
 //      released, oldest first; also a run whose agent couldn't be reached to start it), else the oldest
 //      item queued to build, as a new run. A queued run whose item is no longer building is ended, not
 //      started. The first start that fails ends the pump there (no more items turned into runs).
+//      Before each start the factory's Ledger is asked whether a build's estimate fits (canStart). If it
+//      doesn't, nothing starts and the item records `budget_wait` (once: not again while that is its
+//      latest event); the Ledger calls the project back (budgetReleased) when the budget frees.
 //   3. delivers retry notes not yet delivered to their started run
-// Anything that failed asks the ProjectAgent for another pump later (retryLater, with backoff); a pump
-// with nothing failing clears that (settled).
+// Anything that failed, a Ledger that couldn't be asked included, asks the ProjectAgent for another pump
+// later (retryLater, with backoff); a pump with nothing failing clears that (settled). A budget wait is
+// not a failure.
 //
 // Failing closed: a stop that can't reach its run (closed ticket, Stop, a dropped item) ends the run
 // in the database at once, which the RunAgent sees before it pushes or opens a PR, and the stop is
@@ -39,6 +43,9 @@ import {
   setItemStateUnlessDropped,
   updateRun,
 } from "./db/repo";
+import { refusalText } from "./budget/hold";
+import type { LedgerPort, Refusal } from "./budget/ledger";
+import { averageBuildCostUsd } from "./db/budget";
 import type { SqlDb } from "./db/sql";
 import type { Note } from "./judge/judge";
 import { describeError } from "./model/client";
@@ -68,6 +75,8 @@ export type BuildDeps = {
   github: () => PrClient;
   // The ProjectAgent's storage: retry notes and stops waiting to be delivered.
   storage: DurableObjectStorage;
+  // The factory's budget, asked before a build starts.
+  ledger: LedgerPort;
   // Something failed: pump again later (the ProjectAgent's alarm, with backoff).
   retryLater: () => Promise<void>;
   // Nothing failed: no pump is due for a retry.
@@ -126,16 +135,73 @@ async function fillSlot(d: BuildDeps, project: Project): Promise<boolean> {
       if (!(await endRun(d, run, "dropped"))) return true;
       continue;
     }
+    const room = await budgetRoom(d, project.id, run.itemId);
+    if (room !== "fits") return room === "failed";
     const started = await startRun(d, run);
     if (started !== "idle") return started === "failed";
   }
   for (let i = 0; i < MAX_NEW_RUNS_PER_PUMP; i++) {
     const item = await nextQueuedItem(d.db, project.id);
     if (!item) return false;
+    const room = await budgetRoom(d, project.id, item.id);
+    if (room !== "fits") return room === "failed";
     const started = await startRun(d, await newRun(d, project, item));
     if (started !== "idle") return started === "failed";
   }
   return false;
+}
+
+// Whether a build's estimate fits the factory budget. "wait": it doesn't (the item records budget_wait;
+// the Ledger now has the project on its waiting list and calls budgetReleased when the budget frees);
+// "failed": the Ledger couldn't be asked (unavailable is retried like any failed start, never a wait).
+async function budgetRoom(d: BuildDeps, projectId: string, itemId: string): Promise<"fits" | "wait" | "failed"> {
+  const estimate = await averageBuildCostUsd(d.db);
+  let answer: Awaited<ReturnType<LedgerPort["canStart"]>>;
+  try {
+    answer = await d.ledger.canStart(estimate, { projectId });
+  } catch (err) {
+    logFailure("build.budget_check_failed", { projectId, itemId }, err);
+    return "failed";
+  }
+  if (answer.ok) return "fits";
+  const { limit, spentUsd, limitUsd, resetsAt, timezone } = answer;
+  await recordBudgetWait(d.db, itemId, { limit, spentUsd, limitUsd, resetsAt, timezone });
+  return "wait";
+}
+
+/**
+ * Records that the item waits for the factory budget (the web shows its latest `budget_wait`). Not
+ * again while that is already the item's latest event: the Ledger's release may pump, or wake, a
+ * project the budget still can't fit every 15 minutes, and that mustn't fill the feed.
+ */
+export async function recordBudgetWait(db: SqlDb, itemId: string, refusal: Refusal): Promise<void> {
+  const latest = await db.first<{ kind: string }>(
+    "SELECT kind FROM item_events WHERE item_id = ? ORDER BY at DESC, rowid DESC LIMIT 1",
+    [itemId],
+  );
+  if (latest?.kind === "budget_wait") return;
+  await appendEvent(db, itemId, "budget_wait", { ...refusal, text: refusalText(refusal, "waiting") });
+}
+
+/**
+ * The factory budget freed up: runs it paused are queued again, then the slot is filled. A run that
+ * can't be reached doesn't stop the others or the pump; it is thrown at the end, so the Ledger keeps
+ * the project waiting and asks again (resuming a run already queued is refused, harmlessly).
+ */
+export async function resumeFactoryBudgetRuns(d: BuildDeps, projectId: string): Promise<void> {
+  let failure: { err: unknown } | null = null;
+  for (const run of await listProjectRuns(d.db, projectId, ["needs_you"])) {
+    if (run.questionKind !== "factory_budget") continue;
+    try {
+      const reply = await d.runAgent(run.id).resumeFromFactoryBudget();
+      if (!reply.ok) console.error("build.factory_resume_refused", { runId: run.id, reason: reply.refused });
+    } catch (err) {
+      logFailure("build.factory_resume_failed", { runId: run.id }, err);
+      failure ??= { err };
+    }
+  }
+  await pumpBuilds(d, projectId);
+  if (failure) throw failure.err;
 }
 
 // "started" once the project has a run building; "failed" if the agent couldn't be reached (the run

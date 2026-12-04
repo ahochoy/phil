@@ -152,7 +152,7 @@ function fakeJudge() {
 function fakeRunAgents() {
   const calls: { runId: string; call: string; args: unknown[] }[] = [];
   // Calls that fail as if the run agent couldn't be reached, counted down per call.
-  const faults = { start: 0, stop: 0, nudge: 0, answer: 0 };
+  const faults = { start: 0, stop: 0, nudge: 0, answer: 0, resumeFromFactoryBudget: 0 };
   const unreachable = (call: keyof typeof faults) => {
     if (faults[call] > 0) {
       faults[call]--;
@@ -196,6 +196,7 @@ function fakeRunAgents() {
       },
       async resumeFromFactoryBudget() {
         record("resumeFromFactoryBudget");
+        unreachable("resumeFromFactoryBudget");
         const r = await run();
         if (r.status !== "needs_you" || r.questionKind !== "factory_budget") return { ok: false, refused: "This run isn't waiting on the factory budget" };
         await updateRun(db, runId, { status: "queued", question: null, questionKind: null });
@@ -257,9 +258,18 @@ async function setup(kind: "github" | "linear" = "github") {
     projectRead: 0,
     // Run once, just before the agent's next write that stops a run: someone else's write, interleaved.
     beforeRunStop: undefined as (() => Promise<unknown>) | undefined,
+    // The spend of the factory's last ended runs, as the build estimate reads it (the shared test
+    // database holds other tests' runs).
+    endedRuns: undefined as number[] | undefined,
   };
   const agentDb: SqlDb = {
     ...db,
+    async all<T>(sql: string, params: unknown[]) {
+      if (faults.endedRuns && sql.startsWith("SELECT spent_usd FROM runs WHERE ended_at IS NOT NULL")) {
+        return faults.endedRuns.map((spent_usd) => ({ spent_usd })) as T[];
+      }
+      return db.all<T>(sql, params);
+    },
     async first<T>(sql: string, params: unknown[]) {
       if (faults.projectRead > 0 && sql.startsWith("SELECT * FROM projects")) {
         faults.projectRead--;
@@ -282,6 +292,7 @@ async function setup(kind: "github" | "linear" = "github") {
   };
   const runs = fakeRunAgents();
   const gh = fakeGithub();
+  const ledger = fakeLedger();
   await runInDurableObject(stub, (agent: ProjectAgent) => {
     agent.hooks = {
       adapter: () => adapter,
@@ -290,7 +301,7 @@ async function setup(kind: "github" | "linear" = "github") {
       db: agentDb,
       runAgent: runs.stub,
       github: gh.github,
-      ledger: fakeLedger().ledger,
+      ledger: ledger.ledger,
     };
   });
   const alarmAt = () => runInDurableObject(stub, (_agent: ProjectAgent, state) => state.storage.getAlarm());
@@ -351,6 +362,7 @@ async function setup(kind: "github" | "linear" = "github") {
     faults,
     runs,
     gh,
+    ledger,
     alarmAt,
     event,
     send,
@@ -1566,6 +1578,213 @@ describe("ProjectAgent: the build slot", { timeout: 30_000 }, () => {
     expect(t.runs.of("stop")).toEqual([{ runId: run.id, call: "stop", args: ["dropped"] }]);
     expect(await getRun(db, unstarted.id)).toMatchObject({ status: "stopped", outcome: "The item was dropped" });
     expect((await t.item(never.externalId))?.state).toBe("dropped");
+  });
+});
+
+describe("ProjectAgent: the factory budget", { timeout: 30_000 }, () => {
+  const WAITING = { ...WEEK_REFUSAL, text: "Waiting for budget: this week's $5.00 limit is nearly used (resets Monday)." };
+  const budgetWaitKey = (t: Awaited<ReturnType<typeof setup>>, itemId: string) =>
+    runInDurableObject(t.stub, (_agent: ProjectAgent, state) => state.storage.get(`budgetWait:${itemId}`));
+
+  test("pumpBuilds starts nothing when the estimate doesn't fit, and records budget_wait once", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const item = await t.existing("ready");
+    t.ledger.refuse = WEEK_REFUSAL;
+
+    expect(await t.stub.requestBuild(pid, item.id)).toEqual({ ok: true });
+    expect(await t.runsOf(item.id)).toEqual([]);
+    expect(t.runs.calls).toEqual([]);
+    expect(await t.item(item.externalId)).toMatchObject({ state: "ready" });
+    expect((await t.item(item.externalId))?.buildQueuedAt).not.toBeNull();
+    const events = await listEvents(db, item.id);
+    expect(events.at(-1)).toMatchObject({ kind: "budget_wait", detail: WAITING });
+    expect(t.ledger.calls.filter((c) => c.op === "canStart")).toEqual([
+      { op: "canStart", estimateUsd: expect.any(Number), who: { projectId: pid } },
+    ]);
+    // Settled: the Ledger's release pumps again, not a retry alarm.
+    expect(await t.alarmAt()).toBeNull();
+
+    // Pumped again while it still doesn't fit (the Ledger releasing a project that isn't at a limit):
+    // nothing changes that anyone can see.
+    await t.stub.pumpBuilds(pid);
+    await t.stub.budgetReleased(pid);
+    await t.stub.budgetReleased(pid);
+    expect((await t.kinds(item.id)).filter((k) => k === "budget_wait")).toHaveLength(1);
+    expect(t.runs.calls).toEqual([]);
+    expect(await t.alarmAt()).toBeNull();
+
+    t.ledger.refuse = null;
+    await t.stub.pumpBuilds(pid);
+    const [run] = await t.runsOf(item.id);
+    expect(run.status).toBe("running");
+  });
+
+  test("the estimate is $1 with fewer than 3 finished builds", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const item = await t.existing("ready");
+    t.ledger.refuse = WEEK_REFUSAL;
+
+    t.faults.endedRuns = [2, 4];
+    await t.stub.requestBuild(pid, item.id);
+    t.faults.endedRuns = [2, 3, 4];
+    await t.stub.pumpBuilds(pid);
+
+    expect(t.ledger.calls.filter((c) => c.op === "canStart").map((c) => (c as { estimateUsd: number }).estimateUsd)).toEqual([1, 3]);
+  });
+
+  test("a queued (answered) run also waits on canStart", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const a = await t.existing("ready");
+    await t.stub.requestBuild(pid, a.id);
+    const [run] = await t.runsOf(a.id);
+    await updateRun(db, run.id, { status: "needs_you", question: "Which page?", questionKind: "ask" });
+    await t.stub.runFinished(pid);
+
+    t.ledger.refuse = WEEK_REFUSAL;
+    expect(await t.stub.answerRun(pid, a.id, "The cart page")).toEqual({ ok: true });
+    expect((await getRun(db, run.id))?.status).toBe("queued");
+    expect(t.runs.of("start")).toHaveLength(1);
+    expect((await listEvents(db, a.id)).at(-1)).toMatchObject({ kind: "budget_wait", detail: WAITING });
+
+    t.ledger.refuse = null;
+    await t.stub.pumpBuilds(pid);
+    expect(t.runs.of("start").map((c) => c.runId)).toEqual([run.id, run.id]);
+    expect((await getRun(db, run.id))?.status).toBe("running");
+  });
+
+  test("canStart throwing retries the pump later and starts nothing", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const item = await t.existing("ready");
+    t.ledger.fail.canStart = new Error("Network connection lost.");
+
+    expect(await t.stub.requestBuild(pid, item.id)).toEqual({ ok: true });
+    expect(await t.runsOf(item.id)).toEqual([]);
+    expect(await t.kinds(item.id)).not.toContain("budget_wait");
+    expect(await t.alarmAt()).toBe(t.clock.t + MINUTE);
+
+    t.ledger.fail.canStart = undefined;
+    t.advance(MINUTE);
+    await t.alarm();
+    const [run] = await t.runsOf(item.id);
+    expect(run.status).toBe("running");
+  });
+
+  test("budgetReleased resumes factory_budget runs, pumps, and wakes budget-waiting items", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    // A run the factory budget paused.
+    const a = await t.existing("ready");
+    await t.stub.requestBuild(pid, a.id);
+    const [run] = await t.runsOf(a.id);
+    await updateRun(db, run.id, { status: "needs_you", question: "Paused", questionKind: "factory_budget" });
+    await t.stub.runFinished(pid);
+    // An item whose triage pass the factory budget refused.
+    const w = await t.existing("checking");
+    t.script.triage.push(new FactoryBudgetError(WEEK_REFUSAL));
+    await t.send(t.comment(w.externalId, "Bump."));
+    t.advance(COALESCE_MS);
+    await t.alarm();
+    expect(await budgetWaitKey(t, w.id)).toBeDefined();
+    // One that moved on since (a later pass ran it): its stale key is dropped, and it isn't woken.
+    const moved = await t.existing("waiting");
+    await runInDurableObject(t.stub, (_agent: ProjectAgent, state) => state.storage.put(`budgetWait:${moved.id}`, t.clock.t));
+    await setItem(db, moved.id, { state: "ready" });
+
+    t.advance(1);
+    await t.stub.budgetReleased(pid);
+
+    expect(t.runs.of("resumeFromFactoryBudget").map((c) => c.runId)).toEqual([run.id]);
+    expect(t.runs.of("start").map((c) => c.runId)).toEqual([run.id, run.id]);
+    expect((await getRun(db, run.id))?.status).toBe("running");
+    expect(await t.item(w.externalId)).toMatchObject({ state: "checking", pendingSince: t.clock.t });
+    expect(await budgetWaitKey(t, w.id)).toBeUndefined();
+    expect(await budgetWaitKey(t, moved.id)).toBeUndefined();
+    expect((await t.item(moved.externalId))?.pendingSince).toBeNull();
+    expect(await t.alarmAt()).toBe(t.clock.t + COALESCE_MS);
+
+    // Released again: nothing left to resume or wake, and nothing new in any feed.
+    const before = { w: await t.kinds(w.id), a: await t.kinds(a.id) };
+    await t.stub.budgetReleased(pid);
+    expect(t.runs.of("resumeFromFactoryBudget")).toHaveLength(1);
+    expect(await t.kinds(w.id)).toEqual(before.w);
+    expect(await t.kinds(a.id)).toEqual(before.a);
+
+    // The woken item's pass runs.
+    t.advance(COALESCE_MS);
+    await t.alarm();
+    expect(t.calls.triage).toBe(2);
+    expect((await t.item(w.externalId))?.state).toBe("ready");
+  });
+
+  test("an item whose readiness check was refused after triage is checked again once released", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const w = await t.existing("checking");
+    t.script.readiness.push(new FactoryBudgetError(WEEK_REFUSAL));
+    await t.send(t.comment(w.externalId, "Bump."));
+    t.advance(COALESCE_MS);
+    await t.alarm();
+    expect(await t.item(w.externalId)).toMatchObject({ state: "checking", pendingSince: null });
+    expect((await t.kinds(w.id)).at(-1)).toBe("budget_wait");
+    expect(t.calls.readiness).toBe(1);
+
+    await t.stub.budgetReleased(pid);
+    t.advance(COALESCE_MS);
+    await t.alarm();
+
+    expect(t.calls.readiness).toBe(2);
+    expect(await t.kinds(w.id)).toContain("ready");
+    expect((await t.item(w.externalId))?.state).toBe("building");
+    expect(await budgetWaitKey(t, w.id)).toBeUndefined();
+  });
+
+  test("a pass refused again after a release records budget_wait once", async () => {
+    const t = await setup();
+    const w = await t.existing("checking");
+    t.script.triage.push(new FactoryBudgetError(WEEK_REFUSAL), new FactoryBudgetError(WEEK_REFUSAL));
+    await t.send(t.comment(w.externalId, "Bump."));
+    t.advance(COALESCE_MS);
+    await t.alarm();
+    await t.stub.budgetReleased(t.project.id);
+    t.advance(COALESCE_MS);
+    await t.alarm();
+
+    expect(t.calls.triage).toBe(2);
+    expect((await t.kinds(w.id)).filter((k) => k === "budget_wait")).toHaveLength(1);
+    expect(await budgetWaitKey(t, w.id)).toBeDefined();
+  });
+
+  test("budgetReleased throws when a paused run can't be reached, after pumping and waking the rest", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const a = await t.existing("ready");
+    await t.stub.requestBuild(pid, a.id);
+    const [run] = await t.runsOf(a.id);
+    await updateRun(db, run.id, { status: "needs_you", question: "Paused", questionKind: "factory_budget" });
+    await t.stub.runFinished(pid);
+    const b = await t.existing("ready");
+    await setItem(db, b.id, { buildQueuedAt: t.clock.t });
+    const w = await t.existing("checking");
+    await runInDurableObject(t.stub, (_agent: ProjectAgent, state) => state.storage.put(`budgetWait:${w.id}`, t.clock.t));
+
+    t.runs.faults.resumeFromFactoryBudget = 1;
+    const thrown = await t.stub.budgetReleased(pid).then(
+      () => null,
+      (err: unknown) => err,
+    );
+    expect(thrown).toBeInstanceOf(Error);
+    // The rest went ahead: the slot was filled and the waiting item woken.
+    expect((await t.runsOf(b.id))[0]?.status).toBe("running");
+    expect((await t.item(w.externalId))?.pendingSince).toBe(t.clock.t);
+    expect((await getRun(db, run.id))?.status).toBe("needs_you");
+
+    // The Ledger asks again: the run is resumed (and waits for the slot).
+    await t.stub.budgetReleased(pid);
+    expect((await getRun(db, run.id))?.status).toBe("queued");
   });
 });
 

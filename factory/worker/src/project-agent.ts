@@ -21,6 +21,10 @@
 // item once now >= pending_since + COALESCE_MS, so a burst of comments produces one pass. A pass that
 // throws backs off (RETRY_DELAYS_MS) and, after too many in a row, parks the item.
 //
+// The factory budget: a pass the Ledger refuses records `budget_wait` and waits, not pending, under the
+// storage key `budgetWait:<itemId>`; a build that doesn't fit doesn't start (builds.ts). When the budget
+// frees, the Ledger calls budgetReleased: paused runs resume, the slot is filled, and waiting items wake.
+//
 // Chat: the web app opens a WebSocket here (fetch, then the hibernation API's webSocketMessage). Each
 // chat message runs the chat graph through the same serial chain; a filed chat hands its item to triage
 // through the same lifecycle (new item → `entered`, known item → `revived`) and pause handling, and so
@@ -31,7 +35,7 @@ import "./langgraph-runtime";
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import { DurableObject } from "cloudflare:workers";
 import { z } from "zod";
-import { FactoryBudgetError, refusalText } from "./budget/hold";
+import { FactoryBudgetError, ledgerFor } from "./budget/hold";
 import type { LedgerPort } from "./budget/ledger";
 import * as builds from "./builds";
 import { type ChangesCard, closedRefusal } from "./chat/changes";
@@ -82,6 +86,8 @@ const ACTIVE_STATES: ReadonlySet<Item["state"]> = new Set(["triaging", "checking
 // A build ran and ended: only Retry, on the item page, starts another (not a mention, nor a chat).
 const BUILD_ENDED: ReadonlySet<Item["state"]> = new Set(["pr_open", "failed", "stopped"]);
 const ERROR_CHARS = 500;
+// Storage keys of items whose triage pass the factory budget refused: `budgetWait:<itemId>`.
+const BUDGET_WAIT = "budgetWait:";
 
 /** The ticket adapter for a project's source. Linear fetches (or reuses) the app-actor token. */
 export async function adapterFor(env: Env, project: Project): Promise<TicketAdapter> {
@@ -197,8 +203,44 @@ export class ProjectAgent extends DurableObject<Env> {
     return this.onBuilds(projectId, (d) => builds.pumpBuilds(d, projectId));
   }
 
-  // The Ledger calls this when the factory budget frees up after refusing this project; Task 7 fills it in.
-  async budgetReleased(_projectId: string): Promise<void> {}
+  /**
+   * The Ledger calls this when the factory budget frees up after refusing this project (and, since a
+   * build that didn't fit leaves the project on its list, every alarm while nothing is reached). Runs
+   * the budget paused are resumed, the slot filled, and items whose pass it refused woken. Each step is
+   * safe to repeat and changes nothing visible when there is nothing to do. Throws if any step failed,
+   * so the Ledger keeps the project waiting and calls again.
+   */
+  budgetReleased(projectId: string): Promise<void> {
+    return this.serial(async () => {
+      await this.ctx.storage.put("projectId", projectId);
+      let failure: { err: unknown } | null = null;
+      try {
+        await builds.resumeFactoryBudgetRuns(this.builds(), projectId);
+      } catch (err) {
+        failure = { err };
+      }
+      await this.wakeBudgetWaiting(projectId);
+      if (failure) throw failure.err;
+    });
+  }
+
+  // Items whose pass the factory budget refused (runDue's `budgetWait:` keys) get a new pass: woken
+  // like a comment wakes them, unless they moved on since (another pass ran them, or they were dropped)
+  // or are parked. A paused project's items stay pending and run once it is resumed. The keys go last,
+  // so a retry after a failure finds them again.
+  private async wakeBudgetWaiting(projectId: string): Promise<void> {
+    const keys = [...(await this.ctx.storage.list({ prefix: BUDGET_WAIT })).keys()];
+    if (keys.length === 0) return;
+    const db = this.db;
+    const now = this.now();
+    for (const key of keys) {
+      const item = await getItem(db, key.slice(BUDGET_WAIT.length));
+      if (!item || !ACTIVE_STATES.has(item.state) || item.pendingSince !== null || (await this.isParked(item.id))) continue;
+      await setItem(db, item.id, { pendingSince: now });
+    }
+    await this.scheduleNext(projectId);
+    await this.ctx.storage.delete(keys);
+  }
 
   /** Fills the build slot if it is free. */
   pumpBuilds(projectId: string): Promise<void> {
@@ -303,6 +345,7 @@ export class ProjectAgent extends DurableObject<Env> {
       runAgent: this.hooks.runAgent ?? ((runId) => this.env.RUN_AGENT.getByName(runId)),
       github: () => this.hooks.github ?? githubPrClient(this.env),
       storage: this.ctx.storage,
+      ledger: this.hooks.ledger ?? ledgerFor(this.env),
       retryLater: () => this.retryPumpLater(),
       settled: () => this.pumpSettled(),
     };
@@ -834,6 +877,8 @@ export class ProjectAgent extends DurableObject<Env> {
     const db = this.db;
     const item = await getItem(db, id);
     if (!item) return;
+    // This pass replaces any earlier budget wait: a refusal below records it again.
+    await this.ctx.storage.delete(`${BUDGET_WAIT}${id}`);
     if (!ACTIVE_STATES.has(item.state)) {
       await setItem(db, id, { pendingSince: null });
       return;
@@ -853,10 +898,11 @@ export class ProjectAgent extends DurableObject<Env> {
     } catch (err) {
       // Refused by the factory budget: not an error, so no backoff and no park. The item waits, not
       // pending, until the Ledger releases the project (budgetReleased wakes the items listed under
-      // budgetWait:). An unreachable Ledger is an ordinary error below.
+      // budgetWait:). An unreachable Ledger is an ordinary error below. A pass refused again after a
+      // release doesn't record budget_wait a second time in a row.
       if (err instanceof FactoryBudgetError) {
-        await appendEvent(db, id, "budget_wait", { ...err.refusal, text: refusalText(err.refusal, "waiting") });
-        await this.ctx.storage.put(`budgetWait:${id}`, this.now());
+        await builds.recordBudgetWait(db, id, err.refusal);
+        await this.ctx.storage.put(`${BUDGET_WAIT}${id}`, this.now());
         await setItem(db, id, { pendingSince: null });
         return;
       }
