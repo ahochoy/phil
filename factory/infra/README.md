@@ -40,7 +40,7 @@ GitHub, Settings, Developer settings, GitHub Apps, New GitHub App.
   - Metadata: read
   - Contents: read and write (chat reads the project's code with it; builds push a branch)
   - Pull requests: read and write (builds open the pull request)
-- Subscribe to events: Issues, Issue comment.
+- Subscribe to events: Issues, Issue comment, Pull request.
 - Where can this app be installed: only on your account, unless you know you need otherwise.
 
 Then:
@@ -50,6 +50,13 @@ Then:
 3. Install the app on the repositories Phil should watch (Install App, choose repositories).
 
 **Upgrading an app created for phase 1:** it needs Contents: Read and write, Pull requests: Read and write, and Metadata: Read. Change them in the app's Permissions & events page. GitHub then asks each installation to accept the new permissions (the installation owner gets an email and a banner on the installation page). Until an installation accepts, builds on its repositories cannot push or open pull requests.
+
+**Upgrading for phase 3 (ticket sync):** Phil now keeps the ticket in step with its work, and learns when one of its pull requests is merged or closed. For an existing GitHub App, open Permissions & events, and under Subscribe to events tick **Pull request**, then save. Installations accept nothing new: Pull requests read and write was already granted for phase 2, and the pull request event needs no further permission. Without the subscription Phil still notices a merge or close, but only at its next 15-minute check instead of at once. On Linear nothing needs adding: the `Issue` resource type already delivers deletes (`remove`) along with state changes, and Phil reads both from the webhook you already have.
+
+Deploy notes for phase 3:
+
+- Apply remote D1 migration 0009 with the same `migrations apply` command as step 6, after step 6's restore point and before the deploy.
+- The migration marks every existing run that already has a pull request as `open`. The first check after the deploy then looks at each of those pull requests, and for any that was merged before the upgrade it comments on the ticket once. Expect those comments right after the first deploy.
 
 ## 3. Create the Linear OAuth app
 
@@ -250,6 +257,7 @@ The test suite (vitest) cannot run containers, so these were never verified agai
 - **401 from `/webhooks/*`:** a signature check failed. The webhook secret in GitHub or Linear does not match the one in the Secrets Store (`github-webhook-secret`, `linear-webhook-secret`), or the Linear delivery is older than the allowed age (check your clock). Fix the secret in Terraform (`terraform apply`), then redeliver from the GitHub App's Advanced tab or by re-triggering in Linear. The Worker deliberately says nothing about why.
 - **302 or 403 on `/webhooks/*`:** the Access bypass is missing. Check that the `Phil factory webhooks` application and its bypass policy exist (`terraform apply`), and that the path is `<domain>/webhooks`. The Worker never sees the request, so the signature check does not run.
 - **403 from `/api/*` or the WebSocket:** either the Origin guard (state-changing requests must come from the same origin as the app, so use the app at `https://<domain>` and not another host or a script), or Access (wrong `ACCESS_AUD` or `ACCESS_TEAM_DOMAIN`, not logged in, or an email not in the policy).
+- **"Ticket sync failed" on an item:** Phil could not post a comment, change the status or add a label on the ticket. The item shows the error from GitHub or Linear. Phil retries on its own (after 1, 5, 15 and 60 minutes, then hourly) and gives up after about a day; press **Retry sync** on the item to try again at once. Builds never wait on this. The usual causes are permissions: on GitHub, the app needs Issues read and write on the repository (check the installation accepted it); on Linear, the OAuth app must be allowed to comment and to change issue state and labels in the team, and the state or label it names must still exist.
 - **Secrets are empty or "not found" at runtime:** the `store_id` or a `secret_name` in `wrangler.jsonc` differs from what Terraform created, or the secret's scope does not include `workers`.
 - **Apply cannot find the Worker:** deploy first (step 7), then apply again.
 - **Linear payload fields still to verify against a live delivery:** Phil's code assumes the app user ID arrives as `actor.id` with `actor.type` of `user` or `app`, and that Comment webhooks carry only `issueId` and `userId` (so the issue is looked up through the API). A mention of the app is recognised from `@phil` or `@<LINEAR_APP_HANDLE>` in the comment body (checked live), or from a node id in `data.bodyData` if Linear ever sends it. If Phil ignores a Linear mention, check that `LINEAR_APP_HANDLE` matches the app's current display name.

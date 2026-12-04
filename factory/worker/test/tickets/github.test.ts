@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, test } from "vitest";
 import type { Env } from "../../src/env";
-import { clearInstallationTokenCache, githubAdapter, parseGithubWebhook } from "../../src/tickets/github";
-import { BadSignatureError, ChangeRefusedError, MissingDeliveryError, TicketApiError, UnsupportedError, isRetryable } from "../../src/tickets/types";
+import { clearInstallationTokenCache, githubAdapter, parseGithubWebhook as parseWebhook } from "../../src/tickets/github";
+import { BadSignatureError, ChangeRefusedError, MissingDeliveryError, TicketApiError, UnsupportedError, isRetryable, type TicketEvent } from "../../src/tickets/types";
 import issueCommentMention from "../fixtures/github/issue_comment_mention.json";
 import issueCommentOnPr from "../fixtures/github/issue_comment_on_pr.json";
 import issueCommentOtherBot from "../fixtures/github/issue_comment_other_bot.json";
@@ -12,6 +12,7 @@ import issuesEdited from "../fixtures/github/issues_edited.json";
 import issuesLabeled from "../fixtures/github/issues_labeled.json";
 import issuesReopened from "../fixtures/github/issues_reopened.json";
 import issuesUnlabeled from "../fixtures/github/issues_unlabeled.json";
+import pullRequestClosedMerged from "../fixtures/github/pull_request_closed_merged.json";
 import pullRequestOpened from "../fixtures/github/pull_request_opened.json";
 
 const SECRET = "test-webhook-secret";
@@ -35,6 +36,13 @@ async function webhook(event: string, payload: unknown, opts: { signature?: stri
     },
     body,
   });
+}
+
+// The ticket events of parseWebhook; a pull request event comes back from parseWebhook itself.
+async function parseGithubWebhook(request: Request, secret: string, slug: string): Promise<TicketEvent | null> {
+  const event = await parseWebhook(request, secret, slug);
+  if (event?.kind === "pr_closed") throw new Error("expected a ticket event");
+  return event;
 }
 
 describe("parseGithubWebhook", () => {
@@ -180,8 +188,29 @@ describe("parseGithubWebhook", () => {
     expect(event?.kind).toBe("edited");
   });
 
-  test("pull_request events return null", async () => {
+  test("a merged pull_request on a phil/ branch parses to pr_closed with merged true", async () => {
+    const event = await parseWebhook(await webhook("pull_request", pullRequestClosedMerged, { delivery: "d-pr" }), SECRET, SLUG);
+    expect(event).toEqual({
+      kind: "pr_closed",
+      deliveryId: "d-pr",
+      repo: "acme/widgets",
+      prNumber: 43,
+      prUrl: "https://github.com/Acme/Widgets/pull/43",
+      merged: true,
+      branch: "phil/fix-empty-input",
+    });
+    const unmerged = { ...pullRequestClosedMerged, pull_request: { ...pullRequestClosedMerged.pull_request, merged: false } };
+    expect(await parseWebhook(await webhook("pull_request", unmerged), SECRET, SLUG)).toMatchObject({ kind: "pr_closed", merged: false });
+  });
+
+  test("pull_request opened, or closed on another branch, is ignored", async () => {
     expect(await parseGithubWebhook(await webhook("pull_request", pullRequestOpened), SECRET, SLUG)).toBeNull();
+    const reopened = { ...pullRequestClosedMerged, action: "reopened" };
+    expect(await parseGithubWebhook(await webhook("pull_request", reopened), SECRET, SLUG)).toBeNull();
+    const other = { ...pullRequestClosedMerged, pull_request: { ...pullRequestClosedMerged.pull_request, head: { ref: "feature/x" } } };
+    expect(await parseGithubWebhook(await webhook("pull_request", other), SECRET, SLUG)).toBeNull();
+    const noHead = { ...pullRequestClosedMerged, pull_request: { ...pullRequestClosedMerged.pull_request, head: undefined } };
+    expect(await parseGithubWebhook(await webhook("pull_request", noHead), SECRET, SLUG)).toBeNull();
   });
 
   test("comments on pull requests return null", async () => {

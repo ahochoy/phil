@@ -20,6 +20,8 @@ import issueCreatedWithPhil from "../fixtures/linear/issue_created_with_phil.jso
 import issueDescriptionEdited from "../fixtures/linear/issue_description_edited.json";
 import issueLabelAdded from "../fixtures/linear/issue_label_added.json";
 import issueLabelRemoved from "../fixtures/linear/issue_label_removed.json";
+import issueMoved from "../fixtures/linear/issue_moved.json";
+import issueRemoved from "../fixtures/linear/issue_removed.json";
 import issueReopened from "../fixtures/linear/issue_reopened.json";
 
 const SECRET = "test-linear-secret";
@@ -267,6 +269,43 @@ describe("parseLinearWebhook", () => {
   test("adding a label other than phil returns null", async () => {
     const other = { ...issueLabelAdded, data: { ...issueLabelAdded.data, labels: [{ id: "66666666-6666-4666-8666-666666666666", name: "feature" }] } };
     expect(await parseLinearWebhook(await webhook(other), SECRET, APP_USER)).toBeNull();
+  });
+
+  test("a Linear move from Todo to In Progress is moved with the new state", async () => {
+    const event = await parseLinearWebhook(await webhook(issueMoved), SECRET, APP_USER);
+    expect(event).toMatchObject({
+      kind: "moved",
+      status: { id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb3", name: "In Progress", type: "started" },
+      actor: { id: "55555555-5555-4555-8555-555555555555", isBot: false, isPhil: false, trusted: false },
+      ticket: { externalId: ISSUE, externalKey: "ENG-123" },
+    });
+    // A move made by an app is still parsed, flagged as a bot.
+    const byApp = { ...issueMoved, actor: { ...issueMoved.actor, type: "application" } };
+    expect(await parseLinearWebhook(await webhook(byApp), SECRET, APP_USER)).toMatchObject({ kind: "moved", actor: { isBot: true } });
+    // The same state on both sides, or a known closed old state, is not a move.
+    const same = { ...issueMoved, updatedFrom: { stateId: issueMoved.data.stateId } };
+    expect(await parseLinearWebhook(await webhook(same), SECRET, APP_USER)).toBeNull();
+    const noOld = { ...issueMoved, updatedFrom: { updatedAt: "x" } };
+    expect(await parseLinearWebhook(await webhook(noOld), SECRET, APP_USER)).toBeNull();
+    // Moved outranks labeled and edited.
+    const both = { ...issueMoved, updatedFrom: { ...issueMoved.updatedFrom, description: "old" } };
+    expect((await parseLinearWebhook(await webhook(both), SECRET, APP_USER))?.kind).toBe("moved");
+  });
+
+  test("a move into Done or Canceled is still closed, now carrying the state", async () => {
+    const event = await parseLinearWebhook(await webhook(issueClosed), SECRET, APP_USER);
+    expect(event).toMatchObject({ kind: "closed", status: { id: issueClosed.data.state.id, name: "Done", type: "completed" } });
+  });
+
+  test("an Issue remove is deleted", async () => {
+    const event = await parseLinearWebhook(await webhook(issueRemoved), SECRET, APP_USER);
+    expect(event).toMatchObject({
+      kind: "deleted",
+      ticket: { externalId: ISSUE, externalKey: "ENG-123" },
+      source: { kind: "linear", ref: TEAM, parentRef: TEAM },
+      actor: { id: "55555555-5555-4555-8555-555555555555", isBot: false, isPhil: false, trusted: false },
+    });
+    expect(event).not.toHaveProperty("status");
   });
 
   test("Issue update to a completed or canceled state is closed", async () => {

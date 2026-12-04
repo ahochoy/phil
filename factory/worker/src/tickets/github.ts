@@ -17,6 +17,7 @@ import {
   type TicketComment,
   type TicketEvent,
   type TicketFilters,
+  type PrEvent,
   type TicketStatus,
 } from "./types";
 
@@ -64,11 +65,22 @@ const SIMPLE_ISSUE_ACTIONS: Record<string, TicketEvent["kind"]> = {
   edited: "edited",
 };
 
+/** A `pull_request` `closed` on a branch Phil pushed (`phil/…`); any other pull request event is null. */
+function parsePullRequest(payload: { action?: string; pull_request?: { number?: number; html_url?: string; merged?: boolean; head?: { ref?: string } }; repository?: { full_name?: string } }, deliveryId: string): PrEvent | null {
+  const pr = payload.pull_request;
+  const branch = pr?.head?.ref;
+  if (payload.action !== "closed" || !pr || !payload.repository?.full_name) return null;
+  if (typeof branch !== "string" || !branch.startsWith("phil/")) return null;
+  if (typeof pr.number !== "number" || typeof pr.html_url !== "string") return null;
+  return { kind: "pr_closed", deliveryId, repo: payload.repository.full_name.toLowerCase(), prNumber: pr.number, prUrl: pr.html_url, merged: pr.merged === true, branch };
+}
+
 /**
- * Verifies and maps a GitHub webhook to a TicketEvent. Returns null for events Phil does not act on
- * (pull requests, comments on pull requests, unhandled actions). Throws BadSignatureError on a bad signature.
+ * Verifies and maps a GitHub webhook to a TicketEvent, or to a PrEvent for a Phil pull request that was
+ * closed. Returns null for events Phil does not act on (other pull request events, comments on pull
+ * requests, unhandled actions). Throws BadSignatureError on a bad signature.
  */
-export async function parseGithubWebhook(request: Request, secret: string, appSlug: string): Promise<TicketEvent | null> {
+export async function parseGithubWebhook(request: Request, secret: string, appSlug: string): Promise<TicketEvent | PrEvent | null> {
   const body = await request.text();
   if (!(await verifySignature(body, request.headers.get("X-Hub-Signature-256"), secret))) throw new BadSignatureError();
 
@@ -76,6 +88,7 @@ export async function parseGithubWebhook(request: Request, secret: string, appSl
   // The dedup keys on the delivery ID, so an empty one would make every later such delivery a "repeat".
   const deliveryId = request.headers.get("X-GitHub-Delivery")?.trim();
   if (!deliveryId) throw new MissingDeliveryError();
+  if (eventName === "pull_request") return parsePullRequest(JSON.parse(body), deliveryId);
   if (eventName !== "issues" && eventName !== "issue_comment") return null;
 
   const payload = JSON.parse(body) as {

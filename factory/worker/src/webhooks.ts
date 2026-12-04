@@ -9,17 +9,17 @@
 //   no project covers it    → 202, an item-less `unrouted` event
 //   routed                  → 202, the agent handles it
 import { errorResponse, json } from "./api";
-import { appendEvent, findProjectBySource } from "./db/repo";
+import { appendEvent, findProjectBySource, findRunsByPr } from "./db/repo";
 import { d1Sql } from "./db/sql";
 import type { Env } from "./env";
 import { parseGithubWebhook } from "./tickets/github";
 import { linearAccessToken, linearActorTrusted, linearIssueRef, parseLinearWebhook } from "./tickets/linear";
-import { BadSignatureError, MissingDeliveryError, type TicketEvent } from "./tickets/types";
+import { BadSignatureError, MissingDeliveryError, type PrEvent, type TicketEvent } from "./tickets/types";
 
 const accepted = () => json(202, { ok: true });
 const unauthorized = () => errorResponse(401, "unauthorized");
 
-async function parse(source: "github" | "linear", request: Request, env: Env): Promise<TicketEvent | null> {
+async function parse(source: "github" | "linear", request: Request, env: Env): Promise<TicketEvent | PrEvent | null> {
   if (source === "github") {
     const secret = await env.GITHUB_WEBHOOK_SECRET.get();
     // An empty secret would accept anything signed with an empty key; the slug drives the loop guard.
@@ -36,6 +36,7 @@ async function parse(source: "github" | "linear", request: Request, env: Env): P
   // The parser leaves the actor untrusted; a non-guest person in the workspace is trusted after a lookup.
   // Phil's own events skip it (the loop guard drops them first). A failed token request is untrusted too.
   if (!event || event.actor.isPhil) return event;
+  // Only Linear's own events reach here, and those are always TicketEvents.
   const trusted = await linearAccessToken(env).then(
     (token) => linearActorTrusted(token, event.actor),
     () => false,
@@ -48,7 +49,7 @@ export async function handleWebhook(request: Request, env: Env, ctx: ExecutionCo
   if (source !== "github" && source !== "linear") return errorResponse(404, "not found");
   if (request.method !== "POST") return errorResponse(405, "method not allowed");
 
-  let event: TicketEvent | null;
+  let event: TicketEvent | PrEvent | null;
   try {
     event = await parse(source, request, env);
   } catch (err) {
@@ -62,6 +63,23 @@ export async function handleWebhook(request: Request, env: Env, ctx: ExecutionCo
   if (!event) return accepted();
 
   const db = d1Sql(env.DB);
+  if (event.kind === "pr_closed") {
+    const pr = event;
+    // The runs that opened this PR say which projects it belongs to: a repo can have several projects
+    // (GitHub or Linear sourced). Each project's agent dedups on <delivery>:<project>, so none is recorded here.
+    const projectIds = [...new Set((await findRunsByPr(db, pr.repo, pr.prNumber)).map((run) => run.projectId))];
+    for (const projectId of projectIds) {
+      ctx.waitUntil(
+        env.PROJECT_AGENT.getByName(projectId)
+          .handlePrEvent(projectId, pr)
+          .catch((err: unknown) => {
+            console.error("webhook handling failed", { project: projectId, kind: pr.kind, error: err instanceof Error ? err.message : "unknown" });
+          }),
+      );
+    }
+    return accepted();
+  }
+
   const project = await findProjectBySource(db, event.source.kind, event.source.ref, event.source.parentRef);
   if (!project) {
     await appendEvent(db, null, "unrouted", { source: event.source });

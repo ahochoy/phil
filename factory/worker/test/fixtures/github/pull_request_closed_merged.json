@@ -1,0 +1,15 @@
+{
+  "action": "closed",
+  "number": 43,
+  "pull_request": {
+    "number": 43,
+    "title": "Fix crash on empty input",
+    "html_url": "https://github.com/Acme/Widgets/pull/43",
+    "state": "closed",
+    "merged": true,
+    "head": { "ref": "phil/fix-empty-input" },
+    "user": { "login": "phil-app[bot]", "id": 2001, "type": "Bot" }
+  },
+  "repository": { "full_name": "Acme/Widgets" },
+  "sender": { "login": "octo-maintainer", "id": 1002, "type": "User" }
+}

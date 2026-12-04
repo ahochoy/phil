@@ -79,7 +79,7 @@ export type TicketChanges = {
 
 export type TicketEvent = {
   deliveryId: string;
-  kind: "mention" | "labeled" | "unlabeled" | "commented" | "edited" | "closed" | "reopened";
+  kind: "mention" | "labeled" | "unlabeled" | "commented" | "edited" | "closed" | "reopened" | "moved" | "deleted";
   source: { kind: SourceKind; ref: string; parentRef?: string };
   ticket: { externalId: string; externalKey: string; url: string; title: string };
   // trusted: someone who may make Phil work (wake an item, spend on a mention). GitHub: the author
@@ -89,6 +89,8 @@ export type TicketEvent = {
   commentId?: string;
   commentBody?: string;
   label?: string;
+  // The state the ticket is in now: set on a Linear `moved` and `closed`.
+  status?: TicketStatus;
 };
 
 // A pull request Phil opened was merged or closed (GitHub's `pull_request` `closed`). `repo` is owner/repo,

@@ -1,11 +1,12 @@
 import { SELF, adminSecretsStore, applyD1Migrations, runInDurableObject, type D1Migration } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
-import { createProject, getItem, listEvents, listItems, setItem, upsertItem, type Project, type SourceKind } from "../src/db/repo";
+import { createProject, createRun, getItem, getRun, listEvents, listItems, setItem, updateRun, upsertItem, type Project, type SourceKind } from "../src/db/repo";
 import { type SqlDb, d1Sql } from "../src/db/sql";
 import type { ProjectAgent } from "../src/project-agent";
 import { clearLinearActorCache, clearLinearTokenCache } from "../src/tickets/linear";
 import issuesLabeled from "./fixtures/github/issues_labeled.json";
+import pullRequestClosedMerged from "./fixtures/github/pull_request_closed_merged.json";
 import pullRequestOpened from "./fixtures/github/pull_request_opened.json";
 import commentMention from "./fixtures/linear/comment_mention.json";
 import commentPlain from "./fixtures/linear/comment_plain.json";
@@ -240,6 +241,85 @@ describe("webhook routes", () => {
     expect(res.status).toBe(202);
     expect(await unroutedFor(repo)).toEqual([]);
     expect(await delivered(delivery)).toBeNull();
+  });
+
+  describe("pull requests", () => {
+    // A project building into `repo` (its source is whatever we say), with one run that opened PR `prNumber`.
+    async function projectWithPr(sourceKind: SourceKind, sourceRef: string, repo: string, prNumber: number) {
+      const project = await createProject(db, {
+        name: "Hooked",
+        sourceKind,
+        sourceRef,
+        repo,
+        status: "active",
+        specMd: "",
+        contextMd: "",
+        policyMd: "",
+        settings: {},
+      });
+      const { item } = await upsertItem(db, project.id, {
+        kind: sourceKind,
+        externalId: crypto.randomUUID(),
+        externalKey: "ENG-1",
+        externalUrl: "https://example.test/ENG-1",
+        title: "A ticket",
+      });
+      const run = await createRun(db, item, { attempt: 1, budgetUsd: 4, branch: "phil/a" });
+      await updateRun(db, run.id, { prNumber, prUrl: `https://github.com/${repo}/pull/${prNumber}`, prState: "open" });
+      return { project, run };
+    }
+
+    const closedPr = (repo: string, prNumber: number, merged = true) => ({
+      ...pullRequestClosedMerged,
+      number: prNumber,
+      pull_request: { ...pullRequestClosedMerged.pull_request, number: prNumber, merged },
+      repository: { ...pullRequestClosedMerged.repository, full_name: repo },
+    });
+
+    test("a pull_request webhook is routed to the project whose run has that PR in that repo, also for a Linear project", async () => {
+      const repo = uniqueRepo();
+      const gh = await projectWithPr("github", repo, repo, 77);
+      const lin = await projectWithPr("linear", crypto.randomUUID(), repo.toUpperCase(), 77);
+      const wrongNumber = await projectWithPr("github", uniqueRepo(), repo, 78);
+      const otherRepo = await projectWithPr("github", uniqueRepo(), uniqueRepo(), 77);
+      const delivery = crypto.randomUUID();
+
+      expect((await github("pull_request", closedPr(repo, 77), { delivery })).status).toBe(202);
+
+      for (const hit of [gh, lin]) {
+        const run = await eventually(() => getRun(db, hit.run.id), (r) => r?.prState === "merged");
+        expect(run?.prState).toBe("merged");
+        expect(await delivered(`${delivery}:${hit.project.id}`)).toEqual({ source: "github" });
+      }
+      // The bare GitHub delivery id isn't recorded by the route: each project's agent dedups on its own key.
+      expect(await delivered(delivery)).toBeNull();
+      for (const miss of [wrongNumber, otherRepo]) {
+        expect((await getRun(db, miss.run.id))?.prState).toBe("open");
+        expect(await delivered(`${delivery}:${miss.project.id}`)).toBeNull();
+      }
+    });
+
+    test("a project with two runs on one PR is handed the event once", async () => {
+      const repo = uniqueRepo();
+      const { project, run } = await projectWithPr("github", repo, repo, 90);
+      const [item] = await listItems(db, project.id);
+      const retry = await createRun(db, item, { attempt: 2, budgetUsd: 4, branch: "phil/a" });
+      await updateRun(db, retry.id, { prNumber: 90 });
+      const delivery = crypto.randomUUID();
+      expect((await github("pull_request", closedPr(repo, 90), { delivery })).status).toBe(202);
+      await eventually(() => getRun(db, run.id), (r) => r?.prState === "merged");
+      // One delivery row for the project, however many runs share the PR.
+      const rows = await db.all("SELECT delivery_id FROM deliveries WHERE delivery_id LIKE ?", [`${delivery}:%`]);
+      expect(rows).toHaveLength(1);
+    });
+
+    test("a pull_request for a PR no run has is accepted and dropped", async () => {
+      const repo = uniqueRepo();
+      const delivery = crypto.randomUUID();
+      expect((await github("pull_request", closedPr(repo, 5), { delivery })).status).toBe(202);
+      expect(await unroutedFor(repo)).toEqual([]);
+      expect(await delivered(delivery)).toBeNull();
+    });
   });
 
   test("a Linear comment is routed through the resolver to the project covering the issue's team", async () => {

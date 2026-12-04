@@ -47,7 +47,7 @@ async function verifySignature(body: ArrayBuffer, header: string | null, secret:
 
 type LinearActor = { id?: string; type?: string } | null | undefined;
 type WebhookLabel = { id?: string; name?: string };
-type WebhookState = { type?: string } | null | undefined;
+type WebhookState = { id?: string; name?: string; type?: string } | null | undefined;
 type WebhookIssue = {
   id: string;
   identifier?: string;
@@ -61,6 +61,7 @@ type WebhookIssue = {
   labelIds?: string[];
   labels?: WebhookLabel[];
   state?: WebhookState;
+  stateId?: string;
   completedAt?: string | null;
   canceledAt?: string | null;
 };
@@ -179,7 +180,7 @@ export async function parseLinearWebhook(
     };
   }
 
-  if (payload.type === "Issue" && (payload.action === "update" || payload.action === "create")) {
+  if (payload.type === "Issue" && (payload.action === "update" || payload.action === "create" || payload.action === "remove")) {
     const issue = data as unknown as WebhookIssue;
     const from = payload.updatedFrom ?? {};
     const teamId = issue.teamId ?? issue.team?.id;
@@ -192,6 +193,13 @@ export async function parseLinearWebhook(
       actor,
     };
 
+    if (payload.action === "remove") return { ...base, kind: "deleted" };
+
+    // The state the issue is in now, when the payload names it fully.
+    const stateId = issue.state?.id ?? issue.stateId;
+    const status: TicketStatus | undefined =
+      stateId && issue.state?.name && issue.state.type ? { id: stateId, name: issue.state.name, type: statusType(issue.state.type) } : undefined;
+
     // A new issue that already carries phil is picked up like one labelled later. A closed one isn't.
     if (payload.action === "create") {
       const hasPhil = (issue.labels ?? []).some((l) => l.name?.toLowerCase() === "phil");
@@ -199,13 +207,15 @@ export async function parseLinearWebhook(
       return hasPhil && !closed ? { ...base, kind: "labeled", label: "phil" } : null;
     }
 
-    // Priority when one update changes several things: closed/reopened > labeled/unlabeled (phil only) > edited.
+    // Priority when one update changes several things: closed/reopened > moved > labeled/unlabeled (phil only) > edited.
     if ("stateId" in from) {
       const nowClosed = CLOSED_TYPES.has(issue.state?.type ?? "");
       const fromState = from.state as WebhookState;
       const wasClosed = fromState?.type ? CLOSED_TYPES.has(fromState.type) : Boolean(from.completedAt) || Boolean(from.canceledAt);
-      if (nowClosed && !wasClosed) return { ...base, kind: "closed" };
+      if (nowClosed && !wasClosed) return { ...base, kind: "closed", ...(status ? { status } : {}) };
       if (!nowClosed && wasClosed) return { ...base, kind: "reopened" };
+      // Between two open states. The old state's type is often missing, so a missing one counts as open.
+      if (!nowClosed && !wasClosed && status && typeof from.stateId === "string" && from.stateId !== status.id) return { ...base, kind: "moved", status };
     }
 
     if (Array.isArray(from.labelIds)) {
