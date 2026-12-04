@@ -12,7 +12,13 @@ export type ItemState =
   | "building"
   | "pr_open"
   | "failed"
-  | "stopped";
+  | "stopped"
+  | "merged";
+
+// The states in which an item is still being worked on: Stop applies to these, and a ticket that closes or
+// loses the phil label drops them.
+export const WORKING_STATES: ReadonlySet<ItemState> = new Set<ItemState>(["triaging", "checking", "waiting", "ready", "building", "pr_open"]);
+
 export type Path = "quick" | "full" | "high_risk";
 export type Step =
   | "converse"
@@ -100,6 +106,11 @@ export type Item = {
   pendingSince: number | null;
   // Milliseconds timestamp of when the item was queued to build; null when it isn't queued.
   buildQueuedAt: number | null;
+  // The ticket's status id before Phil first moved it (Stop restores it); null if Phil hasn't moved it.
+  ticketStatusBefore: string | null;
+  // The last status id Phil wrote to the ticket; null if none. Phil moves the ticket again only while it
+  // still sits there.
+  lastWrittenStatus: string | null;
   // Milliseconds timestamp of the last change to the row (every setItem and upsert refresh): the
   // queue page's "last activity".
   updatedAt: number;
@@ -318,6 +329,8 @@ type ItemRow = {
   cost_usd: number;
   pending_since: number | null;
   build_queued_at: number | null;
+  ticket_status_before: string | null;
+  last_written_status: string | null;
   updated_at: number;
   created_at: number;
 };
@@ -339,6 +352,8 @@ function itemFromRow(row: ItemRow): Item {
     costUsd: row.cost_usd,
     pendingSince: row.pending_since,
     buildQueuedAt: row.build_queued_at,
+    ticketStatusBefore: row.ticket_status_before,
+    lastWrittenStatus: row.last_written_status,
     updatedAt: row.updated_at,
     createdAt: row.created_at,
   };
@@ -411,6 +426,8 @@ const ITEM_COLUMNS: Record<string, { column: string; json?: boolean }> = {
   costUsd: { column: "cost_usd" },
   pendingSince: { column: "pending_since" },
   buildQueuedAt: { column: "build_queued_at" },
+  ticketStatusBefore: { column: "ticket_status_before" },
+  lastWrittenStatus: { column: "last_written_status" },
   createdAt: { column: "created_at" },
 };
 
@@ -721,6 +738,10 @@ export type Run = {
   branch: string | null;
   prNumber: number | null;
   prUrl: string | null;
+  // The PR's state as last seen on GitHub; null until a PR exists.
+  prState: "open" | "merged" | "closed" | null;
+  // Milliseconds timestamp of when the PR merged or closed; null while it is open.
+  prClosedAt: number | null;
   draft: boolean;
   budgetUsd: number;
   spentUsd: number;
@@ -746,6 +767,8 @@ type RunRow = {
   branch: string | null;
   pr_number: number | null;
   pr_url: string | null;
+  pr_state: "open" | "merged" | "closed" | null;
+  pr_closed_at: number | null;
   draft: number;
   budget_usd: number;
   spent_usd: number;
@@ -772,6 +795,8 @@ function runFromRow(row: RunRow): Run {
     branch: row.branch,
     prNumber: row.pr_number,
     prUrl: row.pr_url,
+    prState: row.pr_state,
+    prClosedAt: row.pr_closed_at,
     draft: row.draft === 1,
     budgetUsd: row.budget_usd,
     spentUsd: row.spent_usd,
@@ -813,6 +838,8 @@ const RUN_COLUMNS: Record<string, { column: string; json?: boolean; bool?: boole
   branch: { column: "branch" },
   prNumber: { column: "pr_number" },
   prUrl: { column: "pr_url" },
+  prState: { column: "pr_state" },
+  prClosedAt: { column: "pr_closed_at" },
   draft: { column: "draft", bool: true },
   budgetUsd: { column: "budget_usd" },
   spentUsd: { column: "spent_usd" },
@@ -877,6 +904,30 @@ export async function listProjectRuns(db: SqlDb, projectId: string, statuses: Ru
 
 export async function listRuns(db: SqlDb, itemId: string): Promise<Run[]> {
   const rows = await db.all<RunRow>("SELECT * FROM runs WHERE item_id = ? ORDER BY attempt", [itemId]);
+  return rows.map(runFromRow);
+}
+
+// Every run whose PR is `prNumber` of `repo` (owner/repo, any case): the projects building into that repo.
+export async function findRunsByPr(db: SqlDb, repo: string, prNumber: number): Promise<Run[]> {
+  const rows = await db.all<RunRow>(
+    `SELECT r.* FROM runs r JOIN projects p ON p.id = r.project_id
+     WHERE lower(p.repo) = lower(?) AND r.pr_number = ? ORDER BY r.rowid`,
+    [repo, prNumber],
+  );
+  return rows.map(runFromRow);
+}
+
+// The project's PRs not yet recorded merged or closed: one run per PR number (the newest attempt).
+export async function openPrRuns(db: SqlDb, projectId: string): Promise<Run[]> {
+  const rows = await db.all<RunRow>(
+    `SELECT * FROM runs r
+     WHERE r.project_id = ? AND r.pr_number IS NOT NULL AND (r.pr_state IS NULL OR r.pr_state = 'open')
+       AND r.rowid = (SELECT MAX(r2.rowid) FROM runs r2
+                      WHERE r2.project_id = r.project_id AND r2.pr_number = r.pr_number
+                        AND (r2.pr_state IS NULL OR r2.pr_state = 'open'))
+     ORDER BY r.rowid`,
+    [projectId],
+  );
   return rows.map(runFromRow);
 }
 

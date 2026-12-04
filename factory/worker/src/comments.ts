@@ -82,6 +82,8 @@ export function statusComment(item: Item, attention: NeedsAttention = null): str
       return "My last build of this didn't finish.";
     case "stopped":
       return "I stopped building this.";
+    case "merged":
+      return "My pull request for this was merged.";
   }
 }
 

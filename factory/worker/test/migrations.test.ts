@@ -142,3 +142,61 @@ test("0006 renames the intake event kinds to triage and leaves other events alon
   const rows = await db.all<{ kind: string }>("SELECT kind FROM item_events WHERE item_id = 'item-m6' ORDER BY at", []);
   expect(rows.map((r) => r.kind)).toEqual(["triage_error", "triage_parked", "triaged", "unparked"]);
 });
+
+test("0009 keeps items and runs, allows merged, backfills pr_state", async () => {
+  // Back to before 0009: ticket_updates gone, items and runs as 0005 declared them, with a pr_open item and run
+  // (PR 7) and an event in each feed. Then 0009 again.
+  await env.DB.prepare("DROP TABLE ticket_updates").run();
+  await env.DB.prepare("DROP TABLE run_events").run();
+  await env.DB.prepare("DROP TABLE runs").run();
+  await env.DB.prepare("DROP TABLE items").run();
+  for (const query of migration("0002").queries) {
+    if (/CREATE TABLE items\b|CREATE INDEX items_by_project/.test(query)) await env.DB.prepare(query).run();
+  }
+  for (const query of migration("0005").queries) {
+    if (!/ALTER TABLE model_calls/.test(query)) await env.DB.prepare(query).run();
+  }
+  await db.run(
+    `INSERT INTO projects (id, name, source_kind, source_ref, repo, status, created_at, updated_at)
+     VALUES ('proj-m9', 'p', 'github', 'acme/m9', 'acme/m9', 'active', 1, 1)`,
+    [],
+  );
+  await db.run(
+    `INSERT INTO items (id, project_id, source_kind, external_id, external_key, external_url, title, state, thread_id, cost_usd, created_at, updated_at)
+     VALUES ('item-m9', 'proj-m9', 'github', '9', '#9', 'https://github.com/acme/m9/issues/9', 'A ticket', 'pr_open', 'item:item-m9', 0.5, 10, 20)`,
+    [],
+  );
+  await db.run("UPDATE items SET build_queued_at = 5 WHERE id = 'item-m9'", []);
+  await db.run("INSERT INTO item_events (id, item_id, at, kind, detail_json) VALUES ('ev-m9', 'item-m9', 1, 'note', '{}')", []);
+  await db.run(
+    `INSERT INTO runs (id, item_id, project_id, attempt, status, stage, branch, pr_number, pr_url, budget_usd)
+     VALUES ('run-m9', 'item-m9', 'proj-m9', 1, 'pr_open', 'pr', 'phil/m9', 7, 'https://github.com/acme/m9/pull/7', 4)`,
+    [],
+  );
+  await db.run(
+    `INSERT INTO runs (id, item_id, project_id, attempt, status, stage, branch, budget_usd)
+     VALUES ('run-m9b', 'item-m9', 'proj-m9', 2, 'failed', 'build', 'phil/m9b', 4)`,
+    [],
+  );
+  await db.run("INSERT INTO run_events (run_id, item_id, at, kind, text) VALUES ('run-m9', 'item-m9', 11, 'note', 'hello')", []);
+  await run(migration("0009"));
+
+  const item = await db.first<Record<string, unknown>>("SELECT * FROM items WHERE id = 'item-m9'", []);
+  expect(item).toMatchObject({ title: "A ticket", state: "pr_open", cost_usd: 0.5, build_queued_at: 5, created_at: 10, updated_at: 20, ticket_status_before: null, last_written_status: null });
+  await db.run("UPDATE items SET state = 'merged' WHERE id = 'item-m9'", []);
+  await expect(db.run("UPDATE items SET state = 'other' WHERE id = 'item-m9'", [])).rejects.toThrow();
+
+  const runs = await db.all<Record<string, unknown>>("SELECT id, pr_number, pr_state, pr_closed_at FROM runs ORDER BY attempt", []);
+  expect(runs).toEqual([
+    { id: "run-m9", pr_number: 7, pr_state: "open", pr_closed_at: null },
+    { id: "run-m9b", pr_number: null, pr_state: null, pr_closed_at: null },
+  ]);
+  expect(await db.all("SELECT kind FROM item_events WHERE item_id = 'item-m9'", [])).toEqual([{ kind: "note" }]);
+  expect(await db.all("SELECT text FROM run_events WHERE run_id = 'run-m9'", [])).toEqual([{ text: "hello" }]);
+
+  const indexes = await db.all<{ name: string }>(
+    "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('items_by_project', 'ticket_updates_due', 'ticket_updates_by_ticket', 'ticket_updates_by_item') ORDER BY name",
+    [],
+  );
+  expect(indexes.map((i) => i.name)).toEqual(["items_by_project", "ticket_updates_by_item", "ticket_updates_by_ticket", "ticket_updates_due"]);
+});
