@@ -330,8 +330,10 @@ function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { on
       try {
         verdict = await judge.settleGoal(judgeDeps, projectContext, [...state.messages, turn]);
       } catch (err) {
-        // The reply already went out, so keep it; an unsettled goal just waits for the next message.
-        await logFailure("record_goal", err);
+        // The reply already went out, so keep it; an unsettled goal just waits for the next message. A
+        // factory budget refusal isn't a failure: the chat says why, and nothing is logged.
+        if (err instanceof FactoryBudgetError) out.error = refusalText(err.refusal, "chat");
+        else await logFailure("record_goal", err);
       }
       return { messages: [turn], goal: verdict.goal, match: null, failed: false, surfaced: tools.surfaced };
     })
@@ -362,10 +364,18 @@ function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { on
         const found = candidates.find((t) => t.externalId === verdict.externalId);
         if (verdict.externalId !== null && found) match = ref(found);
       } catch (err) {
+        // The factory budget is reached: the chat says so (as converse does), and it isn't a failure.
+        if (err instanceof FactoryBudgetError) {
+          out.error = refusalText(err.refusal, "chat");
+          return { goal: null, failed: true };
+        }
         await logFailure("match_ticket", err);
         // Invalid output twice: no match. Filing a duplicate is a small mistake; a wrong match isn't.
         if (!(err instanceof JudgeError)) {
-          out.error = "I couldn't check the project's tickets just now. Say \"try again\" and I'll look again.";
+          out.error =
+            err instanceof FactoryBudgetUnavailableError
+              ? BUDGET_UNAVAILABLE_TEXT
+              : "I couldn't check the project's tickets just now. Say \"try again\" and I'll look again.";
           return { goal: null, failed: true };
         }
       }

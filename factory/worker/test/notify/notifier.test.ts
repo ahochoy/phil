@@ -59,6 +59,23 @@ test("sends once per key; a repeat is a duplicate", async () => {
   expect(log[0]).toMatchObject({ status: "sent", attempts: 1, kind: "pr_opened" });
 });
 
+// C0 and C1 controls, and the Unicode line and paragraph separators.
+const CONTROL = new RegExp(`[${String.fromCharCode(0)}-${String.fromCharCode(0x1f)}${String.fromCharCode(0x7f)}-${String.fromCharCode(0x9f)}${String.fromCharCode(0x2028, 0x2029)}]`);
+
+test("a ticket title's line breaks and control characters never reach a subject, and it is cut short", async () => {
+  const d = deps();
+  const title = `Fix\r\nBcc: evil@example.com\t${String.fromCharCode(0)} the${String.fromCharCode(0x2028)}thing  ${"x".repeat(300)}`;
+  await notify(d, { kind: "pr_opened", runId: crypto.randomUUID(), itemId: "item-1", title, prUrl: "https://github.com/acme/app/pull/7" });
+  await notify(d, { kind: "needs_you", runId: crypto.randomUUID(), n: 1, itemId: "item-1", title, reason: "Which page?" });
+  await notify(d, { kind: "build_failed", runId: crypto.randomUUID(), itemId: "item-1", title, outcome: "No changes made" });
+  expect(d.sent).toHaveLength(3);
+  for (const { subject } of d.sent) {
+    expect(subject).not.toMatch(CONTROL);
+    expect(subject).toContain("Fix Bcc: evil@example.com the thing x");
+    expect(subject.length).toBeLessThanOrEqual(200);
+  }
+});
+
 test("a failing send is tried 3 times, then logged failed", async () => {
   const send = vi.fn(async () => {
     throw new Error("smtp down");

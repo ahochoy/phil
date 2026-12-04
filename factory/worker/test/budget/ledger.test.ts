@@ -4,7 +4,7 @@ import { afterEach, beforeAll, expect, test, vi } from "vitest";
 import type { Ledger } from "../../src/budget/ledger";
 import { DEFAULT_BUDGET, putBudgetSettings, type BudgetSettings } from "../../src/db/budget";
 import { recordModelCall } from "../../src/db/repo";
-import { d1Sql } from "../../src/db/sql";
+import { type SqlDb, d1Sql } from "../../src/db/sql";
 import type { NotifyEvent } from "../../src/notify/notifier";
 
 const db = d1Sql(env.DB);
@@ -408,6 +408,72 @@ test("a project whose release throws stays waiting and is retried on the next al
   await l.alarm();
   expect(l.released).toEqual(["p1", "p3", "p2"]);
   expect(await l.kv<string[]>("waiting")).toEqual([]);
+});
+
+// A D1 that fails while `down.failing` is set.
+function flakyDb(): { db: SqlDb; down: { failing: boolean } } {
+  const down = { failing: true };
+  const guard = () => {
+    if (down.failing) throw new Error("D1 unavailable");
+  };
+  return {
+    down,
+    db: {
+      ...db,
+      async all<T>(sql: string, params: unknown[]) {
+        guard();
+        return db.all<T>(sql, params);
+      },
+      async first<T>(sql: string, params: unknown[]) {
+        guard();
+        return db.first<T>(sql, params);
+      },
+      async run(sql: string, params: unknown[]) {
+        guard();
+        return db.run(sql, params);
+      },
+    },
+  };
+}
+
+test("reserve throws, and holds nothing, when D1 fails while the Ledger starts; the next call starts it", async () => {
+  const l = await ledger(WED);
+  const flaky = flakyDb();
+  await runInDurableObject(l.stub, (ledger: Ledger) => {
+    ledger.hooks.db = flaky.db;
+  });
+
+  // Called inside the object: a rejection over RPC is reported as unhandled.
+  const thrown = await runInDurableObject(l.stub, (ledger: Ledger) =>
+    ledger.reserve(0.1, { projectId: "p1" }).then(
+      () => null,
+      (err: unknown) => (err instanceof Error ? err.message : String(err)),
+    ),
+  );
+  expect(thrown).toBe("D1 unavailable");
+  expect(await l.kv("holds")).toBeUndefined();
+
+  flaky.down.failing = false;
+  expect(await l.stub.reserve(0.1, { projectId: "p1" })).toMatchObject({ ok: true });
+});
+
+test("the alarm re-arms after an internal error", async () => {
+  const l = await ledger(WED);
+  await l.stub.status();
+  const flaky = flakyDb();
+  await runInDurableObject(l.stub, (ledger: Ledger) => {
+    ledger.hooks.db = flaky.db;
+  });
+
+  await l.alarm();
+
+  // It failed (nothing recomputed), and the next one is armed.
+  expect(await l.kv<number>("recomputedAt")).toBe(WED);
+  expect(await l.alarmAt()).toBe(WED + 15 * MIN);
+  flaky.down.failing = false;
+  l.clock.t += 15 * MIN;
+  await l.alarm();
+  expect(await l.kv<number>("recomputedAt")).toBe(l.clock.t);
 });
 
 test("canStart refuses an estimate that would take spend plus holds past a limit, without holding", async () => {

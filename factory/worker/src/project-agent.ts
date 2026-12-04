@@ -90,6 +90,8 @@ const BUILD_ENDED: ReadonlySet<Item["state"]> = new Set(["pr_open", "failed", "s
 const ERROR_CHARS = 500;
 // Storage keys of items whose triage pass the factory budget refused: `budgetWait:<itemId>`.
 const BUDGET_WAIT = "budgetWait:";
+// The most keys one storage.delete call takes.
+const STORAGE_BATCH = 128;
 
 /** The ticket adapter for a project's source. Linear fetches (or reuses) the app-actor token. */
 export async function adapterFor(env: Env, project: Project): Promise<TicketAdapter> {
@@ -249,7 +251,8 @@ export class ProjectAgent extends DurableObject<Env> {
       await setItem(db, item.id, { pendingSince: now });
     }
     await this.scheduleNext(projectId);
-    await this.ctx.storage.delete(keys);
+    // storage.delete takes at most 128 keys at a time.
+    for (let i = 0; i < keys.length; i += STORAGE_BATCH) await this.ctx.storage.delete(keys.slice(i, i + STORAGE_BATCH));
   }
 
   /** Fills the build slot if it is free. */

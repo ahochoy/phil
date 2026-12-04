@@ -263,10 +263,13 @@ async function setup(kind: "github" | "linear" = "github") {
     // The spend of the factory's last ended runs, as the build estimate reads it (the shared test
     // database holds other tests' runs).
     endedRuns: undefined as number[] | undefined,
+    // Reading that spend fails (D1 unavailable).
+    endedRunsFail: false,
   };
   const agentDb: SqlDb = {
     ...db,
     async all<T>(sql: string, params: unknown[]) {
+      if (faults.endedRunsFail && sql.startsWith("SELECT spent_usd FROM runs WHERE ended_at IS NOT NULL")) throw new Error("D1 unavailable");
       if (faults.endedRuns && sql.startsWith("SELECT spent_usd FROM runs WHERE ended_at IS NOT NULL")) {
         return faults.endedRuns.map((spent_usd) => ({ spent_usd })) as T[];
       }
@@ -1715,6 +1718,31 @@ describe("ProjectAgent: the factory budget", { timeout: 30_000 }, () => {
     expect(run.status).toBe("running");
   });
 
+  test("a build estimate that can't be read retries the pump later and starts nothing", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const item = await t.existing("ready");
+    await setItem(db, item.id, { buildQueuedAt: t.clock.t });
+    t.faults.endedRunsFail = true;
+
+    // A run gave up the slot: its pump reads the estimate. Called inside the agent, not over RPC (a
+    // rejection there is logged as uncaught); it must not throw.
+    const thrown = await runInDurableObject(t.stub, (agent: ProjectAgent) =>
+      agent.runFinished(pid).then(
+        () => null,
+        (err: unknown) => (err instanceof Error ? err.message : String(err)),
+      ),
+    );
+    expect(thrown).toBeNull();
+    expect(await t.runsOf(item.id)).toEqual([]);
+    expect(await t.alarmAt()).toBe(t.clock.t + MINUTE);
+
+    t.faults.endedRunsFail = false;
+    t.advance(MINUTE);
+    await t.alarm();
+    expect((await t.runsOf(item.id))[0]?.status).toBe("running");
+  });
+
   test("budgetReleased resumes factory_budget runs, pumps, and wakes budget-waiting items", async () => {
     const t = await setup();
     const pid = t.project.id;
@@ -1813,6 +1841,17 @@ describe("ProjectAgent: the factory budget", { timeout: 30_000 }, () => {
 
     expect(t.runs.of("resumeFromFactoryBudget").map((c) => c.runId)).toEqual([run.id]);
     expect((await getRun(db, run.id))?.status).toBe("running");
+  });
+
+  test("budgetReleased clears more budget waits than one storage delete takes", async () => {
+    const t = await setup();
+    await runInDurableObject(t.stub, async (_agent: ProjectAgent, state) => {
+      for (let i = 0; i < 130; i++) await state.storage.put(`budgetWait:gone-${i}`, t.clock.t);
+    });
+
+    await t.stub.budgetReleased(t.project.id);
+
+    expect(await runInDurableObject(t.stub, async (_a: ProjectAgent, state) => (await state.storage.list({ prefix: "budgetWait:" })).size)).toBe(0);
   });
 
   test("an item whose readiness check was refused after triage is checked again once released", async () => {

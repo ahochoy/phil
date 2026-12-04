@@ -167,7 +167,17 @@ test("averageBuildCostUsd is 1 with fewer than 3 ended runs, else the mean of th
   await run("r3", 6, 3);
   expect(await averageBuildCostUsd(db)).toBe(4);
 
+  // Runs that cost nothing (dropped before they started, replaced by a retry) don't count.
+  await run("dropped-1", 0, 4);
+  await run("dropped-2", 0, 5);
+  expect(await averageBuildCostUsd(db)).toBe(4);
+
   // Ten more recent runs push the first three out of the window.
   for (let i = 0; i < 10; i++) await run(`recent-${i}`, 10, 100 + i);
   expect(await averageBuildCostUsd(db)).toBe(10);
+
+  // Runs that ended at the same moment: the ones written last are the most recent.
+  await run("tied-old", 99, 500);
+  for (let i = 0; i < 10; i++) await run(`tied-${i}`, 20, 500);
+  expect(await averageBuildCostUsd(db)).toBe(20);
 });

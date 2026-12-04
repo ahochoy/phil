@@ -16,7 +16,8 @@ import {
 import { d1Sql } from "../../src/db/sql";
 import type { Env } from "../../src/env";
 import { type ChatDeps, type ChatInput, type ChatOutput, chatHistory, chatStateText, runChatTurn } from "../../src/graphs/chat";
-import type { JudgeDeps, Match } from "../../src/judge/judge";
+import { FactoryBudgetError } from "../../src/budget/hold";
+import type { JudgeDeps, Match, SettledGoal } from "../../src/judge/judge";
 import type { PlanningOptions, Ticket, TicketAdapter, TicketChanges } from "../../src/tickets/types";
 import { FAKE_USAGE, type Scripted, ScriptedChatModel } from "../support/fake-chat-model";
 import { WEEK_REFUSAL, fakeLedger } from "../support/fake-ledger";
@@ -132,6 +133,10 @@ const GOAL = {
 };
 const SETTLED: Scripted = { args: { settled: true, goal: GOAL } };
 const OPEN: Scripted = { args: { settled: false, goal: null } };
+
+// What the chat logged for Phil's developers as failed.
+const chatFailures = (chatId: string) =>
+  db.all("SELECT id FROM item_events WHERE item_id IS NULL AND kind = 'chat_failed' AND json_extract(detail_json, '$.chatId') = ?", [chatId]);
 
 function setup(opts: { converse?: Scripted[]; match?: Scripted[]; judge?: ChatDeps["judge"]; project?: Project } = {}) {
   const adapter = new FakeAdapter();
@@ -496,6 +501,46 @@ describe("chat graph", { timeout: 30_000 }, () => {
     // Once the limit is raised the chat answers again.
     t.ledger.refuse = null;
     expect((await t.turn(chat.id, { text: "Try again?" })).out).toEqual({ reply: "Which page?" });
+  });
+
+  test("a goal check the factory budget refuses keeps the reply, says why, and logs no failure", async () => {
+    const t = setup({
+      converse: [{ text: "Got it." }],
+      judge: {
+        async settleGoal(): Promise<SettledGoal> {
+          throw new FactoryBudgetError(WEEK_REFUSAL);
+        },
+      },
+    });
+    const chat = await createChat(db, project.id);
+
+    const { out } = await t.turn(chat.id, { text: "Free gift wrap at checkout." });
+
+    expect(out).toEqual({
+      reply: "Got it.",
+      error: "The factory's weekly budget ($5.00) is reached, so I can't answer until it resets on Monday or the limit is raised in Settings.",
+    });
+    expect(await chatFailures(chat.id)).toEqual([]);
+  });
+
+  test("a ticket match the factory budget refuses says why and logs no failure", async () => {
+    const t = setup({
+      converse: [{ text: "Got it." }, SETTLED],
+      judge: {
+        async matchTicket(): Promise<Match> {
+          throw new FactoryBudgetError(WEEK_REFUSAL);
+        },
+      },
+    });
+    const chat = await createChat(db, project.id);
+
+    const { out } = await t.turn(chat.id, { text: "Free gift wrap at checkout, no messages." });
+
+    expect(out.error).toBe(
+      "The factory's weekly budget ($5.00) is reached, so I can't answer until it resets on Monday or the limit is raised in Settings.",
+    );
+    expect(out.confirm).toBeUndefined();
+    expect(await chatFailures(chat.id)).toEqual([]);
   });
 
   test("an unavailable ledger answers with the try-again error", async () => {

@@ -176,10 +176,10 @@ export async function spendBreakdown(db: SqlDb, sinceMs: number): Promise<SpendB
 }
 
 // The estimate a build start reserves: what the factory's last 10 ended runs cost on average, or $1 until
-// there are 3 to go on.
+// there are 3 to go on. Runs that cost nothing (dropped before they started, replaced) don't count.
 export async function averageBuildCostUsd(db: SqlDb): Promise<number> {
   const rows = await db.all<{ spent_usd: number }>(
-    "SELECT spent_usd FROM runs WHERE ended_at IS NOT NULL ORDER BY ended_at DESC LIMIT 10",
+    "SELECT spent_usd FROM runs WHERE ended_at IS NOT NULL AND spent_usd > 0 ORDER BY ended_at DESC, rowid DESC LIMIT 10",
     [],
   );
   if (rows.length < 3) return 1;

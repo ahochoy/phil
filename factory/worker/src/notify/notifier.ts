@@ -46,6 +46,16 @@ export function notificationKey(e: NotifyEvent): string {
   }
 }
 
+const SUBJECT_CHARS = 200;
+
+// A subject is one line: a ticket's title is untrusted, and a line break in it could add headers. Runs
+// of whitespace and control characters (line and paragraph separators included) become one space, and
+// the subject is cut short.
+function subjectLine(subject: string): string {
+  const line = subject.replace(/[\s\p{Cc}\p{Zl}\p{Zp}]+/gu, " ").trim();
+  return line.length > SUBJECT_CHARS ? `${line.slice(0, SUBJECT_CHARS - 1)}…` : line;
+}
+
 function compose(e: NotifyEvent, baseUrl: string): { subject: string; text: string } {
   const settings = `${baseUrl}/settings/budget`;
   switch (e.kind) {
@@ -101,7 +111,9 @@ export async function notify(d: NotifierDeps, e: NotifyEvent): Promise<"sent" | 
     const { notifications } = await getFactorySettings(d.db, d.defaultEmail);
     const to = notifications.email;
     if (!notifications.enabled || !notifications.events[e.kind as NotifyEventKind] || !to) return "skipped";
-    const { subject, text } = compose(e, d.baseUrl);
+    const composed = compose(e, d.baseUrl);
+    const subject = subjectLine(composed.subject);
+    const text = composed.text;
     const id = await claimNotification(d.db, { key: notificationKey(e), kind: e.kind, subject, now: d.now() });
     if (id === null) return "duplicate";
     const result = await sendWithRetry(d, { to, subject, text });

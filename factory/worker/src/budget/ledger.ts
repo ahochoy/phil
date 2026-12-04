@@ -24,7 +24,7 @@
 //   recomputedAt  when spend was last recomputed from model_calls
 import { DurableObject } from "cloudflare:workers";
 import { DEFAULT_BUDGET, type BudgetSettings, getFactorySettings, spendSince } from "../db/budget";
-import { d1Sql } from "../db/sql";
+import { type SqlDb, d1Sql } from "../db/sql";
 import type { Env } from "../env";
 import { type NotifyEvent, notificationKey, notifierFor, notify } from "../notify/notifier";
 import { MODEL_CALL_HOLD_MS } from "../run/run-agent";
@@ -40,6 +40,8 @@ export type LedgerHooks = {
   now?(): number;
   notify?(e: NotifyEvent): Promise<unknown>;
   release?(projectId: string): Promise<void>;
+  // Replaces the D1 wrapper, so tests can make it fail.
+  db?: SqlDb;
 };
 
 type Limit = "week" | "month";
@@ -100,6 +102,10 @@ export class Ledger extends DurableObject<Env> {
 
   private now(): number {
     return (this.hooks.now ?? Date.now)();
+  }
+
+  private get db(): SqlDb {
+    return this.hooks.db ?? d1Sql(this.env.DB);
   }
 
   // ---------- RPCs ----------
@@ -182,7 +188,7 @@ export class Ledger extends DurableObject<Env> {
    */
   async settingsChanged(): Promise<void> {
     await this.ensure();
-    this.budget = sane((await getFactorySettings(d1Sql(this.env.DB), this.env.NOTIFY_DEFAULT_EMAIL)).budget);
+    this.budget = sane((await getFactorySettings(this.db, this.env.NOTIFY_DEFAULT_EMAIL)).budget);
     await this.current();
     this.checkAlerts();
     if ((this.kv.get<string[]>("waiting") ?? []).length > 0 && !this.reachedAt(this.now())) await this.ctx.storage.setAlarm(this.now());
@@ -195,7 +201,7 @@ export class Ledger extends DurableObject<Env> {
   override async alarm(): Promise<void> {
     try {
       await this.ensure();
-      this.budget = sane((await getFactorySettings(d1Sql(this.env.DB), this.env.NOTIFY_DEFAULT_EMAIL)).budget);
+      this.budget = sane((await getFactorySettings(this.db, this.env.NOTIFY_DEFAULT_EMAIL)).budget);
       this.rollPeriods(this.now());
       await this.recompute();
       this.kv.put("holds", this.liveHolds(this.now()));
@@ -222,7 +228,7 @@ export class Ledger extends DurableObject<Env> {
   }
 
   private async start(): Promise<void> {
-    this.budget = sane((await getFactorySettings(d1Sql(this.env.DB), this.env.NOTIFY_DEFAULT_EMAIL)).budget);
+    this.budget = sane((await getFactorySettings(this.db, this.env.NOTIFY_DEFAULT_EMAIL)).budget);
     if (!this.kv.get<Periods>("periods")) {
       const now = this.now();
       const tz = this.budget.timezone;
@@ -285,7 +291,7 @@ export class Ledger extends DurableObject<Env> {
     const during: Spent = { week: 0, month: 0 };
     this.duringRecompute.add(during);
     try {
-      const db = d1Sql(this.env.DB);
+      const db = this.db;
       const [week, month] = await Promise.all([spendSince(db, periods.week.start), spendSince(db, periods.month.start)]);
       // A period that moved meanwhile keeps what its own reset wrote.
       const latest = this.periods();
