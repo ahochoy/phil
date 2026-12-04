@@ -1,5 +1,6 @@
 // Repository over the app tables in migrations/0002_app.sql. Written against SqlDb, not D1Database.
 // Timestamps are integer milliseconds; IDs come from crypto.randomUUID().
+import type { TicketSyncSettings } from "../ticket-sync/mapping";
 import type { SqlDb } from "./sql";
 
 export type SourceKind = "linear" | "github";
@@ -44,6 +45,8 @@ export type ProjectSettings = {
   buildBudgetUsd?: number;
   // The package registries a build's sandbox may reach, besides GitHub and the model endpoints.
   registries?: Registry[];
+  // How Phil moves the ticket as work progresses. Unset means the defaults (defaultTicketSync).
+  ticketSync?: TicketSyncSettings;
 };
 
 export type ActionMode = "cautious" | "trusted";

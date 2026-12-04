@@ -4,10 +4,12 @@ import {
   BadSignatureError,
   ChangeRefusedError,
   changeLabels,
+  httpStatusRetryable,
   listLimit,
   MissingDeliveryError,
   refuseLocally,
   refusePhilLabel,
+  TicketApiError,
   UnsupportedError,
   type Ticket,
   type TicketAdapter,
@@ -15,6 +17,7 @@ import {
   type TicketComment,
   type TicketEvent,
   type TicketFilters,
+  type TicketStatus,
 } from "./types";
 
 export { BadSignatureError, MissingDeliveryError };
@@ -223,9 +226,10 @@ export function sanitizeSearchText(text: string): string {
 }
 
 /** The GitHub App is not installed on the repo (the installation lookup returned 404). */
-export class NotInstalledError extends Error {
+export class NotInstalledError extends TicketApiError {
   constructor(repo: string) {
-    super(`The Phil GitHub app isn't installed on ${repo}`);
+    // Not retryable: nothing changes until someone installs the app.
+    super(`The Phil GitHub app isn't installed on ${repo}`, 404, false);
     this.name = "NotInstalledError";
   }
 }
@@ -258,7 +262,11 @@ export function githubRepoApi(
   }
 
   async function expectOk(response: Response, what: string): Promise<Response> {
-    if (!response.ok) throw new Error(`GitHub ${what} failed: ${response.status}`);
+    if (!response.ok) {
+      // A 403 is a rate limit (worth retrying) only when GitHub says so; otherwise it is a refusal.
+      const limited = response.status === 403 && (response.headers.get("retry-after") !== null || response.headers.get("x-ratelimit-remaining") === "0");
+      throw new TicketApiError(`GitHub ${what} failed: ${response.status}`, response.status, limited || httpStatusRetryable(response.status));
+    }
     return response;
   }
 
@@ -289,6 +297,11 @@ export function githubRepoApi(
 export function installationToken(env: Env, repo: string, fetchImpl: typeof fetch = fetch): Promise<string> {
   return githubRepoApi(env, repo, fetchImpl).installationToken();
 }
+
+const OPEN: TicketStatus = { id: "open", name: "Open", type: "unstarted" };
+const CLOSED: TicketStatus = { id: "closed", name: "Closed", type: "completed" };
+
+const syncMarker = (key: string) => `<!-- phil-sync:${key} -->`;
 
 export function githubAdapter(env: Env, repo: string, fetchImpl: typeof fetch = fetch): TicketAdapter {
   const { api, expectOk } = githubRepoApi(env, repo, fetchImpl);
@@ -414,12 +427,39 @@ export function githubAdapter(env: Env, repo: string, fetchImpl: typeof fetch = 
       return toTicket(issue);
     },
 
-    async postComment(id, body) {
+    async postComment(id, body, opts) {
       const externalId = issueNumber(id);
+      const text = opts?.key !== undefined ? `${body}\n\n${syncMarker(opts.key)}` : body;
       const created = (await (
-        await expectOk(await api(`/repos/${repo}/issues/${externalId}/comments`, { method: "POST", body: { body } }), "post comment")
+        await expectOk(await api(`/repos/${repo}/issues/${externalId}/comments`, { method: "POST", body: { body: text } }), "post comment")
       ).json()) as { id: number };
       return { id: String(created.id) };
+    },
+
+    async listStatuses() {
+      return [{ ...OPEN }, { ...CLOSED }];
+    },
+
+    async getStatus(id) {
+      const externalId = issueNumber(id);
+      const issue = (await (await expectOk(await api(`/repos/${repo}/issues/${externalId}`), "get status")).json()) as GhIssueFull;
+      return { ...(issue.state === "closed" ? CLOSED : OPEN) };
+    },
+
+    async setStatus(id, statusId) {
+      const externalId = issueNumber(id);
+      if (statusId !== OPEN.id && statusId !== CLOSED.id) throw new ChangeRefusedError("GitHub tickets are either open or closed.");
+      const body = statusId === CLOSED.id ? { state: "closed", state_reason: "completed" } : { state: "open" };
+      await expectOk(await api(`/repos/${repo}/issues/${externalId}`, { method: "PATCH", body }), "set status");
+    },
+
+    async hasComment(id, key, since) {
+      const externalId = issueNumber(id);
+      const params = new URLSearchParams({ since: new Date(since).toISOString(), per_page: "100" });
+      const comments = (await (await expectOk(await api(`/repos/${repo}/issues/${externalId}/comments?${params}`), "find comment")).json()) as Array<{ id: number; body?: string }>;
+      const marker = syncMarker(key);
+      const found = comments.find((c) => c.body?.includes(marker));
+      return found ? { id: String(found.id) } : null;
     },
 
     async addLabel(id, label) {

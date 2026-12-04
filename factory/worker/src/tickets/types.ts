@@ -91,13 +91,29 @@ export type TicketEvent = {
   label?: string;
 };
 
+// Linear's workflow-state types, which GitHub's two states map onto. Linear's "duplicate" counts as canceled.
+export type StatusType = "triage" | "backlog" | "unstarted" | "started" | "completed" | "canceled";
+export type TicketStatus = { id: string; name: string; type: StatusType };
+
 export interface TicketAdapter {
   getTicket(externalId: string): Promise<Ticket>;
   /** Open tickets matching the text; closed ones too with `includeClosed`. */
   searchTickets(text: string, opts: { limit: number; includeClosed?: boolean }): Promise<Ticket[]>;
   recentOpenTickets(limit: number): Promise<Ticket[]>;
   createTicket(input: { title: string; body: string; labels: string[] }): Promise<Ticket>;
-  postComment(externalId: string, body: string): Promise<{ id: string }>;
+  /**
+   * With a `key`, the comment can be found again by hasComment (Linear: a UUID derived from the key is
+   * the comment's id; GitHub: a hidden marker in the body), so a retried delivery can tell it already posted.
+   */
+  postComment(externalId: string, body: string, opts?: { key?: string }): Promise<{ id: string }>;
+  /** The statuses a ticket can be in: Linear's team states by position; GitHub's open and closed. */
+  listStatuses(): Promise<TicketStatus[]>;
+  /** The ticket's current status. A missing or out-of-scope ticket is a TicketApiError with status 404. */
+  getStatus(externalId: string): Promise<TicketStatus>;
+  /** Moves the ticket to a status listStatuses names; throws ChangeRefusedError for any other id. */
+  setStatus(externalId: string, statusId: string): Promise<void>;
+  /** The comment posted with this key, if one exists (GitHub looks only at comments updated since `since`, epoch ms). */
+  hasComment(externalId: string, key: string, since: number): Promise<{ id: string } | null>;
   addLabel(externalId: string, label: string): Promise<void>;
   removeLabel(externalId: string, label: string): Promise<void>;
   /** A ticket by the key people use (Linear `HHA-12`; GitHub `#12`, `12` or `owner/repo#12` for this repo). Null when missing or out of scope. */
@@ -139,6 +155,36 @@ export class ChangeRefusedError extends Error {
     super(message);
     this.name = "ChangeRefusedError";
   }
+}
+
+/**
+ * Thrown by the adapters' HTTP helpers when a ticket system answers with an error. `status` is the HTTP
+ * status (null for a GraphQL error on an HTTP 200); `retryable` says whether trying again can help.
+ */
+export class TicketApiError extends Error {
+  readonly status: number | null;
+  readonly retryable: boolean;
+  constructor(message: string, status: number | null, retryable: boolean) {
+    super(message);
+    this.name = "TicketApiError";
+    this.status = status;
+    this.retryable = retryable;
+  }
+}
+
+/** HTTP 408, 429 and 5xx are worth retrying; any other status is not. */
+export function httpStatusRetryable(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+/**
+ * Whether a failed ticket-system call is worth another try: a TicketApiError says so itself; a refused
+ * or unsupported change never is; anything else (a fetch rejection, a network error) is.
+ */
+export function isRetryable(err: unknown): boolean {
+  if (err instanceof TicketApiError) return err.retryable;
+  if (err instanceof ChangeRefusedError || err instanceof UnsupportedError) return false;
+  return true;
 }
 
 /** Labels a change names, trimmed and without repeats (case-insensitive). */

@@ -181,6 +181,21 @@ describe("projects", () => {
     expect(tooBig.status).toBe(400);
   });
 
+  test("PATCH project accepts settings.ticketSync and rejects an unknown failure status", async () => {
+    const project = await seedProject();
+    const ticketSync = { building: "s-prog", prOpened: null, prMerged: "s-done", onFailure: { status: "previous", label: false, comment: true } };
+    const ok = await api(`/api/projects/${project.id}`, { method: "PATCH", json: { settings: { ticketSync } } });
+    expect(ok.status).toBe(200);
+    expect((await getProject(db, project.id))?.settings).toEqual({ ticketSync });
+    const bad = await api(`/api/projects/${project.id}`, {
+      method: "PATCH",
+      json: { settings: { ticketSync: { ...ticketSync, onFailure: { status: "revert", label: true, comment: true } } } },
+    });
+    expect(bad.status).toBe(400);
+    const empty = await api(`/api/projects/${project.id}`, { method: "PATCH", json: { settings: { ticketSync: { ...ticketSync, building: "" } } } });
+    expect(empty.status).toBe(400);
+  });
+
   test("PATCH other fields go through updateProject, not the agent", async () => {
     const project = await seedProject();
     const res = await api(`/api/projects/${project.id}`, { method: "PATCH", json: { name: "Renamed", contextMd: "Use pnpm." } });

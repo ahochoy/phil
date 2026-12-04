@@ -1,4 +1,16 @@
-import type { PlanningOptions, Ticket, TicketAdapter, TicketChanges, TicketFilters } from "../../src/tickets/types";
+import { ChangeRefusedError, TicketApiError, type PlanningOptions, type Ticket, type TicketAdapter, type TicketChanges, type TicketFilters, type TicketStatus } from "../../src/tickets/types";
+
+export const LINEAR_STATUSES: TicketStatus[] = [
+  { id: "s-backlog", name: "Backlog", type: "backlog" },
+  { id: "s-todo", name: "Todo", type: "unstarted" },
+  { id: "s-prog", name: "In Progress", type: "started" },
+  { id: "s-rev", name: "In Review", type: "started" },
+  { id: "s-done", name: "Done", type: "completed" },
+  { id: "s-cancel", name: "Canceled", type: "canceled" },
+];
+
+// The adapter methods whose next call can be made to fail with failNext.
+export type FakeMethod = "listStatuses" | "getStatus" | "setStatus" | "postComment" | "hasComment" | "addLabel" | "removeLabel";
 
 export function linearTicket(n: number, overrides: Partial<Ticket> = {}): Ticket {
   return {
@@ -40,6 +52,26 @@ export class FakeTicketAdapter implements TicketAdapter {
   refuse: Error | null = null;
   // How many of the next updateTicket calls fail.
   failUpdates = 0;
+  // The workflow states listStatuses returns, and where each ticket sits (by status id; a ticket not
+  // listed is in the first state). setStatus moves it and records the call.
+  statuses: TicketStatus[] = structuredClone(LINEAR_STATUSES);
+  readonly statusOf = new Map<string, string>();
+  readonly statusSets: { externalId: string; statusId: string }[] = [];
+  // Every comment posted, in order; `key` is set when posted with one. `at` comes from `clock`.
+  readonly postedComments: { externalId: string; body: string; id: string; key?: string; at: number }[] = [];
+  readonly labelCalls: { externalId: string; label: string; op: "add" | "remove" }[] = [];
+  clock: () => number = () => Date.now();
+  private injected = new Map<FakeMethod, unknown[]>();
+  private nextCommentId = 1;
+
+  /** Makes the next `times` calls of `method` throw `error` (default a retryable TicketApiError, as a 503 would be). */
+  failNext(method: FakeMethod, error: unknown = new TicketApiError("ticket system is down", 503, true), times = 1): void {
+    this.injected.set(method, [...(this.injected.get(method) ?? []), ...Array<unknown>(times).fill(error)]);
+  }
+  private maybeFail(method: FakeMethod): void {
+    const queue = this.injected.get(method);
+    if (queue?.length) throw queue.shift();
+  }
 
   private byKey(key: string): Ticket | undefined {
     return this.tickets.find((t) => t.externalKey.toUpperCase() === key.trim().toUpperCase());
@@ -59,14 +91,46 @@ export class FakeTicketAdapter implements TicketAdapter {
   async createTicket(): Promise<Ticket> {
     throw new Error("not used");
   }
-  async postComment(_externalId: string, _body: string): Promise<{ id: string }> {
-    throw new Error("not used");
+  async postComment(externalId: string, body: string, opts?: { key?: string }): Promise<{ id: string }> {
+    this.maybeFail("postComment");
+    const id = `comment-${this.nextCommentId++}`;
+    this.postedComments.push({ externalId, body, id, ...(opts?.key !== undefined ? { key: opts.key } : {}), at: this.clock() });
+    return { id };
   }
-  async addLabel(): Promise<void> {
-    throw new Error("not used");
+  async listStatuses(): Promise<TicketStatus[]> {
+    this.maybeFail("listStatuses");
+    return structuredClone(this.statuses);
   }
-  async removeLabel(): Promise<void> {
-    throw new Error("not used");
+  async getStatus(externalId: string): Promise<TicketStatus> {
+    this.maybeFail("getStatus");
+    if (!this.tickets.some((t) => t.externalId === externalId)) throw new TicketApiError("ticket not found", 404, false);
+    const id = this.statusOf.get(externalId) ?? this.statuses[0].id;
+    const status = this.statuses.find((s) => s.id === id);
+    if (!status) throw new Error(`fake status ${id} is not in statuses`);
+    return structuredClone(status);
+  }
+  async setStatus(externalId: string, statusId: string): Promise<void> {
+    this.maybeFail("setStatus");
+    if (!this.statuses.some((s) => s.id === statusId)) throw new ChangeRefusedError("That status isn't one of this team's.");
+    this.statusSets.push({ externalId, statusId });
+    this.statusOf.set(externalId, statusId);
+  }
+  async hasComment(externalId: string, key: string, since: number): Promise<{ id: string } | null> {
+    this.maybeFail("hasComment");
+    const found = this.postedComments.find((c) => c.externalId === externalId && c.key === key && c.at >= since);
+    return found ? { id: found.id } : null;
+  }
+  async addLabel(externalId: string, label: string): Promise<void> {
+    this.maybeFail("addLabel");
+    this.labelCalls.push({ externalId, label, op: "add" });
+    const ticket = this.tickets.find((t) => t.externalId === externalId);
+    if (ticket && !ticket.labels.includes(label)) ticket.labels.push(label);
+  }
+  async removeLabel(externalId: string, label: string): Promise<void> {
+    this.maybeFail("removeLabel");
+    this.labelCalls.push({ externalId, label, op: "remove" });
+    const ticket = this.tickets.find((t) => t.externalId === externalId);
+    if (ticket) ticket.labels = ticket.labels.filter((l) => l !== label);
   }
   async findTicket(key: string): Promise<Ticket | null> {
     const found = this.byKey(key);

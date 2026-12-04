@@ -53,6 +53,13 @@ export const errorResponse = (status: number, error: string) => json(status, { e
 // ---------- validation ----------
 
 const Step = z.enum(["converse", "readiness", "triage", "classify_mention", "match_ticket", "plan", "build", "review", "review_strong"]);
+const StatusId = z.string().trim().min(1).max(200);
+const TicketSync = z.strictObject({
+  building: StatusId.nullable(),
+  prOpened: StatusId.nullable(),
+  prMerged: StatusId.nullable(),
+  onFailure: z.strictObject({ status: z.enum(["keep", "previous"]), label: z.boolean(), comment: z.boolean() }),
+});
 const Settings = z.strictObject({
   models: z.partialRecord(Step, z.string().trim().min(1).max(200)).optional(),
   trace: z.boolean().optional(),
@@ -60,6 +67,7 @@ const Settings = z.strictObject({
   actionMode: z.enum(["cautious", "trusted"]).optional(),
   buildBudgetUsd: z.number().positive().max(1000).optional(),
   registries: z.array(z.enum(["npm", "pypi", "crates", "go", "rubygems"])).max(5).optional(),
+  ticketSync: TicketSync.optional(),
 });
 const Markdown = z.string().max(MAX_MD_CHARS);
 const fields = {

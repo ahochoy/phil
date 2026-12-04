@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, test } from "vitest";
 import type { Env } from "../../src/env";
 import { clearInstallationTokenCache, githubAdapter, parseGithubWebhook } from "../../src/tickets/github";
-import { BadSignatureError, ChangeRefusedError, MissingDeliveryError, UnsupportedError } from "../../src/tickets/types";
+import { BadSignatureError, ChangeRefusedError, MissingDeliveryError, TicketApiError, UnsupportedError, isRetryable } from "../../src/tickets/types";
 import issueCommentMention from "../fixtures/github/issue_comment_mention.json";
 import issueCommentOnPr from "../fixtures/github/issue_comment_on_pr.json";
 import issueCommentOtherBot from "../fixtures/github/issue_comment_other_bot.json";
@@ -724,6 +724,109 @@ describe("githubAdapter", () => {
     const { pkcs8Pem } = await makeKey();
     const { impl } = makeFetch((c) => (c.url.pathname.endsWith("/comments") ? new Response("nope", { status: 403 }) : undefined));
     await expect(githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", impl).postComment("5", "x")).rejects.toThrow(/403/);
+  });
+});
+
+describe("githubAdapter statuses and sync comments", () => {
+  beforeEach(() => clearInstallationTokenCache());
+  const adapterWith = async (handler: (c: Call) => unknown | undefined) => {
+    const { pkcs8Pem } = await makeKey();
+    const fetched = makeFetch(handler);
+    return { ...fetched, adapter: githubAdapter(fakeEnv(pkcs8Pem), "acme/widgets", fetched.impl) };
+  };
+
+  test("listStatuses is open and closed; getStatus reads the issue's state", async () => {
+    const { adapter } = await adapterWith((c) => {
+      if (c.url.pathname === "/repos/acme/widgets/issues/5") return issueJson(5, { state: "closed" });
+      if (c.url.pathname === "/repos/acme/widgets/issues/6") return issueJson(6);
+      return undefined;
+    });
+    expect(await adapter.listStatuses()).toEqual([
+      { id: "open", name: "Open", type: "unstarted" },
+      { id: "closed", name: "Closed", type: "completed" },
+    ]);
+    expect(await adapter.getStatus("5")).toEqual({ id: "closed", name: "Closed", type: "completed" });
+    expect(await adapter.getStatus("6")).toEqual({ id: "open", name: "Open", type: "unstarted" });
+  });
+
+  test("getStatus on a missing issue is a 404 TicketApiError that is not retryable", async () => {
+    const { adapter } = await adapterWith((c) => (c.url.pathname === "/repos/acme/widgets/issues/5" ? new Response("{}", { status: 404 }) : undefined));
+    const error = await adapter.getStatus("5").catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(TicketApiError);
+    expect(error).toMatchObject({ status: 404, retryable: false });
+    expect((error as Error).message).toBe("GitHub get status failed: 404");
+  });
+
+  test("setStatus closed PATCHes state closed with state_reason completed", async () => {
+    const { adapter, calls } = await adapterWith((c) => (c.method === "PATCH" ? issueJson(5, { state: "closed" }) : undefined));
+    await adapter.setStatus("5", "closed");
+    const patch = apiCalls(calls).find((c) => c.method === "PATCH")!;
+    expect(patch.url.pathname).toBe("/repos/acme/widgets/issues/5");
+    expect(patch.body).toEqual({ state: "closed", state_reason: "completed" });
+  });
+
+  test("setStatus open PATCHes state open only, and any other id is refused without a call", async () => {
+    const { adapter, calls } = await adapterWith((c) => (c.method === "PATCH" ? issueJson(5) : undefined));
+    await adapter.setStatus("5", "open");
+    expect(apiCalls(calls).find((c) => c.method === "PATCH")!.body).toEqual({ state: "open" });
+    const before = calls.length;
+    await expect(adapter.setStatus("5", "In Progress")).rejects.toBeInstanceOf(ChangeRefusedError);
+    expect(calls).toHaveLength(before);
+  });
+
+  test("postComment with a key appends the hidden marker; hasComment finds it among comments since the time", async () => {
+    const since = Date.UTC(2026, 11, 4, 10, 0, 0);
+    const { adapter, calls } = await adapterWith((c) => {
+      if (c.method === "POST" && c.url.pathname === "/repos/acme/widgets/issues/5/comments") return { id: 777 };
+      if (c.method === "GET" && c.url.pathname === "/repos/acme/widgets/issues/5/comments") {
+        return [
+          { id: 1, body: "unrelated" },
+          { id: 2, body: "Started building.\n\n<!-- phil-sync:item-1:started -->" },
+        ];
+      }
+      return undefined;
+    });
+    expect(await adapter.postComment("5", "Started building.", { key: "item-1:started" })).toEqual({ id: "777" });
+    const post = apiCalls(calls).find((c) => c.method === "POST")!;
+    expect(post.body).toEqual({ body: "Started building.\n\n<!-- phil-sync:item-1:started -->" });
+
+    await adapter.postComment("5", "plain");
+    expect(apiCalls(calls).filter((c) => c.method === "POST").at(-1)!.body).toEqual({ body: "plain" });
+
+    expect(await adapter.hasComment("5", "item-1:started", since)).toEqual({ id: "2" });
+    const list = apiCalls(calls).find((c) => c.method === "GET" && c.url.pathname.endsWith("/comments"))!;
+    expect(list.url.searchParams.get("since")).toBe("2026-12-04T10:00:00.000Z");
+    expect(list.url.searchParams.get("per_page")).toBe("100");
+    expect(await adapter.hasComment("5", "item-1:merged", since)).toBeNull();
+    // A key that is a prefix of another is not a match.
+    expect(await adapter.hasComment("5", "item-1:start", since)).toBeNull();
+  });
+
+  test("an app that isn't installed is not retryable", async () => {
+    const { adapter } = await adapterWith((c) => (c.url.pathname.endsWith("/installation") ? new Response("{}", { status: 404 }) : undefined));
+    const error = await adapter.getStatus("5").catch((e: unknown) => e);
+    expect(error).toMatchObject({ name: "NotInstalledError", status: 404, retryable: false });
+    expect(isRetryable(error)).toBe(false);
+  });
+
+  test("403 with retry-after is retryable; 403 without rate-limit headers and 404 and 422 are not; 502 is", async () => {
+    const failWith = async (response: Response) => {
+      const { adapter } = await adapterWith((c) => (c.url.pathname.endsWith("/issues/5") ? response : undefined));
+      return adapter.getStatus("5").catch((e: unknown) => e);
+    };
+    const retryAfter = await failWith(new Response("slow down", { status: 403, headers: { "retry-after": "30" } }));
+    expect(retryAfter).toBeInstanceOf(TicketApiError);
+    expect(retryAfter).toMatchObject({ status: 403, retryable: true });
+    expect(isRetryable(await failWith(new Response("", { status: 403, headers: { "x-ratelimit-remaining": "0" } })))).toBe(true);
+    expect(isRetryable(await failWith(new Response("", { status: 403, headers: { "x-ratelimit-remaining": "42" } })))).toBe(false);
+    expect(isRetryable(await failWith(new Response("", { status: 403 })))).toBe(false);
+    expect(isRetryable(await failWith(new Response("", { status: 404 })))).toBe(false);
+    expect(isRetryable(await failWith(new Response("", { status: 422 })))).toBe(false);
+    expect(isRetryable(await failWith(new Response("", { status: 502 })))).toBe(true);
+    expect(isRetryable(await failWith(new Response("", { status: 429 })))).toBe(true);
+    expect(isRetryable(await failWith(new Response("", { status: 408 })))).toBe(true);
+    // The existing message is unchanged.
+    expect(((await failWith(new Response("", { status: 502 }))) as Error).message).toBe("GitHub get status failed: 502");
   });
 });
 

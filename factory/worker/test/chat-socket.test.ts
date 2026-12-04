@@ -80,6 +80,18 @@ class FakeAdapter implements TicketAdapter {
   async listPlanning(): Promise<PlanningOptions> {
     throw new Error("not used");
   }
+  async listStatuses(): Promise<never> {
+    throw new Error("not used");
+  }
+  async getStatus(): Promise<never> {
+    throw new Error("not used");
+  }
+  async setStatus(): Promise<never> {
+    throw new Error("not used");
+  }
+  async hasComment(): Promise<never> {
+    throw new Error("not used");
+  }
   async validateChanges(): Promise<void> {}
   readonly updates: { externalId: string; changes: TicketChanges }[] = [];
   async updateTicket(externalId: string, changes: TicketChanges): Promise<Ticket> {

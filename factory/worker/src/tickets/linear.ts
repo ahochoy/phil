@@ -3,17 +3,21 @@ import { isMention } from "./mention";
 import {
   BadSignatureError,
   ChangeRefusedError,
+  TicketApiError,
   changeLabels,
+  httpStatusRetryable,
   listLimit,
   refuseLocally,
   type PlanningOptions,
   type Priority,
+  type StatusType,
   type Ticket,
   type TicketAdapter,
   type TicketChanges,
   type TicketComment,
   type TicketEvent,
   type TicketFilters,
+  type TicketStatus,
 } from "./types";
 
 export { BadSignatureError };
@@ -401,6 +405,28 @@ function issueId(externalId: string): string {
   return externalId;
 }
 
+type GqlError = { message?: string; extensions?: { code?: string } };
+
+const rateLimited = (errors: GqlError[] | undefined) => errors?.some((e) => e.extensions?.code === "RATELIMITED") === true;
+
+// "duplicate" is a Linear state type the factory treats as canceled.
+const STATUS_TYPES = new Set<string>(["triage", "backlog", "unstarted", "started", "completed", "canceled"]);
+const statusType = (type: string): StatusType => (STATUS_TYPES.has(type) ? (type as StatusType) : "canceled");
+
+/**
+ * The id Linear gives a comment posted with this key: SHA-256 of `phil-sync:<key>`, its first 16 bytes
+ * shaped as a version 4 UUID. A retried post sends the same id, so Linear refuses a second copy, and
+ * hasComment can ask for the comment by that id.
+ */
+export async function commentIdFor(key: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`phil-sync:${key}`)));
+  const bytes = digest.slice(0, 16);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 export function linearAdapter(
   _env: Env,
   accessToken: string,
@@ -412,23 +438,45 @@ export function linearAdapter(
   if (projectId !== undefined && !UUID.test(projectId)) throw new Error("invalid project id");
 
   /** Every value travels as a GraphQL variable; query text is constant, so nothing can be injected into it. */
-  async function gqlResult<T>(query: string, variables: Record<string, unknown>, what: string): Promise<{ data?: T | null; errors?: Array<{ message?: string }> }> {
+  async function gqlResult<T>(query: string, variables: Record<string, unknown>, what: string): Promise<{ data?: T | null; errors?: GqlError[] }> {
     const response = await fetchImpl(`${API}/graphql`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${accessToken}` },
       body: JSON.stringify({ query, variables }),
     });
-    if (!response.ok) throw new Error(`Linear ${what} failed: ${response.status}`);
-    return (await response.json()) as { data?: T | null; errors?: Array<{ message?: string }> };
+    if (!response.ok) {
+      // Linear reports its rate limit as an HTTP 400 whose body carries the RATELIMITED code.
+      let limited = false;
+      if (response.status === 400) {
+        const body = (await response.json().catch(() => null)) as { errors?: GqlError[] } | null;
+        limited = rateLimited(body?.errors);
+      }
+      throw new TicketApiError(`Linear ${what} failed: ${response.status}`, response.status, limited || httpStatusRetryable(response.status));
+    }
+    return (await response.json()) as { data?: T | null; errors?: GqlError[] };
   }
 
   async function gql<T>(query: string, variables: Record<string, unknown>, what: string): Promise<T> {
     const result = await gqlResult<T>(query, variables, what);
-    if (result.errors?.length || !result.data) throw new Error(`Linear ${what} failed: graphql error`);
+    if (result.errors?.length || !result.data) throw new TicketApiError(`Linear ${what} failed: graphql error`, null, rateLimited(result.errors));
     return result.data;
   }
 
-  const inScope = (issue: GqlIssue) => issue.team?.id === teamId && (projectId === undefined || issue.project?.id === projectId);
+  const notFoundOnly = (errors: GqlError[] | undefined) => !errors?.length || errors.every((e) => /not found/i.test(e.message ?? ""));
+
+  const inScope = (issue: { team?: { id?: string } | null; project?: { id?: string } | null }) =>
+    issue.team?.id === teamId && (projectId === undefined || issue.project?.id === projectId);
+
+  type GqlState = { id: string; name: string; type: string };
+
+  async function listStatuses(): Promise<TicketStatus[]> {
+    const data = await gql<{ team: { states: { nodes: Array<GqlState & { position: number }> } } }>(
+      `query($teamId: String!) { team(id: $teamId) { states { nodes { id name type position } } } }`,
+      { teamId },
+      "list statuses",
+    );
+    return [...data.team.states.nodes].sort((a, b) => a.position - b.position).map((s) => ({ id: s.id, name: s.name, type: statusType(s.type) }));
+  }
 
   // The team and project, in any state: for a search that asks for closed tickets too.
   const anyStateFilter = () => ({
@@ -651,15 +699,63 @@ export function linearAdapter(
       return toTicket(data.issueCreate.issue);
     },
 
-    async postComment(id, body) {
+    async postComment(id, body, opts) {
       const externalId = issueId(id);
       await assertInScope(externalId);
+      const commentId = opts?.key !== undefined ? await commentIdFor(opts.key) : undefined;
       const data = await gql<{ commentCreate: { comment: { id: string } } }>(
         `mutation($input: CommentCreateInput!) { commentCreate(input: $input) { success comment { id } } }`,
-        { input: { issueId: externalId, body } },
+        { input: { issueId: externalId, body, ...(commentId !== undefined ? { id: commentId } : {}) } },
         "post comment",
       );
       return { id: data.commentCreate.comment.id };
+    },
+
+    listStatuses,
+
+    async getStatus(id) {
+      const externalId = issueId(id);
+      const result = await gqlResult<{ issue: { state: GqlState; team: { id: string }; project: { id: string } | null } | null }>(
+        `query($id: String!) { issue(id: $id) { state { id name type } team { id } project { id } } }`,
+        { id: externalId },
+        "get status",
+      );
+      const issue = result.data?.issue;
+      if (!issue) {
+        if (rateLimited(result.errors)) throw new TicketApiError("Linear get status failed: graphql error", null, true);
+        // Linear answers an unknown issue with an "Entity not found" error rather than a null issue.
+        if (notFoundOnly(result.errors)) throw new TicketApiError("Linear get status failed: not found", 404, false);
+        throw new TicketApiError("Linear get status failed: graphql error", null, false);
+      }
+      if (!inScope(issue)) throw new TicketApiError("Linear get status failed: out of scope", 404, false);
+      return { id: issue.state.id, name: issue.state.name, type: statusType(issue.state.type) };
+    },
+
+    async setStatus(id, statusId) {
+      const externalId = issueId(id);
+      if (!(await listStatuses()).some((s) => s.id === statusId)) throw new ChangeRefusedError("That status isn't one of this team's.");
+      await assertInScope(externalId);
+      const data = await gql<{ issueUpdate: { success: boolean } }>(
+        `mutation($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success } }`,
+        { id: externalId, input: { stateId: statusId } },
+        "set status",
+      );
+      if (!data.issueUpdate.success) throw new TicketApiError("Linear set status failed: not applied", null, false);
+    },
+
+    async hasComment(id, key) {
+      const externalId = issueId(id);
+      const commentId = await commentIdFor(key);
+      const result = await gqlResult<{ comment: { id: string; issue?: { id: string } | null } | null }>(
+        `query($id: String!) { comment(id: $id) { id issue { id } } }`,
+        { id: commentId },
+        "find comment",
+      );
+      const comment = result.data?.comment;
+      if (comment) return comment.issue?.id === externalId ? { id: comment.id } : null;
+      // Linear answers an unknown comment with an "Entity not found" error rather than a null comment.
+      if (!rateLimited(result.errors) && notFoundOnly(result.errors)) return null;
+      throw new TicketApiError("Linear find comment failed: graphql error", null, rateLimited(result.errors));
     },
 
     async addLabel(id, label) {

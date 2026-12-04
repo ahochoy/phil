@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test } from "vitest";
 import type { Env } from "../../src/env";
 import {
+  commentIdFor,
   clearLinearActorCache,
   clearLinearTokenCache,
   linearAccessToken,
@@ -9,7 +10,7 @@ import {
   linearIssueRef,
   parseLinearWebhook,
 } from "../../src/tickets/linear";
-import { BadSignatureError, ChangeRefusedError } from "../../src/tickets/types";
+import { BadSignatureError, ChangeRefusedError, TicketApiError, isRetryable } from "../../src/tickets/types";
 import commentByApp from "../fixtures/linear/comment_by_app.json";
 import commentMention from "../fixtures/linear/comment_mention.json";
 import commentMentionById from "../fixtures/linear/comment_mention_by_id.json";
@@ -953,6 +954,143 @@ describe("linearAdapter", () => {
     const gqlError = await adapterFor(graphql.impl).postComment(ISSUE, "x").catch((e: Error) => e);
     expect((gqlError as Error).message).toMatch(/graphql error/);
     expect((gqlError as Error).message).not.toContain("internal detail");
+  });
+});
+
+describe("linearAdapter statuses and sync comments", () => {
+  const adapterFor = (impl: typeof fetch) => linearAdapter(fakeEnv(), "lin_oauth_fake", { teamId: TEAM, projectId: PROJECT }, impl);
+  const STATES_QUERY_MARK = "states {";
+  const states = [
+    { id: "s-done", name: "Done", type: "completed", position: 2 },
+    { id: "s-dup", name: "Duplicate", type: "duplicate", position: 3 },
+    { id: "s-prog", name: "In Progress", type: "started", position: 1 },
+    { id: "s-back", name: "Backlog", type: "backlog", position: 0 },
+  ];
+  const STATES = { data: { team: { states: { nodes: states } } } };
+
+  test("listStatuses orders the team's states by position, and a duplicate state counts as canceled", async () => {
+    const { calls, impl } = makeFetch(() => STATES);
+    const result = await adapterFor(impl).listStatuses();
+    expect(result).toEqual([
+      { id: "s-back", name: "Backlog", type: "backlog" },
+      { id: "s-prog", name: "In Progress", type: "started" },
+      { id: "s-done", name: "Done", type: "completed" },
+      { id: "s-dup", name: "Duplicate", type: "canceled" },
+    ]);
+    const call = gqlCalls(calls)[0];
+    expect(call.json!.query).toContain("team(id: $teamId)");
+    expect(call.json!.variables).toEqual({ teamId: TEAM });
+  });
+
+  test("getStatus reads the issue's state; a missing or out-of-scope issue is a 404 TicketApiError that is not retryable", async () => {
+    const state = { id: "s-prog", name: "In Progress", type: "started" };
+    const found = makeFetch(() => ({ data: { issue: { state, team: { id: TEAM }, project: { id: PROJECT } } } }));
+    expect(await adapterFor(found.impl).getStatus(ISSUE)).toEqual(state);
+    expect(gqlCalls(found.calls)[0].json!.variables).toEqual({ id: ISSUE });
+
+    for (const response of [
+      { data: null, errors: [{ message: "Entity not found: Issue" }] },
+      { data: { issue: { state, team: { id: OTHER_TEAM }, project: { id: PROJECT } } } },
+      { data: { issue: { state, team: { id: TEAM }, project: { id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd" } } } },
+    ]) {
+      const { impl } = makeFetch(() => response);
+      const error = await adapterFor(impl).getStatus(ISSUE).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(TicketApiError);
+      expect(error).toMatchObject({ status: 404, retryable: false });
+    }
+  });
+
+  test("setStatus refuses a state that isn't the team's and sends issueUpdate with stateId otherwise", async () => {
+    const { calls, impl } = makeFetch((c) => {
+      if (c.json!.query.includes(STATES_QUERY_MARK)) return STATES;
+      if (c.json!.query.includes(SCOPE_QUERY_MARK)) return IN_SCOPE;
+      return { data: { issueUpdate: { success: true } } };
+    });
+    const adapter = adapterFor(impl);
+    await expect(adapter.setStatus(ISSUE, "someone-elses-state")).rejects.toBeInstanceOf(ChangeRefusedError);
+    expect(gqlCalls(calls).some((c) => c.json!.query.startsWith("mutation"))).toBe(false);
+
+    await adapter.setStatus(ISSUE, "s-prog");
+    const mutation = gqlCalls(calls).find((c) => c.json!.query.startsWith("mutation"))!;
+    expect(mutation.json!.query).toContain("issueUpdate");
+    expect(mutation.json!.variables).toEqual({ id: ISSUE, input: { stateId: "s-prog" } });
+  });
+
+  test("setStatus on an issue out of scope writes nothing", async () => {
+    const { calls, impl } = makeFetch((c) =>
+      c.json!.query.includes(STATES_QUERY_MARK) ? STATES : { data: { issue: { team: { id: OTHER_TEAM }, project: { id: PROJECT } } } },
+    );
+    await expect(adapterFor(impl).setStatus(ISSUE, "s-prog")).rejects.toThrow("issue out of scope");
+    expect(gqlCalls(calls).some((c) => c.json!.query.startsWith("mutation"))).toBe(false);
+  });
+
+  test("commentIdFor is a stable version 4 UUID that differs by key", async () => {
+    const a = await commentIdFor("item-1:started");
+    expect(a).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(await commentIdFor("item-1:started")).toBe(a);
+    expect(await commentIdFor("item-1:merged")).not.toBe(a);
+  });
+
+  test("postComment with a key sends a stable UUID-shaped id; hasComment finds it and returns null when Linear says not found", async () => {
+    const id = await commentIdFor("item-1:started");
+    const posted = makeFetch((c) =>
+      c.json!.query.includes(SCOPE_QUERY_MARK) ? IN_SCOPE : { data: { commentCreate: { success: true, comment: { id } } } },
+    );
+    expect(await adapterFor(posted.impl).postComment(ISSUE, "Started building.", { key: "item-1:started" })).toEqual({ id });
+    const mutation = gqlCalls(posted.calls).find((c) => c.json!.query.startsWith("mutation"))!;
+    expect(mutation.json!.variables).toEqual({ input: { issueId: ISSUE, body: "Started building.", id } });
+
+    const plain = makeFetch((c) => (c.json!.query.includes(SCOPE_QUERY_MARK) ? IN_SCOPE : { data: { commentCreate: { success: true, comment: { id: "c-2" } } } }));
+    await adapterFor(plain.impl).postComment(ISSUE, "no key");
+    expect(gqlCalls(plain.calls).find((c) => c.json!.query.startsWith("mutation"))!.json!.variables).toEqual({ input: { issueId: ISSUE, body: "no key" } });
+
+    const found = makeFetch(() => ({ data: { comment: { id, issue: { id: ISSUE } } } }));
+    expect(await adapterFor(found.impl).hasComment(ISSUE, "item-1:started", 0)).toEqual({ id });
+    expect(gqlCalls(found.calls)[0].json!.variables).toEqual({ id });
+
+    const missing = makeFetch(() => ({ data: null, errors: [{ message: "Entity not found: Comment" }] }));
+    expect(await adapterFor(missing.impl).hasComment(ISSUE, "item-1:started", 0)).toBeNull();
+
+    const elsewhere = makeFetch(() => ({ data: { comment: { id, issue: { id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee" } } } }));
+    expect(await adapterFor(elsewhere.impl).hasComment(ISSUE, "item-1:started", 0)).toBeNull();
+
+    const broken = makeFetch(() => ({ errors: [{ message: "Internal error" }] }));
+    await expect(adapterFor(broken.impl).hasComment(ISSUE, "item-1:started", 0)).rejects.toThrow("graphql error");
+  });
+
+  test("a 429 or RATELIMITED GraphQL error is retryable; another GraphQL error is not", async () => {
+    const tooMany = makeFetch(() => new Response("{}", { status: 429 }));
+    const e429 = await adapterFor(tooMany.impl).listStatuses().catch((e: unknown) => e);
+    expect(e429).toBeInstanceOf(TicketApiError);
+    expect((e429 as Error).message).toBe("Linear list statuses failed: 429");
+    expect(isRetryable(e429)).toBe(true);
+
+    // Linear reports its rate limit as HTTP 400 with an error code, or as a 200 with errors.
+    const limited400 = makeFetch(() => new Response(JSON.stringify({ errors: [{ message: "Rate limit exceeded", extensions: { code: "RATELIMITED" } }] }), { status: 400 }));
+    expect(isRetryable(await adapterFor(limited400.impl).listStatuses().catch((e: unknown) => e))).toBe(true);
+    const limited200 = makeFetch(() => ({ errors: [{ message: "Rate limit exceeded", extensions: { code: "RATELIMITED" } }] }));
+    const e200 = await adapterFor(limited200.impl).listStatuses().catch((e: unknown) => e);
+    expect(e200).toBeInstanceOf(TicketApiError);
+    expect((e200 as Error).message).toBe("Linear list statuses failed: graphql error");
+    expect(isRetryable(e200)).toBe(true);
+
+    const other = makeFetch(() => ({ errors: [{ message: "Argument invalid", extensions: { code: "INVALID_INPUT" } }] }));
+    const eOther = await adapterFor(other.impl).listStatuses().catch((e: unknown) => e);
+    expect(eOther).toBeInstanceOf(TicketApiError);
+    expect(isRetryable(eOther)).toBe(false);
+
+    const bad400 = makeFetch(() => new Response("{}", { status: 400 }));
+    expect(isRetryable(await adapterFor(bad400.impl).listStatuses().catch((e: unknown) => e))).toBe(false);
+    const down = makeFetch(() => new Response("", { status: 503 }));
+    expect(isRetryable(await adapterFor(down.impl).listStatuses().catch((e: unknown) => e))).toBe(true);
+  });
+});
+
+describe("isRetryable", () => {
+  test("a network error is retryable; a refused or unsupported change is not", () => {
+    expect(isRetryable(new TypeError("fetch failed"))).toBe(true);
+    expect(isRetryable(new ChangeRefusedError("no"))).toBe(false);
+    expect(isRetryable(new TicketApiError("x", 408, true))).toBe(true);
   });
 });
 
