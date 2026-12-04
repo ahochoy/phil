@@ -899,7 +899,7 @@ export class ProjectAgent extends DurableObject<Env> {
       // Refused by the factory budget: not an error, so no backoff and no park. The item waits, not
       // pending, until the Ledger releases the project (budgetReleased wakes the items listed under
       // budgetWait:). An unreachable Ledger is an ordinary error below. A pass refused again after a
-      // release doesn't record budget_wait a second time in a row.
+      // release doesn't record the same budget_wait a second time in a row.
       if (err instanceof FactoryBudgetError) {
         await builds.recordBudgetWait(db, id, err.refusal);
         await this.ctx.storage.put(`${BUDGET_WAIT}${id}`, this.now());

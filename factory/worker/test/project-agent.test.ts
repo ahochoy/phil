@@ -1742,6 +1742,39 @@ describe("ProjectAgent: the factory budget", { timeout: 30_000 }, () => {
     expect(await budgetWaitKey(t, w.id)).toBeUndefined();
   });
 
+  test("a refusal with a new limit or reset records budget_wait again; one differing only in spend doesn't", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const item = await t.existing("ready");
+    const waits = async () => (await listEvents(db, item.id)).filter((e) => e.kind === "budget_wait");
+    t.ledger.refuse = WEEK_REFUSAL;
+    await t.stub.requestBuild(pid, item.id);
+    expect(await waits()).toHaveLength(1);
+
+    // The limit is raised to $8; the estimate still doesn't fit.
+    t.ledger.refuse = { ...WEEK_REFUSAL, limitUsd: 8, spentUsd: 6 };
+    await t.stub.budgetReleased(pid);
+    expect((await waits()).at(-1)?.detail).toEqual({
+      ...WEEK_REFUSAL,
+      limitUsd: 8,
+      spentUsd: 6,
+      text: "Waiting for budget: this week's $8.00 limit is nearly used (resets Monday).",
+    });
+    expect(await waits()).toHaveLength(2);
+
+    // More spent, same limit and reset: nothing new.
+    t.ledger.refuse = { ...WEEK_REFUSAL, limitUsd: 8, spentUsd: 7 };
+    await t.stub.budgetReleased(pid);
+    expect(await waits()).toHaveLength(2);
+
+    // The week reset, and now the month limit blocks.
+    const month = { limit: "month" as const, spentUsd: 24.5, limitUsd: 25, resetsAt: Date.UTC(2027, 0, 1), timezone: "UTC" };
+    t.ledger.refuse = month;
+    await t.stub.budgetReleased(pid);
+    expect(await waits()).toHaveLength(3);
+    expect((await waits()).at(-1)?.detail).toMatchObject({ limit: "month", limitUsd: 25 });
+  });
+
   test("a pass refused again after a release records budget_wait once", async () => {
     const t = await setup();
     const w = await t.existing("checking");
@@ -1772,11 +1805,14 @@ describe("ProjectAgent: the factory budget", { timeout: 30_000 }, () => {
     await runInDurableObject(t.stub, (_agent: ProjectAgent, state) => state.storage.put(`budgetWait:${w.id}`, t.clock.t));
 
     t.runs.faults.resumeFromFactoryBudget = 1;
-    const thrown = await t.stub.budgetReleased(pid).then(
-      () => null,
-      (err: unknown) => err,
+    // Called inside the agent, not over RPC: workerd logs an RPC method's rejection as uncaught.
+    const thrown = await runInDurableObject(t.stub, (agent: ProjectAgent) =>
+      agent.budgetReleased(pid).then(
+        () => null,
+        (err: unknown) => (err instanceof Error ? err.message : String(err)),
+      ),
     );
-    expect(thrown).toBeInstanceOf(Error);
+    expect(thrown).toBe("Network connection lost.");
     // The rest went ahead: the slot was filled and the waiting item woken.
     expect((await t.runsOf(b.id))[0]?.status).toBe("running");
     expect((await t.item(w.externalId))?.pendingSince).toBe(t.clock.t);

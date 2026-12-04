@@ -171,15 +171,21 @@ async function budgetRoom(d: BuildDeps, projectId: string, itemId: string): Prom
 
 /**
  * Records that the item waits for the factory budget (the web shows its latest `budget_wait`). Not
- * again while that is already the item's latest event: the Ledger's release may pump, or wake, a
- * project the budget still can't fit every 15 minutes, and that mustn't fill the feed.
+ * again while the item's latest event is already a `budget_wait` saying the same thing (same limit,
+ * amount and reset, which is all its text is built from): the Ledger's release may pump, or wake, a
+ * project the budget still can't fit every 15 minutes, and that mustn't fill the feed. Spend isn't
+ * compared, or every release after any spend would add one. A raised limit, or another limit blocking
+ * after a reset, is recorded, so the reason shown stays true.
  */
 export async function recordBudgetWait(db: SqlDb, itemId: string, refusal: Refusal): Promise<void> {
-  const latest = await db.first<{ kind: string }>(
-    "SELECT kind FROM item_events WHERE item_id = ? ORDER BY at DESC, rowid DESC LIMIT 1",
+  const latest = await db.first<{ kind: string; detail_json: string }>(
+    "SELECT kind, detail_json FROM item_events WHERE item_id = ? ORDER BY at DESC, rowid DESC LIMIT 1",
     [itemId],
   );
-  if (latest?.kind === "budget_wait") return;
+  if (latest?.kind === "budget_wait") {
+    const shown = JSON.parse(latest.detail_json) as Partial<Refusal>;
+    if (shown.limit === refusal.limit && shown.limitUsd === refusal.limitUsd && shown.resetsAt === refusal.resetsAt) return;
+  }
   await appendEvent(db, itemId, "budget_wait", { ...refusal, text: refusalText(refusal, "waiting") });
 }
 
