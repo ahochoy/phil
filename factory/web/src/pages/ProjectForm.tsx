@@ -176,7 +176,12 @@ export function ProjectForm() {
 
   const changeSync = (change: (s: TicketSyncSettings) => TicketSyncSettings) =>
     setSync((s) => (s ? { settings: change(s.settings), dirty: true } : s));
-  const statusOptions = [{ value: "", label: "No status change" }, ...statuses.map((s) => ({ value: s.id, label: s.name }))];
+  // A saved status the ticket system no longer has is shown as such, so the select never claims "No status change".
+  const statusOptions = (current: string | null) => [
+    { value: "", label: "No status change" },
+    ...statuses.map((s) => ({ value: s.id, label: s.name })),
+    ...(current && !statuses.some((s) => s.id === current) ? [{ value: current, label: "Unknown status (deleted)" }] : []),
+  ];
   const syncControls: { key: "building" | "prOpened" | "prMerged"; label: string }[] = [
     { key: "building", label: "Phil starts building" },
     { key: "prOpened", label: "PR opened" },
@@ -298,7 +303,7 @@ export function ProjectForm() {
           </Input>
         </Input.Wrapper>
         {id && (
-          <Fieldset legend={`Ticket sync — ${values.name} (${values.sourceKind === "linear" ? "Linear" : "GitHub"}: ${values.sourceRef})`}>
+          <Fieldset legend={`Ticket sync — ${existing?.name ?? ""} (${existing?.sourceKind === "github" ? `GitHub: ${existing.repo}` : "Linear"})`}>
             <Stack gap="xs">
               {syncError && (
                 <Alert color="yellow" role="alert">
@@ -309,7 +314,7 @@ export function ProjectForm() {
                 <NativeSelect
                   key={key}
                   label={label}
-                  data={statusOptions}
+                  data={statusOptions(sync?.settings[key] ?? null)}
                   disabled={syncDisabled}
                   value={sync?.settings[key] ?? ""}
                   onChange={(e) => {

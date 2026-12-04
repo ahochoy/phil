@@ -31,7 +31,9 @@ describe("ProjectForm", () => {
     renderRoute(<ProjectForm />, "/projects/:id/edit", "/projects/p1/edit");
     const user = userEvent.setup();
     expect(await screen.findByDisplayValue("Acme app")).toBeInTheDocument();
-    expect(await screen.findByText(`Ticket sync — Acme app (Linear: ${project.sourceRef})`)).toBeInTheDocument();
+    expect(await screen.findByText("Ticket sync — Acme app (Linear)")).toBeInTheDocument();
+    await user.type(screen.getByLabelText("Name"), "!");
+    expect(screen.getByText("Ticket sync — Acme app (Linear)")).toBeInTheDocument();
     await waitFor(() => expect(screen.getByLabelText("Phil starts building")).toHaveValue("s-prog"));
     expect(screen.getByLabelText("PR opened")).toHaveValue("s-rev");
     expect(screen.getByLabelText("PR merged")).toHaveValue("s-done");
@@ -85,6 +87,27 @@ describe("ProjectForm", () => {
     await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PATCH")).toBe(true));
     const patch = fetchMock.mock.calls.find(([, init]) => init?.method === "PATCH")!;
     expect(JSON.parse(String(patch[1]?.body)).settings.ticketSync).toEqual(saved);
+  });
+
+  it("a saved status that no longer exists shows as Unknown status (deleted) and can be replaced", async () => {
+    const saved = { ...defaults, building: "s-gone" };
+    const existing = { ...project, settings: { ...project.settings, ticketSync: saved } };
+    const fetchMock = stubFetch({
+      "GET /api/projects": { body: { projects: [existing] } },
+      ...ticketSyncStub({ saved: true, settings: saved }),
+      "PATCH /api/projects/p1": { body: { project: existing } },
+    });
+    renderRoute(<ProjectForm />, "/projects/:id/edit", "/projects/p1/edit");
+    const user = userEvent.setup();
+    await waitFor(() => expect(screen.getByLabelText("Phil starts building")).toHaveValue("s-gone"));
+    expect(screen.getByRole("option", { name: "Unknown status (deleted)" })).toBeInTheDocument();
+    expect(screen.getByLabelText("PR opened").querySelector('option[value="s-gone"]')).toBeNull();
+
+    await user.selectOptions(screen.getByLabelText("Phil starts building"), "In Progress");
+    await user.click(screen.getByRole("button", { name: "Save project" }));
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PATCH")).toBe(true));
+    const patch = fetchMock.mock.calls.find(([, init]) => init?.method === "PATCH")!;
+    expect(JSON.parse(String(patch[1]?.body)).settings.ticketSync.building).toBe("s-prog");
   });
 
   it("a failure loading statuses shows an alert and still saves the rest of the form", async () => {
