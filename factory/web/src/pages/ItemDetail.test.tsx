@@ -15,8 +15,16 @@ function useClock() {
 }
 
 function detail(over: Record<string, unknown> = {}) {
-  return { item: item({ state: "building" }), events: [], modelCalls: [], run: run(), feed: [], runs: [], ...over };
+  return { item: item({ state: "building" }), events: [], modelCalls: [], run: run(), feed: [], runs: [], sync: { state: "in_sync", failed: [] }, ...over };
 }
+
+const STATUSES = {
+  statuses: [
+    { id: "s-backlog", name: "Backlog", type: "backlog" },
+    { id: "s-canceled", name: "Canceled", type: "canceled" },
+  ],
+  defaultStatusId: "s-backlog",
+};
 
 /** Answers each call in turn, then repeats the last. */
 function sequence(...stubs: Stub[]) {
@@ -153,8 +161,8 @@ describe("ItemDetail", () => {
     expect(screen.getByText("Draft")).toBeInTheDocument();
     await act(() => vi.advanceTimersByTimeAsync(10_000));
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    // Nothing to steer once it is finished.
-    expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument();
+    // Nothing to nudge once it is finished; an open PR can still be stopped.
+    expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
     expect(screen.queryByRole("textbox", { name: "Nudge" })).not.toBeInTheDocument();
   });
 
@@ -236,6 +244,7 @@ describe("ItemDetail", () => {
     const paused = "Paused: this week's budget ($5.00) is reached. It resets Monday 00:00, or raise the limit in Settings.";
     const fetchMock = stubFetch({
       "GET /api/items/i1": { body: detail({ run: run({ status: "needs_you", question: paused, questionKind: "factory_budget" }) }) },
+      "GET /api/items/i1/ticket-statuses": { body: STATUSES },
       "POST /api/items/i1/stop": { body: { ok: true } },
     });
     renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
@@ -252,8 +261,77 @@ describe("ItemDetail", () => {
 
     // One Stop, and it works.
     await user.click(screen.getByRole("button", { name: "Stop" }));
+    await user.type(await screen.findByRole("textbox", { name: /Reason/ }), "Not now");
+    await user.click(screen.getByRole("button", { name: "Stop work" }));
     await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(true));
     expect(String(fetchMock.mock.calls.find(([, init]) => init?.method === "POST")![0])).toBe("/api/items/i1/stop");
+  });
+
+  it("Stop opens the dialog with the status before Phil started selected, and stopping refreshes the item", async () => {
+    const user = userEvent.setup();
+    const fetchMock = stubFetch({
+      "GET /api/items/i1": sequence({ body: detail() }, { body: detail({ item: item({ state: "stopped" }), run: run({ status: "stopped", endedAt: START + 60_000 }) }) }),
+      "GET /api/items/i1/ticket-statuses": { body: STATUSES },
+      "POST /api/items/i1/stop": { body: { ok: true } },
+    });
+    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+
+    await user.click(await screen.findByRole("button", { name: "Stop" }));
+    expect(await screen.findByText("Stop work on ENG-1")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("combobox", { name: /Ticket status/ })).toHaveValue("Backlog"));
+    await user.type(screen.getByRole("textbox", { name: /Reason/ }), "Wrong approach");
+    await user.click(screen.getByRole("button", { name: "Stop work" }));
+
+    await waitFor(() => expect(screen.queryByText("Stop work on ENG-1")).not.toBeInTheDocument());
+    const post = fetchMock.mock.calls.find(([, init]) => init?.method === "POST")!;
+    expect(JSON.parse(String(post[1]?.body))).toEqual({ reason: "Wrong approach", statusId: "s-backlog", keepInQueue: false });
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument());
+    expect(screen.getAllByText("stopped").length).toBeGreaterThan(0);
+  });
+
+  it.each(["triaging", "checking", "waiting", "ready", "pr_open"] as const)("a %s item offers Stop", async (state) => {
+    stubFetch({ "GET /api/items/i1": { body: detail({ item: item({ state }), run: state === "pr_open" ? run({ status: "pr_open" }) : null }) } });
+    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    expect(await screen.findByRole("button", { name: "Stop" })).toBeInTheDocument();
+  });
+
+  it("a merged item shows its state and no Stop or Retry", async () => {
+    stubFetch({ "GET /api/items/i1": { body: detail({ item: item({ state: "merged" }), run: run({ status: "pr_open", endedAt: START + 60_000 }) }) } });
+    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    expect(await screen.findByText("merged")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+  });
+
+  it("pr_closed attention says the PR was closed without merging", async () => {
+    stubFetch({ "GET /api/items/i1": { body: detail({ item: item({ state: "pr_open", needsAttention: "pr_closed" }), run: run({ status: "pr_open" }) }) } });
+    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    expect(await screen.findByRole("alert")).toHaveTextContent("PR closed without merging. Retry or stop.");
+  });
+
+  it("a failed sync shows the badge, the errors and Retry sync, which posts the sync verb", async () => {
+    const user = userEvent.setup();
+    const failedSync = { state: "failed", failed: [{ id: "u1", kind: "pr_opened", lastError: "Linear said no", createdAt: START }] };
+    const fetchMock = stubFetch({
+      "GET /api/items/i1": sequence({ body: detail({ sync: failedSync }) }, { body: detail() }),
+      "POST /api/items/i1/sync": { body: { ok: true } },
+    });
+    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+
+    expect(await screen.findByText("Ticket sync failed")).toBeInTheDocument();
+    expect(screen.getByText(/Linear said no/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Retry sync" }));
+
+    await waitFor(() => expect(screen.queryByText("Ticket sync failed")).not.toBeInTheDocument());
+    expect(screen.queryByRole("button", { name: "Retry sync" })).not.toBeInTheDocument();
+    expect(String(fetchMock.mock.calls.find(([, init]) => init?.method === "POST")![0])).toBe("/api/items/i1/sync");
+  });
+
+  it("a retrying sync shows a yellow badge and no Retry sync", async () => {
+    stubFetch({ "GET /api/items/i1": { body: detail({ sync: { state: "retrying", failed: [] } }) } });
+    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    expect(await screen.findByText("Ticket sync retrying")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry sync" })).not.toBeInTheDocument();
   });
 
   it("a budget_wait item shows the waiting reason on the item, only while it is the latest event and the item hasn't started", async () => {

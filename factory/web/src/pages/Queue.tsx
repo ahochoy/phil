@@ -85,6 +85,16 @@ export function Queue({ projectId }: { projectId: string }) {
                         needs attention
                       </Badge>
                     )}
+                    {item.syncState === "failed" && (
+                      <Badge color="red" variant="filled">
+                        Ticket sync failed
+                      </Badge>
+                    )}
+                    {item.syncState === "retrying" && (
+                      <Badge color="yellow" variant="filled">
+                        Ticket sync retrying
+                      </Badge>
+                    )}
                     {item.run?.needsYou && (
                       <Badge color="yellow" variant="filled">
                         Needs you

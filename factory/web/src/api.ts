@@ -39,9 +39,13 @@ export type Project = {
 };
 export type ProjectInput = Omit<Project, "id" | "sourceParentRef"> & { sourceParentRef?: string | null };
 
-export type ItemState = "triaging" | "checking" | "waiting" | "ready" | "dropped" | "building" | "pr_open" | "failed" | "stopped";
+export type ItemState = "triaging" | "checking" | "waiting" | "ready" | "dropped" | "building" | "pr_open" | "failed" | "stopped" | "merged";
+/** The states Phil is working an item in: they can be stopped (WORKING_STATES in the worker). */
+export const WORKING_STATES: ItemState[] = ["triaging", "checking", "waiting", "ready", "building", "pr_open"];
 /** Why an item is stuck with nothing scheduled (worker/src/db/repo.ts, NeedsAttention). */
-export type NeedsAttention = "check_failed" | "parked" | null;
+export type NeedsAttention = "check_failed" | "parked" | "pr_closed" | null;
+/** Whether an item's ticket updates are all delivered, still being retried, or given up on (worker/src/db/ticket-updates.ts). */
+export type SyncState = "in_sync" | "retrying" | "failed";
 export type Item = {
   id: string;
   projectId: string;
@@ -109,6 +113,7 @@ export type QueueItem = Item & {
   run: RunSummary | null;
   /** Why the factory budget holds the item (paused, or still waiting to start), from the worker; null otherwise. */
   budgetReason?: string | null;
+  syncState?: SyncState;
 };
 /** An earlier attempt, as the item detail lists it. */
 export type PastRun = Pick<Run, "id" | "attempt" | "status" | "outcome" | "spentUsd" | "startedAt" | "endedAt">;
@@ -120,9 +125,13 @@ export type ItemDetailResponse = {
   /** The latest run's lines: the latest 500, or the next 500 after `after`. */
   feed: RunEvent[];
   runs: PastRun[];
+  /** The item's ticket updates: `failed` are the ones given up on, with why. */
+  sync: { state: SyncState; failed: { id: string; kind: string; lastError: string | null; createdAt: number }[] };
 };
 /** The steering verbs: POST /api/items/:id/<verb>. A refusal is a 409 and an unreachable build a 502, both with a safe `error`. */
-export type BuildVerb = "start" | "stop" | "answer" | "nudge" | "retry" | "budget";
+export type BuildVerb = "start" | "stop" | "answer" | "nudge" | "retry" | "budget" | "sync";
+/** The Stop dialog's body: the reason becomes the ticket's comment; statusId is one of the ticket's statuses, or null for no change. */
+export type StopInput = { reason: string; statusId: string | null; keepInQueue: boolean };
 export type ItemEvent = { id: string; itemId: string | null; at: number; kind: string; detail: Record<string, unknown> };
 export type ModelCall = {
   id: string;
@@ -220,6 +229,12 @@ export const api = {
     request<ItemDetailResponse>("GET", `/api/items/${encodeURIComponent(id)}${after === undefined ? "" : `?after=${after}`}`),
   steer: async (id: string, verb: BuildVerb, body?: Record<string, unknown>) => {
     await request<{ ok: true }>("POST", `/api/items/${encodeURIComponent(id)}/${verb}`, body);
+  },
+  /** The ticket's own statuses and the one before Phil started, for the Stop dialog. A 502 carries why they couldn't be read. */
+  getTicketStatuses: (itemId: string) =>
+    request<{ statuses: TicketStatus[]; defaultStatusId: string | null }>("GET", `/api/items/${encodeURIComponent(itemId)}/ticket-statuses`),
+  stopWork: async (itemId: string, input: StopInput) => {
+    await request<{ ok: true }>("POST", `/api/items/${encodeURIComponent(itemId)}/stop`, input);
   },
   getBudgetSettings: async () => (await request<{ budget: BudgetSettings }>("GET", "/api/settings/budget")).budget,
   putBudgetSettings: async (budget: BudgetSettings) => (await request<{ budget: BudgetSettings }>("PUT", "/api/settings/budget", budget)).budget,

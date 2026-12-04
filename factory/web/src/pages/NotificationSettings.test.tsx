@@ -36,7 +36,7 @@ describe("NotificationSettings", () => {
 
     expect(await screen.findByLabelText("Email to")).toHaveValue("andrew@example.com");
     expect(screen.getByRole("checkbox", { name: "Email me" })).toBeChecked();
-    for (const name of ["Budget thresholds crossed", "Budget limit reached", "A build needs me", "A pull request was opened", "A build failed"]) {
+    for (const name of ["Budget thresholds crossed", "Budget limit reached", "A build needs me", "A pull request was opened", "A build failed", "Ticket sync failed"]) {
       expect(screen.getByRole("checkbox", { name })).toBeChecked();
     }
 

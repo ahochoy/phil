@@ -157,6 +157,29 @@ describe("Queue", () => {
     expect(within(row).getByText("ENG-9")).toBeInTheDocument();
   });
 
+  it("the queue shows Ticket sync failed and retrying badges, and merged items", async () => {
+    stubFetch({
+      "GET /api/projects/p1/items": {
+        body: {
+          items: [
+            { ...item({ id: "i1", title: "Failed sync", state: "pr_open" }), run: null, syncState: "failed" },
+            { ...item({ id: "i2", title: "Retrying sync", state: "building" }), run: null, syncState: "retrying" },
+            { ...item({ id: "i3", title: "Done", state: "merged" }), run: null, syncState: "in_sync" },
+          ],
+        },
+      },
+    });
+    renderRoute(<Queue projectId="p1" />, "/");
+
+    const failed = (await screen.findByText("Failed sync")).closest("tr")!;
+    expect(within(failed).getByText("Ticket sync failed")).toBeInTheDocument();
+    const retrying = screen.getByText("Retrying sync").closest("tr")!;
+    expect(within(retrying).getByText("Ticket sync retrying")).toBeInTheDocument();
+    const merged = screen.getByText("Done").closest("tr")!;
+    expect(within(merged).getByText("merged")).toBeInTheDocument();
+    expect(within(merged).queryByText(/Ticket sync/)).not.toBeInTheDocument();
+  });
+
   it("renders ticket text as text, never as HTML", async () => {
     stubFetch({
       "GET /api/projects/p1/items": { body: { items: [item({ title: "<img src=x onerror=alert(1)>" })] } },

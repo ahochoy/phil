@@ -12,7 +12,9 @@ import {
   type PastRun,
   type Run,
   type RunEvent,
+  WORKING_STATES,
 } from "../api";
+import { StopWorkDialog } from "../components/StopWorkDialog";
 import { TicketLink } from "../components/TicketLink";
 import { attentionReason, formatClock, formatCost, formatDuration, formatPath, formatTime, formatUsd, isActiveRun, isLiveRun, STUCK_AFTER_MS } from "../format";
 import { usePolling } from "../usePolling";
@@ -25,7 +27,7 @@ const MAX_FEED_LINES = 2_000;
 
 type Detail = Omit<ItemDetailResponse, "feed">;
 /** The places a steering call can fail, each showing its error beside its own controls. */
-type Area = "answer" | "budget" | "nudge" | "stop" | "control";
+type Area = "answer" | "budget" | "nudge" | "sync" | "control";
 
 function perStep(calls: ModelCall[]) {
   const steps = new Map<string, { step: string; calls: number; inputTokens: number; outputTokens: number; costUsd: number }>();
@@ -164,6 +166,7 @@ export function ItemDetail() {
   const [budget, setBudget] = useState("");
   const [nudge, setNudge] = useState("");
   const [retryNote, setRetryNote] = useState("");
+  const [stopOpen, setStopOpen] = useState(false);
 
   // What the feed holds, and for which run: a poll asks only for lines past the last one held.
   const [trimmed, setTrimmed] = useState(false);
@@ -280,7 +283,7 @@ export function ItemDetail() {
 
   if (error) return <Alert color="red">{error}</Alert>;
   if (!detail) return <Text c="dimmed">Loading…</Text>;
-  const { item, events, runs } = detail;
+  const { item, events, runs, sync } = detail;
 
   const active = run !== null && isActiveRun(run.status);
   // Held while the project is paused: not going, but not ended either, so it can still be stopped or steered.
@@ -299,8 +302,10 @@ export function ItemDetail() {
   const canRetry = run !== null && (item.state === "failed" || item.state === "stopped" || prOpen || (run.status === "needs_you" && run.questionKind === "budget"));
   // A run that never started has no agent to take a nudge yet.
   const nudgeable = live && run.startedAt !== null;
+  // Any item Phil is working on can be stopped, whether or not a build is running.
+  const canStop = WORKING_STATES.includes(item.state);
   const stopButton = (
-    <Button color="red" variant="light" loading={busy === "stop"} onClick={() => void steer("stop", "stop")}>
+    <Button color="red" variant="light" onClick={() => setStopOpen(true)}>
       Stop
     </Button>
   );
@@ -320,11 +325,40 @@ export function ItemDetail() {
             needs attention
           </Badge>
         )}
+        {sync.state === "failed" && (
+          <Badge color="red" variant="filled">
+            Ticket sync failed
+          </Badge>
+        )}
+        {sync.state === "retrying" && (
+          <Badge color="yellow" variant="filled">
+            Ticket sync retrying
+          </Badge>
+        )}
       </Group>
       {item.needsAttention && (
         <Alert color="red" role="alert">
           {attentionReason(item.needsAttention)}
         </Alert>
+      )}
+      {sync.state === "failed" && (
+        <Stack gap="xs">
+          <List size="sm" listStyleType="none" withPadding={false} spacing={2} aria-label="Failed ticket updates">
+            {sync.failed.map((update) => (
+              <List.Item key={update.id}>{`${update.kind.replaceAll("_", " ")}: ${update.lastError ?? "no error recorded"}`}</List.Item>
+            ))}
+          </List>
+          <Group>
+            <Button variant="light" loading={busy === "sync"} onClick={() => void steer("sync", "sync")}>
+              Retry sync
+            </Button>
+          </Group>
+          {errors.sync && (
+            <Text c="red" size="sm" role="alert">
+              {errors.sync}
+            </Text>
+          )}
+        </Stack>
       )}
 
       <StagePills item={item} run={run} />
@@ -351,11 +385,6 @@ export function ItemDetail() {
               </Anchor>
               {stopButton}
             </Group>
-            {errors.stop && (
-              <Text c="red" size="sm" role="alert">
-                {errors.stop}
-              </Text>
-            )}
           </Stack>
         </Alert>
       )}
@@ -398,11 +427,6 @@ export function ItemDetail() {
                 {errors.answer}
               </Text>
             )}
-            {askingBudget && errors.stop && (
-              <Text c="red" size="sm" role="alert">
-                {errors.stop}
-              </Text>
-            )}
           </Stack>
         </Alert>
       )}
@@ -412,11 +436,6 @@ export function ItemDetail() {
             <Text>{`No activity for ${formatDuration(quietFor)}.`}</Text>
             {stopButton}
           </Group>
-          {errors.stop && (
-            <Text c="red" size="sm" role="alert">
-              {errors.stop}
-            </Text>
-          )}
         </Alert>
       )}
 
@@ -472,7 +491,7 @@ export function ItemDetail() {
         </Stack>
       )}
 
-      {(canStart || canRetry || (live && !bannerHasStop)) && (
+      {(canStart || canRetry || (canStop && !bannerHasStop)) && (
         <Stack gap="xs">
           <Group align="flex-end">
             {canStart && (
@@ -496,16 +515,25 @@ export function ItemDetail() {
                 )}
               </>
             )}
-            {live && !bannerHasStop && stopButton}
+            {canStop && !bannerHasStop && stopButton}
           </Group>
-          {(errors.control || (!bannerHasStop && errors.stop)) && (
+          {errors.control && (
             <Text c="red" size="sm" role="alert">
-              {errors.control ?? errors.stop}
+              {errors.control}
             </Text>
           )}
         </Stack>
       )}
-      {item.state === "ready" && item.buildQueuedAt !== null && !active && <Text c="dimmed">Queued to build.</Text>}
+      <StopWorkDialog
+        itemId={item.id}
+        itemKey={item.externalKey}
+        opened={stopOpen}
+        onClose={() => setStopOpen(false)}
+        onStopped={() => {
+          setStopOpen(false);
+          void load();
+        }}
+      />      {item.state === "ready" && item.buildQueuedAt !== null && !active && <Text c="dimmed">Queued to build.</Text>}
 
       {run && prHref && (
         <Group gap="xs">

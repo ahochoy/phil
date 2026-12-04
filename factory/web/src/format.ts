@@ -11,7 +11,8 @@ export function safeHref(url: string): string | null {
 }
 
 /** Why an item needs attention, and what to do about it. `@phil` is plain text here, not a mention. */
-export function attentionReason(attention: "check_failed" | "parked"): string {
+export function attentionReason(attention: "check_failed" | "parked" | "pr_closed"): string {
+  if (attention === "pr_closed") return "PR closed without merging. Retry or stop.";
   return attention === "parked"
     ? "Checking failed too many times in a row. Say @phil recheck on the ticket to try again."
     : "The last check failed. Say @phil recheck on the ticket to try again.";
