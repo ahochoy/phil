@@ -61,6 +61,7 @@ export function agreedGoalComment(goal: { title: string; body: string }, opts: {
  * check_failed) says how to try again; `@phil` sits in inline code, so it's no mention.
  */
 export function statusComment(item: Item, attention: NeedsAttention = null): string {
+  if (attention === "pr_closed") return "My pull request for this was closed without merging. To build it again, use Retry on the item's page in Phil.";
   if (attention !== null) return "I couldn't finish checking this. Say `@phil recheck` to try again.";
   switch (item.state) {
     case "triaging":
@@ -97,6 +98,8 @@ export function retryComment(item: Pick<Item, "state">): string {
       return "I've already opened a pull request for this. To build it again, close that pull request without merging, then use Retry on the item's page in Phil.";
     case "failed":
       return "My last build of this didn't finish. To build it again, use Retry on the item's page in Phil.";
+    case "merged":
+      return "My pull request for this was merged, so this ticket is done. For more changes, open a new ticket for Phil.";
     default:
       return "I stopped building this. To build it again, use Retry on the item's page in Phil.";
   }

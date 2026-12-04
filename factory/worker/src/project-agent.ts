@@ -31,6 +31,11 @@
 // (ticket-sync/delivery.ts), on a poke (deliverTicketUpdates) and first thing on every alarm, also while
 // the project is paused. The alarm is armed for the next update due.
 //
+// Phil's PRs: a merge or close comes from the GitHub webhook (handlePrEvent) or, in case one is missed, from
+// the safety check (ticket-sync/pr.ts), which asks GitHub every PR_CHECK_MS while the project has a PR not
+// yet recorded merged or closed (storage `prCheckAt`), also while paused. Both go through prClosed, which
+// records a PR once; what it queued is delivered at once.
+//
 // Chat: the web app opens a WebSocket here (fetch, then the hibernation API's webSocketMessage). Each
 // chat message runs the chat graph through the same serial chain; a filed chat hands its item to triage
 // through the same lifecycle (new item → `entered`, known item → `revived`) and pause handling, and so
@@ -58,6 +63,7 @@ import {
   itemAttention,
   listEvents,
   philCommentIds,
+  openPrRuns,
   recordDelivery,
   setItem,
   updateProject,
@@ -81,9 +87,10 @@ import { describeError } from "./model/client";
 import { type NotifyEvent, notifierFor, notify } from "./notify/notifier";
 import { type PrClient, githubPrClient } from "./run/github-pr";
 import { deliverDue } from "./ticket-sync/delivery";
+import { checkOpenPrs, prClosed } from "./ticket-sync/pr";
 import { githubAdapter } from "./tickets/github";
 import { linearAccessToken, linearAdapter } from "./tickets/linear";
-import type { Ticket, TicketAdapter, TicketEvent, TicketStatus } from "./tickets/types";
+import type { PrEvent, Ticket, TicketAdapter, TicketEvent, TicketStatus } from "./tickets/types";
 
 /** How long after the last waking event the alarm waits before running an item. */
 export const COALESCE_MS = 120_000;
@@ -93,12 +100,15 @@ const PUMP_RETRY_MAX_MS = 30 * 60_000;
 const PHIL_LABEL = "phil";
 const ACTIVE_STATES: ReadonlySet<Item["state"]> = new Set(["triaging", "checking", "waiting"]);
 // A build ran and ended: only Retry, on the item page, starts another (not a mention, nor a chat).
-const BUILD_ENDED: ReadonlySet<Item["state"]> = new Set(["pr_open", "failed", "stopped"]);
+const BUILD_ENDED: ReadonlySet<Item["state"]> = new Set(["pr_open", "failed", "stopped", "merged"]);
 const ERROR_CHARS = 500;
 // Storage keys of items whose triage pass the factory budget refused: `budgetWait:<itemId>`.
 const BUDGET_WAIT = "budgetWait:";
 // The most keys one storage.delete call takes.
 const STORAGE_BATCH = 128;
+// The PR safety check: when it runs next (storage key), and how often while a Phil PR is open.
+const PR_CHECK_AT = "prCheckAt";
+const PR_CHECK_MS = 15 * 60_000;
 
 /** The ticket adapter for a project's source. Linear fetches (or reuses) the app-actor token. */
 export async function adapterFor(env: Env, project: Project): Promise<TicketAdapter> {
@@ -125,7 +135,8 @@ export type AgentHooks = {
   db?: SqlDb;
   // Replaces the RunAgent stub for a run.
   runAgent?: (runId: string) => builds.RunAgentStub;
-  // Replaces the GitHub client a retry asks whether a closed pull request was merged.
+  // Replaces the GitHub client a retry asks whether a closed pull request was merged, and the PR safety
+  // check asks for each open PR's state.
   github?: PrClient;
   // Replaces the factory budget's Ledger for Phil's own model calls (triage, mentions, chat).
   ledger?: LedgerPort;
@@ -313,6 +324,58 @@ export class ProjectAgent extends DurableObject<Env> {
       await this.deliverUpdates(projectId);
       await this.scheduleNext(projectId);
     });
+  }
+
+  /**
+   * A PR of the project merged or closed (the GitHub webhook, routed by repo and PR number). A redelivery is
+   * dropped; the delivery is recorded per project, since a repo's PR event goes to every project building
+   * into that repo. What prClosed queued is delivered at once.
+   */
+  handlePrEvent(projectId: string, e: PrEvent): Promise<void> {
+    return this.serial(async () => {
+      const project = await getProject(this.db, projectId);
+      if (!project) return;
+      await this.ctx.storage.put("projectId", projectId);
+      if (!(await recordDelivery(this.db, "github", `${e.deliveryId}:${projectId}`))) return;
+      const result = await prClosed(this.db, project, { number: e.prNumber, url: e.prUrl, merged: e.merged }, this.now());
+      if (result === "recorded") await this.deliverUpdates(projectId);
+      await this.scheduleNext(projectId);
+    });
+  }
+
+  // The safety check, when it is due: GitHub is asked for each PR not yet recorded merged or closed, and the
+  // next check set PR_CHECK_MS on. Never throws; whatever failed is asked again at the next check.
+  private async checkPrsIfDue(projectId: string): Promise<void> {
+    const at = await this.ctx.storage.get<number>(PR_CHECK_AT);
+    const now = this.now();
+    if (at === undefined || at > now) return;
+    await this.ctx.storage.put(PR_CHECK_AT, now + PR_CHECK_MS);
+    try {
+      const project = await getProject(this.db, projectId);
+      if (!project) return;
+      if (!project.repo) {
+        console.warn("ticket_sync.pr_check_skipped", { projectId, reason: "the project has no GitHub repo" });
+        return;
+      }
+      await checkOpenPrs(this.db, project, this.hooks.github ?? githubPrClient(this.env), now);
+    } catch (err) {
+      console.error("ticket_sync.pr_check_failed", { projectId, error: errorMessage(err) });
+    }
+  }
+
+  // When the PR safety check runs next: kept while the project has a PR not yet recorded merged or closed
+  // (set PR_CHECK_MS from now if it wasn't), cleared once none is left.
+  private async prCheckAt(projectId: string): Promise<number | null> {
+    const storage = this.ctx.storage;
+    const at = await storage.get<number>(PR_CHECK_AT);
+    if ((await openPrRuns(this.db, projectId)).length === 0) {
+      if (at !== undefined) await storage.delete(PR_CHECK_AT);
+      return null;
+    }
+    if (at !== undefined) return at;
+    const next = this.now() + PR_CHECK_MS;
+    await storage.put(PR_CHECK_AT, next);
+    return next;
   }
 
   // Delivers the project's due ticket updates, paused or not (sync spends nothing on the model). Never
@@ -892,6 +955,9 @@ export class ProjectAgent extends DurableObject<Env> {
     // And the ticket updates still to deliver.
     const due = await this.nextDeliveryAt(projectId);
     if (due !== null && (next === undefined || due < next)) next = due;
+    // And the PR safety check.
+    const prCheck = await this.prCheckAt(projectId);
+    if (prCheck !== null && (next === undefined || prCheck < next)) next = prCheck;
     if (next === undefined) await this.ctx.storage.deleteAlarm();
     else await this.ctx.storage.setAlarm(next);
   }
@@ -963,7 +1029,9 @@ export class ProjectAgent extends DurableObject<Env> {
     const db = this.db;
     const projectId = await this.ctx.storage.get<string>("projectId");
     if (!projectId) return;
-    // Ticket updates first, paused or not.
+    // The PR safety check and the ticket updates first, paused or not (neither spends on the model): what the
+    // check records is delivered in the same pass.
+    await this.checkPrsIfDue(projectId);
     await this.deliverUpdates(projectId);
     const retryAt = await this.ctx.storage.get<number>("pumpRetryAt");
     if (retryAt !== undefined && retryAt <= this.now()) {
@@ -978,11 +1046,13 @@ export class ProjectAgent extends DurableObject<Env> {
     }
     const project = await getProject(db, projectId);
     // Paused: pending items keep their pending_since; unpausing reschedules. A pump retry stays armed
-    // (a paused project's pump still retries its stops), and so does the next ticket update.
+    // (a paused project's pump still retries its stops), and so do the next ticket update and PR check.
     if (!project || project.status === "paused") {
       let at = await this.ctx.storage.get<number>("pumpRetryAt");
       const delivery = project ? await this.nextDeliveryAt(projectId) : null;
       if (delivery !== null && (at === undefined || delivery < at)) at = delivery;
+      const prCheck = project ? await this.prCheckAt(projectId) : null;
+      if (prCheck !== null && (at === undefined || prCheck < at)) at = prCheck;
       if (at !== undefined) await this.ctx.storage.setAlarm(at);
       return;
     }

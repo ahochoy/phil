@@ -71,7 +71,7 @@ import { runToolLoop } from "../model/tool-loop";
 import type { Ticket, TicketAdapter } from "../tickets/types";
 
 // Items whose ticket a chat-agreed goal doesn't send back through triage (hand_off).
-const PAST_TRIAGE: ReadonlySet<Item["state"]> = new Set(["ready", "building", "pr_open", "failed", "stopped"]);
+const PAST_TRIAGE: ReadonlySet<Item["state"]> = new Set(["ready", "building", "pr_open", "failed", "stopped", "merged"]);
 
 export type ChatDeps = {
   env: Env;

@@ -400,11 +400,13 @@ export async function retryBuild(d: BuildDeps, projectId: string, itemId: string
   return ok();
 }
 
-// A pr_open item is retried only once its pull request was closed without merging.
+// A pr_open item is retried only once its pull request was closed without merging. A close already recorded
+// (webhook or safety check, ticket-sync/pr.ts) is taken as it is; otherwise GitHub is asked.
 async function refusePrRetry(d: BuildDeps, projectId: string, latest: Run | null): Promise<BuildResult | null> {
   const project = await getProject(d.db, projectId);
   if (!project) return refuse(404, "No such project");
   if (!latest || latest.prNumber === null) return refuse(409, "This item has no pull request");
+  if (latest.prState === "closed") return null;
   let pr: { state: "open" | "closed"; merged: boolean };
   try {
     pr = await d.github().getPullRequest(project.repo, latest.prNumber);

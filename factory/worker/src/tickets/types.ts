@@ -91,6 +91,10 @@ export type TicketEvent = {
   label?: string;
 };
 
+// A pull request Phil opened was merged or closed (GitHub's `pull_request` `closed`). `repo` is owner/repo,
+// lowercased; `branch` is the PR's head branch.
+export type PrEvent = { kind: "pr_closed"; deliveryId: string; repo: string; prNumber: number; prUrl: string; merged: boolean; branch: string };
+
 // Linear's workflow-state types, which GitHub's two states map onto. Linear's "duplicate" counts as canceled.
 export type StatusType = "triage" | "backlog" | "unstarted" | "started" | "completed" | "canceled";
 export type TicketStatus = { id: string; name: string; type: StatusType };

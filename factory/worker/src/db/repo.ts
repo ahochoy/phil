@@ -466,13 +466,16 @@ export async function appendEvent(
   kind: string,
   detail: object,
 ): Promise<void> {
-  await db.run("INSERT INTO item_events (id, item_id, at, kind, detail_json) VALUES (?, ?, ?, ?, ?)", [
-    crypto.randomUUID(),
-    itemId,
-    Date.now(),
-    kind,
-    JSON.stringify(detail),
-  ]);
+  const { sql, params } = eventStatement(itemId, kind, detail);
+  await db.run(sql, params);
+}
+
+// appendEvent as a statement, for a db.batch that records the event with other writes.
+export function eventStatement(itemId: string | null, kind: string, detail: object): { sql: string; params: unknown[] } {
+  return {
+    sql: "INSERT INTO item_events (id, item_id, at, kind, detail_json) VALUES (?, ?, ?, ?, ?)",
+    params: [crypto.randomUUID(), itemId, Date.now(), kind, JSON.stringify(detail)],
+  };
 }
 
 export async function listEvents(db: SqlDb, itemId: string): Promise<ItemEvent[]> {
@@ -496,20 +499,26 @@ export async function listEvents(db: SqlDb, itemId: string): Promise<ItemEvent[]
  * - "parked": triage failed too many times in a row (a provider outage, or posting kept failing);
  * - "check_failed": the last pass ended on an invalid judgement, which isn't retried automatically
  *   (to protect spend).
- * Either way a trusted `@phil recheck` runs it again. Null otherwise, and for ready or dropped items.
+ * Either way a trusted `@phil recheck` runs it again.
+ * - "pr_closed": a pr_open item's pull request was closed without merging; Retry (or nothing) is Andrew's
+ *   call.
+ * Null otherwise, and for ready or dropped items.
  */
-export type NeedsAttention = "check_failed" | "parked" | null;
+export type NeedsAttention = "check_failed" | "parked" | "pr_closed" | null;
 
 const ACTIVE: ReadonlySet<ItemState> = new Set(["triaging", "checking", "waiting"]);
 const PARK_KINDS = new Set(["triage_parked", "unparked"]);
 // How a pass ends or moves on; check_failed counts only while it is the latest of these.
 const PASS_KINDS = new Set(["check_failed", "triaged", "checked", "asked", "ready"]);
-const ATTENTION_KINDS = [...PARK_KINDS, ...PASS_KINDS];
+// A PR closed without merging counts until a Retry follows it.
+const PR_KINDS = new Set(["pr_closed", "retry_requested"]);
+const ATTENTION_KINDS = [...PARK_KINDS, ...PASS_KINDS, ...PR_KINDS];
 
 /** Needs attention, from the item and its event kinds oldest first. */
 export function attentionFrom(item: Pick<Item, "state" | "pendingSince">, kinds: string[]): NeedsAttention {
-  if (!ACTIVE.has(item.state)) return null;
   const latest = (among: Set<string>) => [...kinds].reverse().find((k) => among.has(k));
+  if (item.state === "pr_open") return latest(PR_KINDS) === "pr_closed" ? "pr_closed" : null;
+  if (!ACTIVE.has(item.state)) return null;
   if (latest(PARK_KINDS) === "triage_parked") return "parked";
   // Scheduled (a wake, a recheck, or a retry's backoff): it isn't stuck.
   if (item.pendingSince !== null) return null;

@@ -31,7 +31,7 @@ import { COALESCE_MS, type ProjectAgent, adapterFor } from "../src/project-agent
 import { SWEEP_COMMAND } from "../src/run/commands";
 import type { PrClient } from "../src/run/github-pr";
 import { RunAgent } from "../src/run/run-agent";
-import type { PlanningOptions, Ticket, TicketAdapter, TicketEvent } from "../src/tickets/types";
+import type { PlanningOptions, PrEvent, Ticket, TicketAdapter, TicketEvent } from "../src/tickets/types";
 import { FakeSandbox } from "./support/fake-sandbox";
 import { FakeTicketAdapter, linearTicket } from "./support/fake-ticket-adapter";
 import { FactoryBudgetError, FactoryBudgetUnavailableError } from "../src/budget/hold";
@@ -2128,6 +2128,146 @@ describe("ProjectAgent: ticket updates", { timeout: 30_000 }, () => {
     await building();
     expect(t.lists()).toBe(2);
     expect(t.tickets.statusSets).toHaveLength(3);
+  });
+
+  // The agent's GitHub: each PR number's state, and the numbers it was asked about. A lookup of a number
+  // not set throws.
+  async function prSetup() {
+    const t = await syncSetup();
+    const prs = new Map<number, { state: "open" | "closed"; merged: boolean }>();
+    const looked: number[] = [];
+    const github: PrClient = {
+      async branchExists() {
+        throw new Error("not used");
+      },
+      async openPullRequest() {
+        throw new Error("not used");
+      },
+      async getPullRequest(_repo, n) {
+        looked.push(n);
+        const pr = prs.get(n);
+        if (!pr) throw new Error(`GitHub pull request lookup failed: 404 (${n})`);
+        return { ...pr };
+      },
+      async defaultBranch() {
+        throw new Error("not used");
+      },
+    };
+    await runInDurableObject(t.stub, (agent: ProjectAgent) => {
+      agent.hooks = { ...agent.hooks, github };
+    });
+    // An item in `state` whose run opened PR `n`, open on GitHub.
+    const withPr = async (state: Item["state"], n: number) => {
+      const item = await t.syncItem();
+      await setItem(db, item.id, { state });
+      const run = await createRun(db, item, { attempt: 1, budgetUsd: 5, branch: `phil/${n}` });
+      const url = `https://github.com/acme/shop/pull/${n}`;
+      await updateRun(db, run.id, { status: "pr_open", prNumber: n, prUrl: url, prState: "open", branchPushed: true });
+      prs.set(n, { state: "open", merged: false });
+      return { item: (await getItem(db, item.id)) as Item, run: (await getRun(db, run.id)) as Run, url };
+    };
+    const bodies = (item: Item) => t.tickets.postedComments.filter((c) => c.externalId === item.externalId).map((c) => c.body);
+    const prEvent = (n: number, merged: boolean, deliveryId: string = crypto.randomUUID()): PrEvent => ({
+      kind: "pr_closed",
+      deliveryId,
+      repo: "acme/shop",
+      prNumber: n,
+      prUrl: `https://github.com/acme/shop/pull/${n}`,
+      merged,
+      branch: `phil/${n}`,
+    });
+    return { ...t, prs, looked, withPr, bodies, prEvent };
+  }
+
+  test("the safety check runs every 15 minutes while a Phil PR is open, covers stopped and dropped items, and stops when none is left", async () => {
+    // PR numbers are unique to this test's project: other tests share the database.
+    const t = await prSetup();
+    const pid = t.project.id;
+    const stopped = await t.withPr("stopped", 31);
+    const dropped = await t.withPr("dropped", 32);
+
+    // Any scheduling pass arms the check while a PR is open.
+    await t.stub.deliverTicketUpdates(pid);
+    expect(await t.alarmAt()).toBe(t.clock.t + 15 * MINUTE);
+
+    t.advance(15 * MINUTE);
+    expect(await t.alarm()).toBe(true);
+    expect(t.looked).toEqual([31, 32]);
+    expect(await t.alarmAt()).toBe(t.clock.t + 15 * MINUTE);
+
+    // The stopped item's PR merged with no webhook: the check records it, and the ticket hears it.
+    t.prs.set(31, { state: "closed", merged: true });
+    t.advance(15 * MINUTE);
+    await t.alarm();
+    expect(t.looked).toEqual([31, 32, 31, 32]);
+    expect(await getItem(db, stopped.item.id)).toMatchObject({ state: "stopped" });
+    expect(await getRun(db, stopped.run.id)).toMatchObject({ prState: "merged", prClosedAt: t.clock.t });
+    expect(t.bodies(stopped.item)).toEqual([`PR merged: ${stopped.url}`]);
+    expect(await t.alarmAt()).toBe(t.clock.t + 15 * MINUTE);
+
+    // The dropped item's PR closed: a comment only. No PR is left open, so the check stops.
+    t.prs.set(32, { state: "closed", merged: false });
+    t.advance(15 * MINUTE);
+    await t.alarm();
+    expect(t.looked).toEqual([31, 32, 31, 32, 32]);
+    expect(await getItem(db, dropped.item.id)).toMatchObject({ state: "dropped" });
+    expect(t.bodies(dropped.item)).toEqual([`PR closed without merging: ${dropped.url}.`]);
+    expect(await t.alarmAt()).toBeNull();
+  });
+
+  test("a PR webhook is recorded once and delivered at once; a redelivery changes nothing", async () => {
+    const t = await prSetup();
+    const pid = t.project.id;
+    const { item, url } = await t.withPr("pr_open", 41);
+    const e = t.prEvent(41, true);
+
+    await t.stub.handlePrEvent(pid, e);
+    expect(await getItem(db, item.id)).toMatchObject({ state: "merged" });
+    expect(t.bodies(item)).toEqual([`PR merged: ${url}`]);
+    expect(t.tickets.statusOf.get(item.externalId)).toBe("s-done");
+    // Nothing left open: no check is armed.
+    expect(await t.alarmAt()).toBeNull();
+
+    await t.stub.handlePrEvent(pid, e);
+    await t.stub.handlePrEvent(pid, t.prEvent(41, true));
+    expect(t.bodies(item)).toEqual([`PR merged: ${url}`]);
+    // The webhook asked GitHub nothing.
+    expect(t.looked).toEqual([]);
+  });
+
+  test("Retry clears pr_closed attention", async () => {
+    const t = await prSetup();
+    const pid = t.project.id;
+    const { item, url } = await t.withPr("pr_open", 51);
+
+    await t.stub.handlePrEvent(pid, t.prEvent(51, false));
+    const closed = (await getItem(db, item.id)) as Item;
+    expect(closed.state).toBe("pr_open");
+    expect(await itemAttention(db, closed)).toBe("pr_closed");
+    expect(t.bodies(item)).toEqual([`PR closed without merging: ${url}. Needs a decision in the factory.`]);
+    expect(t.tickets.tickets.find((x) => x.externalId === item.externalId)?.labels).toContain("phil-failed");
+
+    // The close is recorded, so Retry doesn't ask GitHub again (here GitHub can't even be reached).
+    t.prs.delete(51);
+    expect(await t.stub.retryBuild(pid, item.id, null)).toEqual({ ok: true });
+    expect(t.looked).toEqual([]);
+    const retried = (await getItem(db, item.id)) as Item;
+    expect(await itemAttention(db, retried)).toBeNull();
+    // Even once the new attempt's PR is open, the old close no longer counts.
+    await setItem(db, item.id, { state: "pr_open" });
+    expect(await itemAttention(db, (await getItem(db, item.id)) as Item)).toBeNull();
+  });
+
+  test("a mention on a merged item says the work is done and starts nothing", async () => {
+    const t = await setup();
+    const item = await t.existing("merged", { path: "full" });
+    t.script.intents.push("pick_up");
+
+    await t.send(t.mention(item.externalId, "@phil pick_up"));
+
+    expect(t.adapter.posted.map((p) => p.body)).toEqual([retryComment(item)]);
+    expect(retryComment(item)).not.toMatch(/Retry/);
+    expect(await t.item(item.externalId)).toMatchObject({ state: "merged", pendingSince: null });
   });
 });
 

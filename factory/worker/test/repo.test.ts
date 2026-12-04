@@ -7,6 +7,7 @@ import {
   activeRun,
   appendEvent,
   appendRunEvent,
+  attentionFrom,
   buildBudget,
   createChat,
   createProject,
@@ -297,6 +298,18 @@ test("registryHosts maps npm and pypi", () => {
   expect(registryHosts({ ...project, settings: {} })).toEqual([]);
   expect(buildBudget(project)).toBe(5);
   expect(buildBudget({ ...project, settings: { buildBudgetUsd: 12 } })).toBe(12);
+});
+
+test("a pr_open item needs attention (pr_closed) until a Retry follows the close", () => {
+  const prOpen = { state: "pr_open" as const, pendingSince: null };
+  expect(attentionFrom(prOpen, [])).toBeNull();
+  expect(attentionFrom(prOpen, ["pr_closed"])).toBe("pr_closed");
+  expect(attentionFrom(prOpen, ["pr_closed", "retry_requested"])).toBeNull();
+  // A later PR of the item closed again.
+  expect(attentionFrom(prOpen, ["pr_closed", "retry_requested", "pr_closed"])).toBe("pr_closed");
+  // Only while the item is pr_open: a retried item is ready, a merged one done.
+  expect(attentionFrom({ state: "ready", pendingSince: null }, ["pr_closed"])).toBeNull();
+  expect(attentionFrom({ state: "merged", pendingSince: null }, ["pr_closed"])).toBeNull();
 });
 
 test("chats can be created, read and updated", async () => {
