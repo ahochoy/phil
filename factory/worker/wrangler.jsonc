@@ -64,8 +64,8 @@
     "LINEAR_APP_HANDLE": "phil",
     "ACCESS_TEAM_DOMAIN": "ahochoy-dev.cloudflareaccess.com",
     "ACCESS_AUD": "3d2d7d050a015caaee1759363a3a2f354aaf7683778cd3806d0b6334c6a0da41",
-    // Filled in from the Terraform output; empty until then, which turns emails off.
-    "NOTIFY_DEFAULT_EMAIL": "",
+    // NOTIFY_DEFAULT_EMAIL is a secret (`wrangler secret put NOTIFY_DEFAULT_EMAIL`) so the address stays
+    // out of the repo and survives deploys; without it no email goes out until one is set in the app.
     "NOTIFY_FROM": "phil@philagent.dev"
   },
   "observability": { "enabled": true }

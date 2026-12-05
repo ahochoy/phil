@@ -169,7 +169,7 @@ export function notifierFor(env: Env): NotifierDeps {
     send: async (m) => {
       await env.EMAIL.send({ to: m.to, from: { email: env.NOTIFY_FROM, name: "Phil" }, subject: m.subject, text: m.text });
     },
-    defaultEmail: env.NOTIFY_DEFAULT_EMAIL,
+    defaultEmail: env.NOTIFY_DEFAULT_EMAIL ?? "",
     baseUrl: FACTORY_URL,
     now: () => Date.now(),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),

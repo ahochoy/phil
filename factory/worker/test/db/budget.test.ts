@@ -48,6 +48,10 @@ test("settings default when no row", async () => {
   });
 });
 
+test("with no default address set (the secret is missing) the email is empty, which sends nothing", async () => {
+  expect((await getFactorySettings(db, undefined)).notifications.email).toBe("");
+});
+
 test("putBudgetSettings keeps the notifications half, and the reverse", async () => {
   const budget = { weekLimitUsd: 7.5, monthLimitUsd: 30, thresholds: [50, 95], timezone: "America/Los_Angeles" };
   await putBudgetSettings(db, budget);

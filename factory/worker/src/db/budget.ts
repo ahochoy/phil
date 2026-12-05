@@ -33,14 +33,14 @@ const EVENT_KINDS: NotifyEventKind[] = ["budget_threshold", "budget_reached", "n
 // The row stores only what was saved; anything missing takes its default when read.
 type StoredSettings = { budget?: Partial<BudgetSettings>; notifications?: Partial<Omit<NotificationSettings, "events">> & { events?: Partial<Record<NotifyEventKind, boolean>> } };
 
-export async function getFactorySettings(db: SqlDb, defaultEmail: string): Promise<FactorySettings> {
+export async function getFactorySettings(db: SqlDb, defaultEmail: string | undefined): Promise<FactorySettings> {
   const row = await db.first<{ json: string }>("SELECT json FROM factory_settings WHERE id = 1", []);
   const stored = (row ? JSON.parse(row.json) : {}) as StoredSettings;
   const events = {} as Record<NotifyEventKind, boolean>;
   for (const kind of EVENT_KINDS) events[kind] = stored.notifications?.events?.[kind] ?? true;
   return {
     budget: { ...DEFAULT_BUDGET, ...stored.budget },
-    notifications: { enabled: stored.notifications?.enabled ?? true, email: stored.notifications?.email ?? defaultEmail, events },
+    notifications: { enabled: stored.notifications?.enabled ?? true, email: stored.notifications?.email ?? defaultEmail ?? "", events },
   };
 }
 

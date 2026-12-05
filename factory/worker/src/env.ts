@@ -30,8 +30,9 @@ interface AppEnv {
   ACCESS_AUD: string;
   // Cloudflare Email Service binding (send_email), used by the notifier.
   EMAIL: SendEmail;
-  // Where alerts go until someone saves another address in Settings; empty means no emails.
-  NOTIFY_DEFAULT_EMAIL: string;
+  // Where alerts go until someone saves another address in Settings; a secret, so it may be unset,
+  // which (like empty) means no emails.
+  NOTIFY_DEFAULT_EMAIL?: string;
   NOTIFY_FROM: string;
 }
 

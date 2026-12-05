@@ -19,6 +19,6 @@ output "access_aud" {
 }
 
 output "notify_default_email" {
-  description = "Goes in vars.NOTIFY_DEFAULT_EMAIL in worker/wrangler.jsonc."
+  description = "Set as the Worker secret NOTIFY_DEFAULT_EMAIL (wrangler secret put NOTIFY_DEFAULT_EMAIL)."
   value       = var.access_email
 }
