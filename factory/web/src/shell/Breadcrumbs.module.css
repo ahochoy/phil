@@ -1,0 +1,33 @@
+.list {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 14px;
+}
+
+.item {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+/* Separators only: --text-5 is never used for text, and the slash is decoration. */
+.separator {
+  color: var(--text-5);
+}
+
+.link,
+.current {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-1);
+  text-decoration: none;
+}
+
+.current {
+  font-weight: 600;
+}

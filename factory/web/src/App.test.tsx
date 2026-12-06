@@ -1,0 +1,78 @@
+import { MantineProvider } from "@mantine/core";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter, useLocation, useParams } from "react-router";
+import { describe, expect, it, vi } from "vitest";
+import { App } from "./App";
+import { theme } from "./theme";
+import { item, stubFetch } from "./test/utils";
+
+// The pages have their own tests; here each one only reports where it was rendered.
+function Probe({ name }: { name: string }) {
+  const { pathname } = useLocation();
+  const params = useParams();
+  return (
+    <div>
+      <h1>{name}</h1>
+      <p data-testid="path">{pathname}</p>
+      <p data-testid="params">{JSON.stringify(params)}</p>
+    </div>
+  );
+}
+vi.mock("./pages/ItemDetail", () => ({ ItemDetail: () => <Probe name="Item page" /> }));
+vi.mock("./pages/ProjectForm", () => ({ ProjectForm: () => <Probe name="Project form" /> }));
+vi.mock("./pages/Projects", () => ({ Projects: () => <Probe name="Projects page" /> }));
+vi.mock("./pages/ProjectPage", () => ({ ProjectPage: () => <Probe name="Project page" /> }));
+
+function renderApp(url: string) {
+  return render(
+    <MantineProvider theme={theme} forceColorScheme="dark">
+      <MemoryRouter initialEntries={[url]}>
+        <App />
+      </MemoryRouter>
+    </MantineProvider>,
+  );
+}
+
+describe("App routes", () => {
+  it("an old item link redirects to the item on its project's board", async () => {
+    stubFetch({ "GET /api/items/i1": { body: { item: item({ id: "i1", projectId: "p1" }) } } });
+    renderApp("/items/i1");
+    expect(await screen.findByRole("heading", { name: "Item page" })).toBeInTheDocument();
+    expect(screen.getByTestId("path")).toHaveTextContent("/projects/p1/items/i1");
+    expect(screen.getByTestId("params")).toHaveTextContent('"id":"i1"');
+  });
+
+  it("an old item link to a missing item says so", async () => {
+    stubFetch({ "GET /api/items/gone": { status: 404, body: { error: "not found" } } });
+    renderApp("/items/gone");
+    const main = within(await screen.findByRole("main"));
+    expect(await main.findByText("That item doesn't exist.")).toBeInTheDocument();
+    expect(main.getByRole("link", { name: "Home" })).toHaveAttribute("href", "/");
+  });
+
+  it("the edit URL redirects to project settings", async () => {
+    renderApp("/projects/p1/edit");
+    expect(await screen.findByRole("heading", { name: "Project form" })).toBeInTheDocument();
+    expect(screen.getByTestId("path")).toHaveTextContent("/projects/p1/settings");
+  });
+
+  it("the header marks the current section", async () => {
+    renderApp("/projects");
+    expect(await screen.findByRole("heading", { name: "Projects page" })).toBeInTheDocument();
+    const nav = within(screen.getByRole("navigation", { name: "Main" }));
+    expect(nav.getByRole("link", { name: "Projects" })).toHaveAttribute("aria-current", "page");
+    expect(nav.getByRole("link", { name: "Home" })).not.toHaveAttribute("aria-current");
+    expect(nav.getByRole("link", { name: "History" })).not.toHaveAttribute("aria-current");
+  });
+
+  it("the header links to settings with an icon-only gear", async () => {
+    renderApp("/projects");
+    await screen.findByRole("heading", { name: "Projects page" });
+    expect(screen.getByRole("link", { name: "Settings" })).toHaveAttribute("href", "/settings/budget");
+  });
+
+  it("an unknown address shows the not-found page", async () => {
+    renderApp("/nowhere");
+    await waitFor(() => expect(screen.getByText("That page doesn't exist.")).toBeInTheDocument());
+  });
+});

@@ -1,0 +1,26 @@
+.logo {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 32px;
+  color: var(--text-1);
+  text-decoration: none;
+}
+
+.mark {
+  display: flex;
+  align-items: center;
+  color: var(--yellow);
+  font-size: 24px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+.word {
+  display: flex;
+  align-items: center;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1;
+}
