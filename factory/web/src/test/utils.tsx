@@ -3,11 +3,12 @@ import { render } from "@testing-library/react";
 import type { ReactElement } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { vi } from "vitest";
+import { theme } from "../theme";
 import type { Item, ModelCall, Project, Run, RunEvent, RunSummary, SpendResponse } from "../api";
 
 export function renderRoute(element: ReactElement, path: string, url = path) {
   return render(
-    <MantineProvider>
+    <MantineProvider theme={theme} forceColorScheme="dark">
       <MemoryRouter initialEntries={[url]}>
         <Routes>
           <Route path={path} element={element} />

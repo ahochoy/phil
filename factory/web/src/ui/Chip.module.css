@@ -1,0 +1,33 @@
+.chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-chip);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.needs {
+  background: var(--red);
+  color: var(--text-1);
+}
+
+.review {
+  background: var(--yellow);
+  color: var(--bg);
+}
+
+.outline {
+  border-color: var(--border-3);
+  color: var(--text-2);
+}
+
+.neutral {
+  border-color: var(--border-4);
+  color: var(--text-3);
+}

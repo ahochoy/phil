@@ -1,0 +1,18 @@
+/* Copied from the .bgx rule in docs/design/factory-ui/source/*.dc.html. */
+.grid {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-image: radial-gradient(circle, rgba(242, 243, 245, 0.14) 0.7px, transparent 1.1px);
+  background-size: 12px 12px;
+  -webkit-mask-image: radial-gradient(closest-side, #000, transparent), radial-gradient(closest-side, #000, transparent),
+    linear-gradient(rgba(0, 0, 0, 0.18), rgba(0, 0, 0, 0.18));
+  mask-image: radial-gradient(closest-side, #000, transparent), radial-gradient(closest-side, #000, transparent),
+    linear-gradient(rgba(0, 0, 0, 0.18), rgba(0, 0, 0, 0.18));
+  -webkit-mask-size: 70% 80%, 55% 65%, 100% 100%;
+  mask-size: 70% 80%, 55% 65%, 100% 100%;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  animation: drift 24s ease-in-out infinite alternate;
+}

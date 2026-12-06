@@ -1,0 +1,11 @@
+.wave {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+}
+
+.dot {
+  display: block;
+  border-radius: 50%;
+  animation: sine 1.2s ease-in-out infinite;
+}

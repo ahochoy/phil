@@ -1,0 +1,38 @@
+/* Design tokens from docs/design/factory-ui/HANDOFF.md section 2. */
+:root {
+  --bg: #08090a;
+  --surface-1: #0b0c0f;
+  --surface-2: #0d0e11;
+  --surface-modal: #0f1014;
+  --popover: rgba(16, 17, 21, 0.96);
+  --raised: #16181c;
+  --raised-2: #1c1e22;
+  --border-1: #16181c;
+  --border-2: #1c1e22;
+  --border-3: #23262b;
+  --border-4: #2a2d33;
+
+  --text-1: #f2f3f5;
+  --text-2: #c9ccd3;
+  --text-3: #9aa0aa;
+  --text-4: #8a8f98;
+  /* Separators only. Never use for text. */
+  --text-5: #5a5e68;
+
+  --blue: #2d6bf5;
+  --blue-lt: #6e9bff;
+  --red: #e5432f;
+  --red-lt: #f08a7c;
+  --red-bg: #160c0b;
+  --yellow: #ffcf24;
+  --gray: #7a808a;
+  --done: #6b7079;
+
+  --radius-chip: 4px;
+  --radius-control: 8px;
+  --radius-card: 10px;
+  --radius-panel: 16px;
+
+  --font-sans: "Inter Variable", Inter, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, monospace;
+}

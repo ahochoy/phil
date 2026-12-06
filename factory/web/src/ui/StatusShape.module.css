@@ -1,0 +1,10 @@
+.shape {
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.live {
+  display: inline-block;
+  flex-shrink: 0;
+  animation: blip 1.6s ease-in-out infinite;
+}

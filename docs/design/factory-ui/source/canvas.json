@@ -1,0 +1,138 @@
+{
+  "v": 3,
+  "attachments": {},
+  "boards": {
+    "AddProject.dc.html": {
+      "expand": "fill",
+      "h": 1060,
+      "is_interactive": true,
+      "title": "D · Add project",
+      "w": 1440,
+      "x": 3040,
+      "y": 2520
+    },
+    "Agent.dc.html": {
+      "expand": "fill",
+      "h": 960,
+      "is_interactive": true,
+      "title": "D · Agent detail · feed sidebar with chat",
+      "w": 1440,
+      "x": 0,
+      "y": 2520
+    },
+    "Bauhaus.dc.html": {
+      "expand": "fill",
+      "h": 1000,
+      "is_interactive": true,
+      "title": "D · Bauhaus isometric · Home",
+      "w": 1440,
+      "x": 0,
+      "y": 1400
+    },
+    "Board.dc.html": {
+      "expand": "fill",
+      "h": 900,
+      "is_interactive": true,
+      "title": "D · Bauhaus isometric · Project board",
+      "w": 1440,
+      "x": 1520,
+      "y": 1400
+    },
+    "Ember.dc.html": {
+      "expand": "fill",
+      "h": 900,
+      "title": "B · Ember",
+      "w": 1440,
+      "x": 1520,
+      "y": 0
+    },
+    "Health.dc.html": {
+      "h": 820,
+      "is_interactive": true,
+      "title": "D · Menu bar popover · System and Spend",
+      "w": 440,
+      "x": 3040,
+      "y": 1400
+    },
+    "Main.dc.html": {
+      "expand": "fill",
+      "h": 900,
+      "title": "A · Daylight",
+      "w": 1440,
+      "x": 0,
+      "y": 0
+    },
+    "Motion.dc.html": {
+      "h": 560,
+      "title": "D · Motion · dot sine wave states",
+      "w": 880,
+      "x": 3560,
+      "y": 1400
+    },
+    "Projects.dc.html": {
+      "expand": "fill",
+      "h": 900,
+      "title": "D · Projects list",
+      "w": 1440,
+      "x": 1520,
+      "y": 2520
+    },
+    "Settings.dc.html": {
+      "expand": "fill",
+      "h": 1100,
+      "title": "D · Settings · Integrations",
+      "w": 1440,
+      "x": 4560,
+      "y": 2520
+    },
+    "Signal.dc.html": {
+      "expand": "fill",
+      "h": 900,
+      "title": "C · Signal",
+      "w": 1440,
+      "x": 3040,
+      "y": 0
+    }
+  },
+  "createdOnFiles": {
+    "at": "2026-12-03T17:25:00Z",
+    "v": 1
+  },
+  "designSystems": [],
+  "launch": {
+    "view": "canvas"
+  },
+  "notes": {
+    "t1": {
+      "kind": "title1",
+      "maxW": 4480,
+      "text": "Phil home screen · three warm futuristic directions",
+      "w": 240,
+      "x": 0,
+      "y": -300
+    },
+    "t2": {
+      "kind": "title1",
+      "maxW": 6000,
+      "text": "D · Dark Bauhaus isometric, with Phil as the clay blob",
+      "w": 240,
+      "x": 0,
+      "y": 1120
+    }
+  },
+  "order": [
+    "Main.dc.html",
+    "Ember.dc.html",
+    "Signal.dc.html",
+    "Bauhaus.dc.html",
+    "Board.dc.html",
+    "Health.dc.html",
+    "Agent.dc.html",
+    "Projects.dc.html",
+    "AddProject.dc.html",
+    "Settings.dc.html",
+    "Motion.dc.html"
+  ],
+  "pages": [],
+  "title": "Phil Software Factory: Warm Futuristic Directions"
+}

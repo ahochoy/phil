@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Settings, integrations</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap">
+<style>
+body{margin:0}
+a{color:#C9CCD3}a:hover{color:#FFFFFF}
+@keyframes blip{0%,100%{opacity:.35}50%{opacity:1}}
+.live{animation:blip 1.6s ease-in-out infinite}
+.bgx{position:absolute;inset:0;z-index:-1;pointer-events:none;background-image:radial-gradient(circle,rgba(242,243,245,.14) .7px,transparent 1.1px);background-size:12px 12px;-webkit-mask-image:radial-gradient(closest-side,#000,transparent),radial-gradient(closest-side,#000,transparent),linear-gradient(rgba(0,0,0,.18),rgba(0,0,0,.18));mask-image:radial-gradient(closest-side,#000,transparent),radial-gradient(closest-side,#000,transparent),linear-gradient(rgba(0,0,0,.18),rgba(0,0,0,.18));-webkit-mask-size:70% 80%,55% 65%,100% 100%;mask-size:70% 80%,55% 65%,100% 100%;-webkit-mask-repeat:no-repeat;mask-repeat:no-repeat;animation:drift 24s ease-in-out infinite alternate}
+.bgx.plus{background-image:url(/_blob/5d5d1cc2e8c9909e9f1290217ed8e73b)}
+@keyframes drift{0%{-webkit-mask-position:0% 0%,100% 100%,0 0;mask-position:0% 0%,100% 100%,0 0}50%{-webkit-mask-position:80% 20%,10% 70%,0 0;mask-position:80% 20%,10% 70%,0 0}100%{-webkit-mask-position:30% 100%,90% 0%,0 0;mask-position:30% 100%,90% 0%,0 0}}
+</style>
+</helmet>
+<div style="position: relative; isolation: isolate; min-height: 900px; box-sizing: border-box; background: #08090A; color: #F2F3F5; font-family: 'Inter', sans-serif; padding: 24px 36px 40px; display: flex; flex-direction: column; gap: 24px"><div class="bgx" aria-hidden="true"></div><header style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px">
+<div style="display: flex; align-items: center; gap: 32px">
+<a href="Bauhaus.dc.html" aria-label="Phil, home" style="text-decoration: none; color: #F2F3F5; display: flex; align-items: center; gap: 9px; height: 32px"><span aria-hidden="true" style="color: #FFCF24; font-size: 24px; font-weight: 500; line-height: 1; display: flex; align-items: center">φ</span><span style="font-size: 20px; font-weight: 600; letter-spacing: -0.02em; line-height: 1; display: flex; align-items: center">phil</span></a>
+<nav style="display: flex; gap: 4px"><a href="Bauhaus.dc.html" style="text-decoration: none; padding: 8px 14px; border-radius: 8px; font-size: 14px; font-weight: 500">Home</a><a href="Projects.dc.html" style="text-decoration: none; padding: 8px 14px; border-radius: 8px; font-size: 14px; font-weight: 500">Projects</a><a href="#" style="text-decoration: none; padding: 8px 14px; border-radius: 8px; font-size: 14px; font-weight: 500">History</a></nav>
+</div>
+<div style="display: flex; align-items: center; gap: 10px">
+<div style="display: flex; gap: 2px; border: 1px solid #23262B; border-radius: 8px; padding: 2px">
+<span style="display: flex; align-items: center; gap: 6px; padding: 6px 10px"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#2D6BF5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-7 4 14 3-7h4"></path></svg><span style="font-family: 'JetBrains Mono', monospace; font-size: 12px">42%</span></span>
+<span style="display: flex; align-items: center; gap: 6px; padding: 6px 10px"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 12 12"><rect x="1" y="7" width="2.5" height="4" fill="#C9CCD3"></rect><rect x="4.75" y="4" width="2.5" height="7" fill="#C9CCD3"></rect><rect x="8.5" y="1" width="2.5" height="10" fill="#FFCF24"></rect></svg><span style="font-family: 'JetBrains Mono', monospace; font-size: 12px">$412</span></span>
+</div>
+<a href="Settings.dc.html" aria-label="Settings" style="display: flex; align-items: center; justify-content: center; width: 38px; height: 38px; border: 1px solid #23262B; border-radius: 8px; background: #16181C; "><svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"></circle><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"></path></svg></a>
+</div>
+</header>
+<div style="display: flex; flex-wrap: wrap; gap: 32px; margin-top: 12px">
+<nav aria-label="Settings sections" style="flex: 1 1 200px; max-width: 220px; display: flex; flex-direction: column; gap: 2px">
+<span style="font-size: 28px; font-weight: 600; letter-spacing: -0.02em; padding: 0 12px 14px">Settings</span>
+<a href="#" style="text-decoration: none; padding: 9px 12px; border-radius: 8px; font-size: 14px; ">General</a><a href="#" style="text-decoration: none; padding: 9px 12px; border-radius: 8px; font-size: 14px; background: #16181C; color: #FFFFFF; font-weight: 500">Integrations</a><a href="#" style="text-decoration: none; padding: 9px 12px; border-radius: 8px; font-size: 14px; ">Agents</a><a href="#" style="text-decoration: none; padding: 9px 12px; border-radius: 8px; font-size: 14px; ">Notifications</a><a href="#" style="text-decoration: none; padding: 9px 12px; border-radius: 8px; font-size: 14px; ">Budget</a><a href="#" style="text-decoration: none; padding: 9px 12px; border-radius: 8px; font-size: 14px; ">Voice</a>
+</nav>
+<main style="flex: 999 1 640px; min-width: 0; display: flex; flex-direction: column; gap: 18px; max-width: 980px">
+<div style="display: flex; flex-direction: column; gap: 6px; padding-top: 6px"><h1 style="margin: 0; font-size: 22px; font-weight: 600">Integrations</h1><span style="font-size: 14px; color: #9AA0AA">Connect your code, your ticket sources, and the agents that do the work.</span></div>
+<section style="border: 1px solid #1C1E22; background: #0B0C0F; border-radius: 14px; overflow: hidden">
+<div style="padding: 16px 18px; display: flex; flex-direction: column; gap: 3px"><h2 style="margin: 0; font-size: 15px; font-weight: 600">Code</h2><span style="font-size: 13px; color: #9AA0AA">Where Phil's agents read code and open pull requests.</span></div>
+<div style="display: grid; grid-template-columns: 40px minmax(0, 1fr) 150px 110px; gap: 16px; align-items: center; padding: 16px 18px; border-top: 1px solid #16181C">
+<span style="width: 40px; height: 40px; border-radius: 10px; background: #16181C; border: 1px solid #23262B; display: flex; align-items: center; justify-content: center; font-family: 'JetBrains Mono', monospace; font-size: 12px">GH</span>
+<span style="display: flex; flex-direction: column; gap: 3px"><span style="font-size: 15px; font-weight: 600">GitHub</span><span style="font-size: 13px; color: #9AA0AA; line-height: 1.4">14 repositories with read and write access.</span><span style="display: flex; gap: 6px; margin-top: 4px; flex-wrap: wrap"><span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; border: 1px solid #23262B; border-radius: 4px; padding: 2px 6px; color: #C9CCD3">householder-app</span><span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; border: 1px solid #23262B; border-radius: 4px; padding: 2px 6px; color: #C9CCD3">mediaplex</span><span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; border: 1px solid #23262B; border-radius: 4px; padding: 2px 6px; color: #C9CCD3">hochoy-biz</span><span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; border: 1px solid #23262B; border-radius: 4px; padding: 2px 6px; color: #C9CCD3">+11</span></span></span>
+<span style="display: flex; align-items: center; gap: 6px; font-size: 12px; color: #C9CCD3"><span aria-hidden="true" style="width: 8px; height: 8px; border-radius: 50%; background: #2D6BF5; flex: none"></span>Connected</span><button style="cursor: pointer; border: 1px solid #23262B; background: transparent; color: #F2F3F5; border-radius: 8px; padding: 9px 14px; font: inherit; font-size: 13px; font-weight: 500; min-width: 96px">Manage</button>
+</div>
+</section>
+<section style="border: 1px solid #1C1E22; background: #0B0C0F; border-radius: 14px; overflow: hidden">
+<div style="padding: 16px 18px; display: flex; flex-direction: column; gap: 3px"><h2 style="margin: 0; font-size: 15px; font-weight: 600">Ticket sources</h2><span style="font-size: 13px; color: #9AA0AA">Any of these can feed a project's board.</span></div>
+<div style="display: grid; grid-template-columns: 40px minmax(0, 1fr) 150px 110px; gap: 16px; align-items: center; padding: 16px 18px; border-top: 1px solid #16181C">
+<span style="width: 40px; height: 40px; border-radius: 10px; background: #16181C; border: 1px solid #23262B; display: flex; align-items: center; justify-content: center; font-family: 'JetBrains Mono', monospace; font-size: 12px">LN</span>
+<span style="display: flex; flex-direction: column; gap: 3px"><span style="font-size: 15px; font-weight: 600">Linear</span><span style="font-size: 13px; color: #9AA0AA; line-height: 1.4">3 teams. Phil watches for the phil label.</span><span style="display: flex; gap: 6px; margin-top: 4px; flex-wrap: wrap"><span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; border: 1px solid #23262B; border-radius: 4px; padding: 2px 6px; color: #C9CCD3">HH</span><span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; border: 1px solid #23262B; border-radius: 4px; padding: 2px 6px; color: #C9CCD3">MED</span><span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; border: 1px solid #23262B; border-radius: 4px; padding: 2px 6px; color: #C9CCD3">PC</span></span></span>
+<span style="display: flex; align-items: center; gap: 6px; font-size: 12px; color: #C9CCD3"><span aria-hidden="true" style="width: 8px; height: 8px; border-radius: 50%; background: #2D6BF5; flex: none"></span>Connected</span><button style="cursor: pointer; border: 1px solid #23262B; background: transparent; color: #F2F3F5; border-radius: 8px; padding: 9px 14px; font: inherit; font-size: 13px; font-weight: 500; min-width: 96px">Manage</button>
+</div><div style="display: grid; grid-template-columns: 40px minmax(0, 1fr) 150px 110px; gap: 16px; align-items: center; padding: 16px 18px; border-top: 1px solid #16181C">
+<span style="width: 40px; height: 40px; border-radius: 10px; background: #16181C; border: 1px solid #23262B; display: flex; align-items: center; justify-content: center; font-family: 'JetBrains Mono', monospace; font-size: 12px">GH</span>
+<span style="display: flex; flex-direction: column; gap: 3px"><span style="font-size: 15px; font-weight: 600">GitHub Issues</span><span style="font-size: 13px; color: #9AA0AA; line-height: 1.4">Uses your GitHub connection.</span></span>
+<span style="font-size: 12px; color: #C9CCD3">Ready to use</span><button style="cursor: pointer; border: 1px solid #23262B; background: transparent; color: #F2F3F5; border-radius: 8px; padding: 9px 14px; font: inherit; font-size: 13px; font-weight: 500; min-width: 96px">Options</button>
+</div><div style="display: grid; grid-template-columns: 40px minmax(0, 1fr) 150px 110px; gap: 16px; align-items: center; padding: 16px 18px; border-top: 1px solid #16181C">
+<span style="width: 40px; height: 40px; border-radius: 10px; background: #16181C; border: 1px solid #23262B; display: flex; align-items: center; justify-content: center; font-family: 'JetBrains Mono', monospace; font-size: 12px">TR</span>
+<span style="display: flex; flex-direction: column; gap: 3px"><span style="font-size: 15px; font-weight: 600">Trello</span><span style="font-size: 13px; color: #9AA0AA; line-height: 1.4">Use a Trello board as a ticket source.</span></span>
+<span style="font-size: 12px; color: #8A8F98">Not connected</span><button style="cursor: pointer; border: none; background: #F2F3F5; color: #08090A; border-radius: 8px; padding: 9px 14px; font: inherit; font-size: 13px; font-weight: 600; min-width: 96px">Connect</button>
+</div><div style="display: grid; grid-template-columns: 40px minmax(0, 1fr) 150px 110px; gap: 16px; align-items: center; padding: 16px 18px; border-top: 1px solid #16181C">
+<span style="width: 40px; height: 40px; border-radius: 10px; background: #16181C; border: 1px solid #23262B; display: flex; align-items: center; justify-content: center; font-family: 'JetBrains Mono', monospace; font-size: 12px">MO</span>
+<span style="display: flex; flex-direction: column; gap: 3px"><span style="font-size: 15px; font-weight: 600">Monday.com</span><span style="font-size: 13px; color: #9AA0AA; line-height: 1.4">Use a Monday.com board as a ticket source.</span></span>
+<span style="font-size: 12px; color: #8A8F98">Not connected</span><button style="cursor: pointer; border: none; background: #F2F3F5; color: #08090A; border-radius: 8px; padding: 9px 14px; font: inherit; font-size: 13px; font-weight: 600; min-width: 96px">Connect</button>
+</div><div style="display: grid; grid-template-columns: 40px minmax(0, 1fr) 150px 110px; gap: 16px; align-items: center; padding: 16px 18px; border-top: 1px solid #16181C">
+<span style="width: 40px; height: 40px; border-radius: 10px; background: #16181C; border: 1px solid #23262B; display: flex; align-items: center; justify-content: center; font-family: 'JetBrains Mono', monospace; font-size: 12px">JI</span>
+<span style="display: flex; flex-direction: column; gap: 3px"><span style="font-size: 15px; font-weight: 600">Jira</span><span style="font-size: 13px; color: #9AA0AA; line-height: 1.4">Use a Jira project as a ticket source.</span></span>
+<span style="font-size: 12px; color: #8A8F98">Not connected</span><button style="cursor: pointer; border: none; background: #F2F3F5; color: #08090A; border-radius: 8px; padding: 9px 14px; font: inherit; font-size: 13px; font-weight: 600; min-width: 96px">Connect</button>
+</div>
+</section>
+<section style="border: 1px solid #1C1E22; background: #0B0C0F; border-radius: 14px; overflow: hidden">
+<div style="padding: 16px 18px; display: flex; flex-direction: column; gap: 3px"><h2 style="margin: 0; font-size: 15px; font-weight: 600">Agent runtimes</h2><span style="font-size: 13px; color: #9AA0AA">The coding agents Phil can assign work to.</span></div>
+<div style="display: grid; grid-template-columns: 40px minmax(0, 1fr) 150px 110px; gap: 16px; align-items: center; padding: 16px 18px; border-top: 1px solid #16181C">
+<span style="width: 40px; height: 40px; border-radius: 10px; background: #16181C; border: 1px solid #23262B; display: flex; align-items: center; justify-content: center; font-family: 'JetBrains Mono', monospace; font-size: 12px">CC</span>
+<span style="display: flex; flex-direction: column; gap: 3px"><span style="font-size: 15px; font-weight: 600">Claude Code</span><span style="font-size: 13px; color: #9AA0AA; line-height: 1.4">Default for new tickets. Key ends in 7Q2F.</span></span>
+<span style="display: flex; align-items: center; gap: 6px; font-size: 12px; color: #C9CCD3"><span aria-hidden="true" style="width: 8px; height: 8px; border-radius: 50%; background: #2D6BF5; flex: none"></span>Connected</span><button style="cursor: pointer; border: 1px solid #23262B; background: transparent; color: #F2F3F5; border-radius: 8px; padding: 9px 14px; font: inherit; font-size: 13px; font-weight: 500; min-width: 96px">Manage</button>
+</div><div style="display: grid; grid-template-columns: 40px minmax(0, 1fr) 150px 110px; gap: 16px; align-items: center; padding: 16px 18px; border-top: 1px solid #16181C">
+<span style="width: 40px; height: 40px; border-radius: 10px; background: #16181C; border: 1px solid #23262B; display: flex; align-items: center; justify-content: center; font-family: 'JetBrains Mono', monospace; font-size: 12px">π</span>
+<span style="display: flex; flex-direction: column; gap: 3px"><span style="font-size: 15px; font-weight: 600">Pi</span><span style="font-size: 13px; color: #9AA0AA; line-height: 1.4">Used for smaller tickets.</span></span>
+<span style="display: flex; align-items: center; gap: 6px; font-size: 12px; color: #C9CCD3"><span aria-hidden="true" style="width: 8px; height: 8px; border-radius: 50%; background: #2D6BF5; flex: none"></span>Connected</span><button style="cursor: pointer; border: 1px solid #23262B; background: transparent; color: #F2F3F5; border-radius: 8px; padding: 9px 14px; font: inherit; font-size: 13px; font-weight: 500; min-width: 96px">Manage</button>
+</div><div style="display: grid; grid-template-columns: 40px minmax(0, 1fr) 150px 110px; gap: 16px; align-items: center; padding: 16px 18px; border-top: 1px solid #16181C">
+<span style="width: 40px; height: 40px; border-radius: 10px; background: #16181C; border: 1px solid #23262B; display: flex; align-items: center; justify-content: center; font-family: 'JetBrains Mono', monospace; font-size: 12px"><span style="color: #FFCF24">φ</span></span>
+<span style="display: flex; flex-direction: column; gap: 3px"><span style="font-size: 15px; font-weight: 600">Phil agent</span><span style="font-size: 13px; color: #9AA0AA; line-height: 1.4">Your own agent, running in the same sandboxes.</span></span>
+<span style="font-size: 12px; color: #C9CCD3">Built in</span><button style="cursor: pointer; border: 1px solid #23262B; background: transparent; color: #F2F3F5; border-radius: 8px; padding: 9px 14px; font: inherit; font-size: 13px; font-weight: 500; min-width: 96px">Configure</button>
+</div>
+</section>
+</main>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1100}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>
