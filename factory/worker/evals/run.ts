@@ -112,6 +112,10 @@ async function main(): Promise<void> {
     sourceRef: "brewly/shop",
     repo: "brewly/shop",
     status: "active",
+    icon: "pebble",
+    description: "",
+    links: [],
+    archivedAt: null,
     ...fixtures.project,
     settings: { models },
   };

@@ -44,6 +44,10 @@ beforeAll(async () => {
 
 function projectInput(overrides: Partial<Omit<Project, "id">> = {}): Omit<Project, "id"> {
   return {
+    icon: "pebble",
+    description: "",
+    links: [],
+    archivedAt: null,
     name: "p",
     sourceKind: "github",
     sourceRef: "acme/app",

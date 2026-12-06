@@ -203,3 +203,33 @@ test("0009 keeps items and runs, allows merged, backfills pr_state", async () =>
   );
   expect(indexes.map((i) => i.name)).toEqual(["items_by_project", "ticket_updates_by_item", "ticket_updates_by_ticket", "ticket_updates_due"]);
 });
+
+test("0010 adds the project UI fields and backfills merged_at", async () => {
+  // Back to before 0010: its columns dropped (items was rebuilt by the 0009 test above, so it may already lack
+  // merged_at), with a project, a merged item and an open one. Then 0010 again.
+  for (const column of ["icon", "description", "links_json", "archived_at"]) {
+    await env.DB.prepare(`ALTER TABLE projects DROP COLUMN ${column}`).run();
+  }
+  const mergedAt = await db.first("SELECT name FROM pragma_table_info('items') WHERE name = 'merged_at'", []);
+  if (mergedAt) await env.DB.prepare("ALTER TABLE items DROP COLUMN merged_at").run();
+  await db.run(
+    `INSERT INTO projects (id, name, source_kind, source_ref, repo, status, created_at, updated_at)
+     VALUES ('proj-m10', 'p', 'github', 'acme/m10', 'acme/m10', 'active', 1, 1)`,
+    [],
+  );
+  for (const [id, state, n] of [["item-m10a", "merged", 1], ["item-m10b", "pr_open", 2]] as const) {
+    await db.run(
+      `INSERT INTO items (id, project_id, source_kind, external_id, external_key, external_url, title, state, thread_id, cost_usd, created_at, updated_at)
+       VALUES (?, 'proj-m10', 'github', ?, ?, 'https://github.com/acme/m10/issues/1', 'A ticket', ?, ?, 0, 10, 1234)`,
+      [id, String(n), `#${n}`, state, `item:${id}`],
+    );
+  }
+  await run(migration("0010"));
+
+  const project = await db.first<Record<string, unknown>>("SELECT * FROM projects WHERE id = 'proj-m10'", []);
+  expect(project).toMatchObject({ icon: "pebble", description: "", links_json: "[]", archived_at: null });
+  await expect(db.run("UPDATE projects SET icon = 'square' WHERE id = 'proj-m10'", [])).rejects.toThrow();
+  await db.run("UPDATE projects SET icon = 'wave' WHERE id = 'proj-m10'", []);
+  expect(await db.first("SELECT merged_at FROM items WHERE id = 'item-m10a'", [])).toEqual({ merged_at: 1234 });
+  expect(await db.first("SELECT merged_at FROM items WHERE id = 'item-m10b'", [])).toEqual({ merged_at: null });
+});

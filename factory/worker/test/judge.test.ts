@@ -48,6 +48,10 @@ const project: Project = {
   contextMd: "Next.js storefront.",
   policyMd: "Card data never touches our servers.",
   settings: {},
+  icon: "pebble",
+  description: "",
+  links: [],
+  archivedAt: null,
 };
 
 const ctx: ProjectContext = {

@@ -3,7 +3,8 @@
 //
 //   GET   /api/projects                 → 200 {projects}
 //   POST  /api/projects                 → 201 {project}; 409 on an overlapping source
-//   PATCH /api/projects/:id             → 200 {project}; status goes through the agent's setPaused
+//   PATCH /api/projects/:id             → 200 {project}; status goes through the agent's setPaused; `archived`
+//                                         pauses the project too, 409 while items are being worked on
 //   GET   /api/projects/:id/items       → 200 {items}, each with needsAttention (repo.ts, NeedsAttention)
 //   GET   /api/projects/:id/ticket-sync → 200 {statuses, settings, saved}: the team's statuses and the mapping in
 //                                         use; 502 {error} when the statuses can't be read
@@ -23,14 +24,18 @@ import { handleBudgetApi } from "./budget/api";
 import type { BuildResult } from "./builds";
 import {
   type Item,
+  ICON_NAMES,
   type Project,
   SourceOverlapError,
+  WORKING_STATES,
   createChat,
   createProject,
   getItem,
   getProject,
+  isHttpUrl,
   itemAttention,
   listEvents,
+  listItems,
   listItemsWithAttention,
   listModelCalls,
   listProjects,
@@ -85,6 +90,16 @@ const fields = {
   contextMd: Markdown,
   policyMd: Markdown,
   settings: Settings,
+  icon: z.enum(ICON_NAMES),
+  description: z.string().max(2000),
+  links: z
+    .array(
+      z.strictObject({
+        name: z.string().trim().min(1).max(100),
+        url: z.string().url().max(2000).refine(isHttpUrl, "a link must be an http or https URL"),
+      }),
+    )
+    .max(20),
 };
 
 const CreateProject = z.strictObject({
@@ -95,6 +110,9 @@ const CreateProject = z.strictObject({
   contextMd: Markdown.default(""),
   policyMd: Markdown.default(""),
   settings: Settings.default({}),
+  icon: fields.icon.default("pebble"),
+  description: fields.description.default(""),
+  links: fields.links.default([]),
 });
 
 const PatchProject = z.strictObject({
@@ -108,6 +126,10 @@ const PatchProject = z.strictObject({
   contextMd: Markdown.optional(),
   policyMd: Markdown.optional(),
   settings: Settings.optional(),
+  icon: fields.icon.optional(),
+  description: fields.description.optional(),
+  links: fields.links.optional(),
+  archived: z.boolean().optional(),
 });
 
 /** The source rules: GitHub is `owner/repo` with no parent; Linear refs are UUIDs (a project's parent is its team). */
@@ -394,8 +416,17 @@ async function patchProject(request: Request, env: Env, id: string): Promise<Res
   const current = await getProject(db, id);
   if (!current) return errorResponse(404, "project not found");
 
-  const { status, sourceKind, sourceRef, sourceParentRef, ...rest } = input;
+  const { status, archived, sourceKind, sourceRef, sourceParentRef, ...rest } = input;
   const patch: Partial<Omit<Project, "id">> = { ...rest };
+  // Archiving needs nothing in flight; the project is then paused, so no new work starts. Unarchiving only
+  // clears the date and leaves the project paused for the user to resume.
+  if (archived === true) {
+    const working = (await listItems(db, id)).filter((item) => WORKING_STATES.has(item.state));
+    if (working.length > 0) return errorResponse(409, `Stop these first: ${working.map((item) => item.externalKey).join(", ")}`);
+    if (current.archivedAt === null) patch.archivedAt = Date.now();
+  } else if (archived === false) {
+    patch.archivedAt = null;
+  }
   if (sourceKind !== undefined || sourceRef !== undefined || sourceParentRef !== undefined) {
     const kind = sourceKind ?? current.sourceKind;
     const ref = sourceRef ?? current.sourceRef;
@@ -413,8 +444,9 @@ async function patchProject(request: Request, env: Env, id: string): Promise<Res
       throw err;
     }
   }
-  if (status !== undefined && status !== current.status) {
-    await env.PROJECT_AGENT.getByName(id).setPaused(id, status === "paused");
+  const wanted = archived === true ? "paused" : status;
+  if (wanted !== undefined && wanted !== current.status) {
+    await env.PROJECT_AGENT.getByName(id).setPaused(id, wanted === "paused");
   }
   return json(200, { project: await getProject(db, id) });
 }

@@ -77,9 +77,15 @@ function itemChanges(
 ): { moves: { sql: string; params: unknown[] }[]; updates: NewUpdate[] } {
   const key = `pr:${project.id}:${pr.number}`;
   if (pr.merged) {
+    const at = Date.now();
     return {
       moves: current
-        ? [{ sql: "UPDATE items SET state = 'merged', updated_at = ? WHERE id = ? AND state = 'pr_open'", params: [Date.now(), item.id] }]
+        ? [
+            {
+              sql: "UPDATE items SET state = 'merged', updated_at = ?, merged_at = ? WHERE id = ? AND state = 'pr_open'",
+              params: [at, at, item.id],
+            },
+          ]
         : [],
       updates: [
         ...STEP_LABELS.map((label): NewUpdate => ({ key: `${key}:unlabel:${label}`, kind: "remove_label", label })),

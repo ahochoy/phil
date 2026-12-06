@@ -74,6 +74,22 @@ export function registryHosts(project: Project): string[] {
   return (project.settings.registries ?? []).flatMap((registry) => REGISTRY_HOSTS[registry]);
 }
 
+// The eight project icons. The web app keeps its own copy of this list.
+export const ICON_NAMES = ["pebble", "bean", "drop", "clover", "cloud", "kidney", "star", "wave"] as const;
+export type IconName = (typeof ICON_NAMES)[number];
+
+export type ProjectLink = { name: string; url: string };
+
+// True for an absolute http or https URL.
+export function isHttpUrl(value: string): boolean {
+  try {
+    const { protocol } = new URL(value);
+    return protocol === "http:" || protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 export type Project = {
   id: string;
   name: string;
@@ -89,7 +105,16 @@ export type Project = {
   contextMd: string;
   policyMd: string;
   settings: ProjectSettings;
+  icon: IconName;
+  description: string;
+  links: ProjectLink[];
+  // Milliseconds timestamp of when the project was archived; null while it is active.
+  archivedAt: number | null;
 };
+
+// What createProject takes: the screen fields are optional and default to a pebble with no description or links.
+export type NewProject = Omit<Project, "id" | "icon" | "description" | "links" | "archivedAt"> &
+  Partial<Pick<Project, "icon" | "description" | "links" | "archivedAt">>;
 
 export type Item = {
   id: string;
@@ -118,6 +143,8 @@ export type Item = {
   // Milliseconds timestamp of the last change to the row (every setItem and upsert refresh): the
   // queue page's "last activity".
   updatedAt: number;
+  // Milliseconds timestamp of when ticket sync recorded the merge; null until the item is merged.
+  mergedAt: number | null;
   createdAt: number;
 };
 
@@ -159,6 +186,10 @@ type ProjectRow = {
   context_md: string;
   policy_md: string;
   settings_json: string;
+  icon: IconName;
+  description: string;
+  links_json: string;
+  archived_at: number | null;
 };
 
 function projectFromRow(row: ProjectRow): Project {
@@ -173,6 +204,10 @@ function projectFromRow(row: ProjectRow): Project {
     contextMd: row.context_md,
     policyMd: row.policy_md,
     settings: JSON.parse(row.settings_json) as ProjectSettings,
+    icon: row.icon,
+    description: row.description,
+    links: JSON.parse(row.links_json) as ProjectLink[],
+    archivedAt: row.archived_at,
   };
   if (row.source_parent_ref !== null) project.sourceParentRef = row.source_parent_ref;
   return project;
@@ -206,7 +241,7 @@ async function assertNoOverlap(
 
 // GitHub treats owner/repo case-insensitively and webhooks send the canonical case, so GitHub refs and
 // the code repo are stored in lowercase and matched that way. Linear refs are UUIDs and left alone.
-function normalizeProject<T extends Omit<Project, "id">>(project: T): T {
+function normalizeProject<T extends { repo: string; sourceKind: SourceKind; sourceRef: string }>(project: T): T {
   return {
     ...project,
     repo: project.repo.toLowerCase(),
@@ -214,8 +249,12 @@ function normalizeProject<T extends Omit<Project, "id">>(project: T): T {
   };
 }
 
-export async function createProject(db: SqlDb, raw: Omit<Project, "id">): Promise<Project> {
+export async function createProject(db: SqlDb, raw: NewProject): Promise<Project> {
   const input = normalizeProject(raw);
+  const icon = input.icon ?? "pebble";
+  const description = input.description ?? "";
+  const links = input.links ?? [];
+  const archivedAt = input.archivedAt ?? null;
   await assertNoOverlap(
     db,
     { kind: input.sourceKind, ref: input.sourceRef, parentRef: input.sourceParentRef ?? null },
@@ -225,8 +264,9 @@ export async function createProject(db: SqlDb, raw: Omit<Project, "id">): Promis
   const now = Date.now();
   await db.run(
     `INSERT INTO projects (id, name, source_kind, source_ref, source_parent_ref, repo, status,
-                           spec_md, context_md, policy_md, settings_json, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                           spec_md, context_md, policy_md, settings_json, icon, description, links_json,
+                           archived_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       input.name,
@@ -239,11 +279,15 @@ export async function createProject(db: SqlDb, raw: Omit<Project, "id">): Promis
       input.contextMd,
       input.policyMd,
       JSON.stringify(input.settings),
+      icon,
+      description,
+      JSON.stringify(links),
+      archivedAt,
       now,
       now,
     ],
   );
-  return { ...input, id };
+  return { ...input, id, icon, description, links, archivedAt };
 }
 
 export async function getProject(db: SqlDb, id: string): Promise<Project | null> {
@@ -271,7 +315,8 @@ export async function updateProject(db: SqlDb, id: string, patch: Partial<Omit<P
   }
   await db.run(
     `UPDATE projects SET name = ?, source_kind = ?, source_ref = ?, source_parent_ref = ?, repo = ?, status = ?,
-                         spec_md = ?, context_md = ?, policy_md = ?, settings_json = ?, updated_at = ?
+                         spec_md = ?, context_md = ?, policy_md = ?, settings_json = ?, icon = ?, description = ?,
+                         links_json = ?, archived_at = ?, updated_at = ?
      WHERE id = ?`,
     [
       next.name,
@@ -284,6 +329,10 @@ export async function updateProject(db: SqlDb, id: string, patch: Partial<Omit<P
       next.contextMd,
       next.policyMd,
       JSON.stringify(next.settings),
+      next.icon,
+      next.description,
+      JSON.stringify(next.links),
+      next.archivedAt,
       Date.now(),
       id,
     ],
@@ -336,6 +385,7 @@ type ItemRow = {
   ticket_status_before: string | null;
   last_written_status: string | null;
   updated_at: number;
+  merged_at: number | null;
   created_at: number;
 };
 
@@ -359,6 +409,7 @@ function itemFromRow(row: ItemRow): Item {
     ticketStatusBefore: row.ticket_status_before,
     lastWrittenStatus: row.last_written_status,
     updatedAt: row.updated_at,
+    mergedAt: row.merged_at,
     createdAt: row.created_at,
   };
 }

@@ -99,9 +99,14 @@ describe("prClosed", () => {
     const pid = t.project.id;
     const { item, url, runId } = await t.withPr("pr_open", 11);
 
+    const before = Date.now();
     expect(await prClosed(db, t.project, { number: 11, url, merged: true }, NOW)).toBe("recorded");
 
     expect(await t.stateOf(item.id)).toBe("merged");
+    // The merge time is the time of the update that recorded it.
+    const merged = (await getItem(db, item.id)) as Item;
+    expect(merged.mergedAt).toBeGreaterThanOrEqual(before);
+    expect(merged.mergedAt).toBe(merged.updatedAt);
     expect(await getRun(db, runId)).toMatchObject({ prState: "merged", prClosedAt: NOW });
     expect(await t.queued(item.id)).toEqual([
       [`pr:${pid}:11:unlabel:phil-building`, "remove_label", { label: "phil-building" }],

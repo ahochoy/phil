@@ -3,6 +3,7 @@ import { env } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import { clearAccessKeyCache } from "../src/access";
 import {
+  ICON_NAMES,
   type Item,
   type Run,
   type RunEvent,
@@ -241,6 +242,72 @@ describe("projects", () => {
     expect((await api(`/api/projects/${project.id}`, { method: "PATCH", json: { status: "gone" } })).status).toBe(400);
     expect((await api(`/api/projects/${MISSING}`, { method: "PATCH", json: { name: "x" } })).status).toBe(404);
     expect((await api(`/api/projects/not-an-id`, { method: "PATCH", json: { name: "x" } })).status).toBe(404);
+  });
+
+  test("POST /api/projects saves icon, description and links, with defaults when omitted", async () => {
+    const links = [{ name: "Docs", url: "https://docs.example.com/shop" }];
+    const res = await api("/api/projects", { method: "POST", json: newProject({ icon: "wave", description: "The shop", links }) });
+    expect(res.status).toBe(201);
+    const { project } = (await res.json()) as { project: Project };
+    expect(project).toMatchObject({ icon: "wave", description: "The shop", links, archivedAt: null });
+    expect(await getProject(db, project.id)).toMatchObject({ icon: "wave", description: "The shop", links, archivedAt: null });
+
+    const plain = await api("/api/projects", { method: "POST", json: newProject({ sourceRef: uniqueRepo() }) });
+    expect(((await plain.json()) as { project: Project }).project).toMatchObject({ icon: "pebble", description: "", links: [], archivedAt: null });
+  });
+
+  test("PATCH saves icon, description and links", async () => {
+    const project = await seedProject();
+    const links = [{ name: "Board", url: "http://board.example.com" }];
+    const res = await api(`/api/projects/${project.id}`, { method: "PATCH", json: { icon: "star", description: "Hi", links } });
+    expect(res.status).toBe(200);
+    expect(await getProject(db, project.id)).toMatchObject({ icon: "star", description: "Hi", links });
+  });
+
+  test("links must be http(s)", async () => {
+    const project = await seedProject();
+    for (const url of ["javascript:alert(1)", "ftp://files.example.com/x", "not a url"]) {
+      const links = [{ name: "x", url }];
+      expect((await api("/api/projects", { method: "POST", json: newProject({ links }) })).status, url).toBe(400);
+      expect((await api(`/api/projects/${project.id}`, { method: "PATCH", json: { links } })).status, url).toBe(400);
+    }
+    expect((await api(`/api/projects/${project.id}`, { method: "PATCH", json: { links: [{ name: "", url: "https://a.example" }] } })).status).toBe(400);
+  });
+
+  test("icon must be one of the eight", async () => {
+    const project = await seedProject();
+    expect((await api("/api/projects", { method: "POST", json: newProject({ icon: "square" }) })).status).toBe(400);
+    expect((await api(`/api/projects/${project.id}`, { method: "PATCH", json: { icon: "square" } })).status).toBe(400);
+    for (const icon of ICON_NAMES) {
+      expect((await api(`/api/projects/${project.id}`, { method: "PATCH", json: { icon } })).status, icon).toBe(200);
+    }
+  });
+
+  test("archiving a project with work in progress is refused", async () => {
+    const project = await seedProject();
+    const { item } = await upsertItem(db, project.id, { kind: "github", externalId: "31", externalKey: "#31", externalUrl: "https://github.com/acme/shop/issues/31", title: "Busy" });
+    await setItem(db, item.id, { state: "building" });
+
+    const res = await api(`/api/projects/${project.id}`, { method: "PATCH", json: { archived: true } });
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: string }).error).toContain("#31");
+    expect(await getProject(db, project.id)).toMatchObject({ archivedAt: null, status: "active" });
+  });
+
+  test("archiving pauses the project and sets archivedAt; unarchiving clears it and leaves it paused", async () => {
+    const project = await seedProject();
+    const { item } = await upsertItem(db, project.id, { kind: "github", externalId: "32", externalKey: "#32", externalUrl: "https://github.com/acme/shop/issues/32", title: "Done" });
+    await setItem(db, item.id, { state: "merged" });
+
+    const archived = await api(`/api/projects/${project.id}`, { method: "PATCH", json: { archived: true } });
+    expect(archived.status).toBe(200);
+    const body = ((await archived.json()) as { project: Project }).project;
+    expect(body).toMatchObject({ archivedAt: expect.any(Number), status: "paused" });
+    expect(await getProject(db, project.id)).toMatchObject({ archivedAt: body.archivedAt, status: "paused" });
+
+    const restored = await api(`/api/projects/${project.id}`, { method: "PATCH", json: { archived: false } });
+    expect(restored.status).toBe(200);
+    expect(((await restored.json()) as { project: Project }).project).toMatchObject({ archivedAt: null, status: "paused" });
   });
 });
 

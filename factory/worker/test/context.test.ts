@@ -14,6 +14,10 @@ function project(overrides: Partial<Project>): Project {
     contextMd: "",
     policyMd: "",
     settings: {},
+    icon: "pebble",
+    description: "",
+    links: [],
+    archivedAt: null,
     ...overrides,
   };
 }
