@@ -1,6 +1,8 @@
 // The factory API, as the Worker serves it (see factory/worker/src/api.ts). Every call is a
 // same-origin relative URL; the browser adds the Access cookie, Origin and Sec-Fetch-Site itself.
 
+import type { IconName } from "./ui/ProjectIcon";
+
 export type SourceKind = "github" | "linear";
 export type Step = "converse" | "readiness" | "triage" | "classify_mention" | "match_ticket" | "plan" | "build" | "review" | "review_strong";
 export const STEPS: Step[] = ["converse", "readiness", "triage", "classify_mention", "match_ticket", "plan", "build", "review", "review_strong"];
@@ -36,8 +38,19 @@ export type Project = {
   contextMd: string;
   policyMd: string;
   settings: ProjectSettings;
+  icon: IconName;
+  description: string;
+  links: { name: string; url: string }[];
+  /** When the project was archived; null while it is active. */
+  archivedAt: number | null;
 };
-export type ProjectInput = Omit<Project, "id" | "sourceParentRef"> & { sourceParentRef?: string | null };
+/** What create and update send. The new fields are optional; archiving goes through `archiveProject`. */
+export type ProjectInput = Omit<Project, "id" | "sourceParentRef" | "icon" | "description" | "links" | "archivedAt"> & {
+  sourceParentRef?: string | null;
+  icon?: IconName;
+  description?: string;
+  links?: { name: string; url: string }[];
+};
 
 export type ItemState = "triaging" | "checking" | "waiting" | "ready" | "dropped" | "building" | "pr_open" | "failed" | "stopped" | "merged";
 /** The states Phil is working an item in: they can be stopped (WORKING_STATES in the worker). */
@@ -65,6 +78,8 @@ export type Item = {
   updatedAt: number;
   createdAt: number;
   needsAttention: NeedsAttention;
+  /** When the PR merged; null for items that haven't, and for old merges the factory didn't time. */
+  mergedAt: number | null;
 };
 export type RunStatus = "queued" | "running" | "needs_you" | "held" | "stopped" | "failed" | "pr_open";
 export type RunStage = "setup" | "plan" | "build" | "review" | "pr";
@@ -220,6 +235,9 @@ export const api = {
   createProject: async (input: ProjectInput) => (await request<{ project: Project }>("POST", "/api/projects", input)).project,
   updateProject: async (id: string, patch: Partial<ProjectInput>) =>
     (await request<{ project: Project }>("PATCH", `/api/projects/${encodeURIComponent(id)}`, patch)).project,
+  /** Archiving is refused with a 409 while items are in working states; it pauses the project. Unarchiving leaves it paused. */
+  archiveProject: async (id: string, archived: boolean) =>
+    (await request<{ project: Project }>("PATCH", `/api/projects/${encodeURIComponent(id)}`, { archived })).project,
   getTicketSync: (projectId: string) =>
     request<{ statuses: TicketStatus[]; settings: TicketSyncSettings; saved: boolean }>("GET", `/api/projects/${encodeURIComponent(projectId)}/ticket-sync`),
   listItems: async (projectId: string) =>

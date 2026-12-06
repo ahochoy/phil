@@ -44,6 +44,10 @@ export const project: Project = {
   contextMd: "context",
   policyMd: "policy",
   settings: { models: { readiness: "model-x" }, trace: true },
+  icon: "pebble",
+  description: "",
+  links: [],
+  archivedAt: null,
 };
 
 export function item(over: Partial<Item>): Item {
@@ -66,6 +70,7 @@ export function item(over: Partial<Item>): Item {
     updatedAt: Date.parse("2026-12-02T10:00:00Z"),
     createdAt: Date.parse("2026-12-02T09:00:00Z"),
     needsAttention: null,
+    mergedAt: null,
     ...over,
   };
 }
