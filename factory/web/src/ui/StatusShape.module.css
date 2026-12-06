@@ -8,3 +8,13 @@
   flex-shrink: 0;
   animation: blip 1.6s ease-in-out infinite;
 }
+
+@keyframes blip {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}

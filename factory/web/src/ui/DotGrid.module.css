@@ -16,3 +16,18 @@
   mask-repeat: no-repeat;
   animation: drift 24s ease-in-out infinite alternate;
 }
+
+@keyframes drift {
+  0% {
+    -webkit-mask-position: 0% 0%, 100% 100%, 0 0;
+    mask-position: 0% 0%, 100% 100%, 0 0;
+  }
+  50% {
+    -webkit-mask-position: 80% 20%, 10% 70%, 0 0;
+    mask-position: 80% 20%, 10% 70%, 0 0;
+  }
+  100% {
+    -webkit-mask-position: 30% 100%, 90% 0%, 0 0;
+    mask-position: 30% 100%, 90% 0%, 0 0;
+  }
+}
