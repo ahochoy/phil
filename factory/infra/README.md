@@ -40,6 +40,7 @@ GitHub, Settings, Developer settings, GitHub Apps, New GitHub App.
   - Metadata: read
   - Contents: read and write (chat reads the project's code with it; builds push a branch)
   - Pull requests: read and write (builds open the pull request)
+  - Checks: read, Commit statuses: read and Actions: read (chat reads why a pull request's CI failed: check results, annotations and job logs)
 - Subscribe to events: Issues, Issue comment, Pull request.
 - Where can this app be installed: only on your account, unless you know you need otherwise.
 
@@ -52,6 +53,8 @@ Then:
 **Upgrading an app created for phase 1:** it needs Contents: Read and write, Pull requests: Read and write, and Metadata: Read. Change them in the app's Permissions & events page. GitHub then asks each installation to accept the new permissions (the installation owner gets an email and a banner on the installation page). Until an installation accepts, builds on its repositories cannot push or open pull requests.
 
 **Upgrading for phase 3 (ticket sync):** Phil now keeps the ticket in step with its work, and learns when one of its pull requests is merged or closed. For an existing GitHub App, open Permissions & events, and under Subscribe to events tick **Pull request**, then save. Installations accept nothing new: Pull requests read and write was already granted for phase 2, and the pull request event needs no further permission. Without the subscription Phil still notices a merge or close, but only at its next 15-minute check instead of at once. On Linear nothing needs adding: the `Issue` resource type already delivers deletes (`remove`) along with state changes, and Phil reads both from the webhook you already have.
+
+**Upgrading for CI checks in chat:** the chat's `get_pr_checks` tool tells you why a pull request is failing. For an existing GitHub App, open Permissions & events and set **Checks**, **Commit statuses** and **Actions** to Read-only, then save, and accept the new permissions on each installation. Until an installation accepts, the tool still shows the pull request and names the permission it lacks for the rest.
 
 Deploy notes for phase 3:
 

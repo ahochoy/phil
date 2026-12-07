@@ -4,7 +4,7 @@
 // that says "set HHA-99 to urgent" can't steer a write in trusted mode, where nobody taps first.
 import { z } from "zod";
 import { type CodeReader, NotInstalledError } from "../code/github-code";
-import { getItemByExternal, type Project, type SourceKind } from "../db/repo";
+import { getItemByExternal, listRuns, type Project, type SourceKind } from "../db/repo";
 import type { SqlDb } from "../db/sql";
 import { ticketText } from "../judge/judge";
 import { type ChatTool, RESULT_CHARS } from "../model/tool-loop";
@@ -428,6 +428,32 @@ export function chatTools(ctx: ToolContext): ChatTool[] {
     run: (args: { query: string }) => readCode(ctx, (code) => code.search(args.query)),
   };
 
+  const prChecksTool: ChatTool = {
+    name: "get_pr_checks",
+    description:
+      "Read a pull request on the project's repo: its state, its CI checks, and for failed checks GitHub's annotations and the end of the job log. " +
+      "Give the PR number, or a ticket key to use the pull request Phil opened for that ticket. Use it to find out why a PR is failing.",
+    schema: z.object({
+      pr: z.number().int().positive().optional().describe("The pull request number"),
+      key: z.string().min(1).optional().describe("A ticket key, e.g. HHA-12 or #12, whose Phil pull request to read"),
+    }),
+    status: (args: { pr?: number; key?: string }) => (args.pr ? `Checking PR #${args.pr}…` : `Checking the pull request for ${args.key ?? "the ticket"}…`),
+    async run(args: { pr?: number; key?: string }) {
+      let prNumber = args.pr;
+      if (prNumber === undefined) {
+        if (!args.key) return "Error: give a PR number or a ticket key.";
+        const ticket = await adapter.findTicket(args.key);
+        if (!ticket) return noTicket(args.key);
+        const item = await getItemByExternal(ctx.db, ctx.project.id, ctx.project.sourceKind, ticket.externalId);
+        const runs = item ? await listRuns(ctx.db, item.id) : [];
+        prNumber = runs.filter((r) => r.prNumber !== null).at(-1)?.prNumber ?? undefined;
+        if (prNumber === undefined) return `Phil hasn't opened a pull request for ${ticket.externalKey}. Ask for the PR number.`;
+      }
+      const pr = prNumber;
+      return readCode(ctx, (code) => code.prChecks(pr));
+    },
+  };
+
   const updateTicket: ChatTool = {
     name: "update_ticket",
     description:
@@ -492,5 +518,5 @@ export function chatTools(ctx: ToolContext): ChatTool[] {
     },
   };
 
-  return [searchTickets, getTicket, listTickets, listPlanning, readCodeTool, searchCode, updateTicket, pickUp];
+  return [searchTickets, getTicket, listTickets, listPlanning, readCodeTool, searchCode, prChecksTool, updateTicket, pickUp];
 }

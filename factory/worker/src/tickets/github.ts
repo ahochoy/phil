@@ -247,7 +247,7 @@ export class NotInstalledError extends TicketApiError {
   }
 }
 
-export type GithubApiInit = { method?: string; body?: unknown; headers?: Record<string, string> };
+export type GithubApiInit = { method?: string; body?: unknown; headers?: Record<string, string>; redirect?: "follow" | "manual" };
 
 /**
  * The installation-token client for one repo, shared by the ticket adapter and the code reader so both
@@ -271,6 +271,7 @@ export function githubRepoApi(
       method: init.method ?? "GET",
       headers: { ...headersBase, ...init.headers, Authorization: `Bearer ${token}`, ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}) },
       body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+      ...(init.redirect ? { redirect: init.redirect } : {}),
     });
   }
 

@@ -4,7 +4,7 @@ import { beforeAll, describe, expect, test } from "vitest";
 import { changesThisChat, pendingChanges, type PickUp } from "../../src/chat/changes";
 import { chatTools, namedKeys, type ToolContext } from "../../src/chat/tools";
 import { NotInstalledError, type CodeReader } from "../../src/code/github-code";
-import { createProject, listEvents, type Project, upsertItem } from "../../src/db/repo";
+import { createProject, createRun, listEvents, type Project, updateRun, upsertItem } from "../../src/db/repo";
 import { d1Sql } from "../../src/db/sql";
 import type { ChatTool } from "../../src/model/tool-loop";
 import { ChangeRefusedError, type Ticket } from "../../src/tickets/types";
@@ -78,6 +78,7 @@ describe("chat tools", () => {
       "list_planning",
       "read_code",
       "search_code",
+      "get_pr_checks",
       "update_ticket",
       "pick_up",
     ]);
@@ -412,13 +413,46 @@ describe("chat tools", () => {
       search: async () => {
         throw new NotInstalledError("acme/tools");
       },
+      prChecks: async () => {
+        throw new NotInstalledError("acme/tools");
+      },
     };
     const failing = setup({ code: notInstalled });
     expect(await failing.run("read_code", { path: "src/a.ts" })).toBe(message);
     expect(await failing.run("search_code", { query: "limit" })).toBe(message);
+    expect(await failing.run("get_pr_checks", { pr: 4 })).toBe(message);
 
-    const working = setup({ code: { read: async (p) => `text of ${p}`, search: async (q) => `src/a.ts: ${q}` } });
+    const working = setup({ code: { read: async (p) => `text of ${p}`, search: async (q) => `src/a.ts: ${q}`, prChecks: async (n) => `checks of #${n}` } });
     expect(await working.run("read_code", { path: "src/a.ts" })).toBe("text of src/a.ts");
     expect(await working.run("search_code", { query: "limit" })).toBe("src/a.ts: limit");
+  });
+
+  test("get_pr_checks reads a PR by number, or the PR Phil opened for a ticket", async () => {
+    const code: CodeReader = { read: async () => "", search: async () => "", prChecks: async (n) => `checks of #${n}` };
+    const { run, adapter } = setup({ code });
+    expect(await run("get_pr_checks", { pr: 12 })).toBe("checks of #12");
+    expect(await run("get_pr_checks", {})).toBe("Error: give a PR number or a ticket key.");
+
+    const ticket = adapter.tickets[0];
+    expect(await run("get_pr_checks", { key: ticket.externalKey })).toBe(
+      `Phil hasn't opened a pull request for ${ticket.externalKey}. Ask for the PR number.`,
+    );
+
+    const { item } = await upsertItem(db, project.id, {
+      kind: "linear",
+      externalId: ticket.externalId,
+      externalKey: ticket.externalKey,
+      externalUrl: ticket.url,
+      title: ticket.title,
+    });
+    const runInput = { attempt: 1, budgetUsd: 1, branch: null };
+    const first = await createRun(db, item, runInput);
+    await updateRun(db, first.id, { prNumber: 40 });
+    const second = await createRun(db, item, { ...runInput, attempt: 2 });
+    await updateRun(db, second.id, { prNumber: 41 });
+    // A later run that never reached a PR doesn't hide the last one that did.
+    await createRun(db, item, { ...runInput, attempt: 3 });
+    expect(await run("get_pr_checks", { key: ticket.externalKey })).toBe("checks of #41");
+    expect(await run("get_pr_checks", { key: "NOPE-1" })).toMatch(/NOPE-1/);
   });
 });

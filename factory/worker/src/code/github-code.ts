@@ -1,5 +1,6 @@
 import type { Env } from "../env";
 import { githubRepoApi, NotInstalledError, sanitizeSearchText } from "../tickets/github";
+import { prChecks } from "./github-prs";
 
 export { NotInstalledError };
 
@@ -8,6 +9,8 @@ export type CodeReader = {
   read(path: string): Promise<string>;
   /** Up to 20 "path: matching line" lines, or matching paths when code search is unavailable. */
   search(query: string): Promise<string>;
+  /** A pull request's state, checks and the reasons its failed checks failed (code/github-prs.ts). */
+  prChecks(prNumber: number): Promise<string>;
 };
 
 export const CODE_CHARS = 8000;
@@ -82,5 +85,7 @@ export function codeReader(env: Env, repo: string, fetchImpl: typeof fetch = fet
       });
       return lines.length ? lines.join("\n") : "no matches";
     },
+
+    prChecks: (prNumber) => prChecks(env, repo, prNumber, fetchImpl),
   };
 }

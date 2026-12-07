@@ -254,7 +254,7 @@ function lazyCodeReader(env: Env, repo: string): CodeReader | null {
   if (!repo) return null;
   let reader: CodeReader | undefined;
   const get = () => (reader ??= codeReader(env, repo));
-  return { read: (path) => get().read(path), search: (query) => get().search(query) };
+  return { read: (path) => get().read(path), search: (query) => get().search(query), prChecks: (n) => get().prChecks(n) };
 }
 
 function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { onToken(t: string): void; onStatus(t: string): void }) {
