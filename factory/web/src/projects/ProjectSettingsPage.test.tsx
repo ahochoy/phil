@@ -28,7 +28,7 @@ const ticketSyncStub = (over: { saved?: boolean; settings?: TicketSyncSettings }
 /** The page inside a stand-in for ProjectLayout's outlet, which hands it the project. */
 function renderSettings(current: Project = project) {
   const replaceProject = vi.fn();
-  const context: ProjectContext = { project: current, items: [], reload: vi.fn(), openChat: vi.fn(), replaceProject };
+  const context: ProjectContext = { project: current, items: [], reload: vi.fn(), openChat: vi.fn(), replaceProject, chatReserve: null };
   render(
     <MantineProvider theme={theme} forceColorScheme="dark" env="test">
       <MemoryRouter initialEntries={["/projects/p1/settings"]}>

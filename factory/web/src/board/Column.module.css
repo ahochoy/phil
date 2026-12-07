@@ -1,7 +1,10 @@
-/* Column values from Board.dc.html. */
+/*
+ * Column values from Board.dc.html. An expanded column is a fixed 216 px, its width in the design at
+ * 1440 px, where all six fit; collapsing one no longer widens the others.
+ */
 .column {
   display: flex;
-  flex: 1 1 0;
+  flex: 0 0 216px;
   flex-direction: column;
   gap: 10px;
   min-width: 0;

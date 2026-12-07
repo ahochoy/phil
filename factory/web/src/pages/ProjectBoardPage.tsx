@@ -7,7 +7,7 @@ import { useProjectContext } from "./ProjectLayout";
  * (ItemView): stacked lanes, the chat and the item's agent sidebar.
  */
 export function ProjectBoardPage() {
-  const { project, items, reload, openChat } = useProjectContext();
+  const { project, items, reload, openChat, chatReserve } = useProjectContext();
   const navigate = useNavigate();
   const projectPath = `/projects/${encodeURIComponent(project.id)}`;
   return (
@@ -17,6 +17,7 @@ export function ProjectBoardPage() {
       onOpenItem={(id) => navigate(`${projectPath}/items/${encodeURIComponent(id)}`)}
       onChanged={reload}
       onReplyInChat={openChat}
+      reserveRight={chatReserve}
     />
   );
 }

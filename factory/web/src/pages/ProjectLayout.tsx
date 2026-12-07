@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, NavLink, Outlet, useMatch, useOutletContext, useParams } from "react-router";
 import { api, type Project, type QueueItem } from "../api";
 import { boardColumn, projectTone } from "../board/model";
-import { FloatingChat } from "../components/FloatingChat";
+import { chatReserve, FloatingChat } from "../components/FloatingChat";
+import { useChatSize } from "../components/useChatSize";
 import { OWNER_NAME, safeHref } from "../format";
 import { useHeaderCrumbs } from "../shell/headerCrumbs";
 import { usePolling } from "../usePolling";
@@ -18,7 +19,15 @@ const POLL_MS = 10_000;
  * A screen that saves the project hands the server's copy to `replaceProject`, so the frame (breadcrumbs,
  * Paused and Archived chips, repo links) shows it at once.
  */
-export type ProjectContext = { project: Project; items: QueueItem[]; reload(): void; openChat(): void; replaceProject(project: Project): void };
+export type ProjectContext = {
+  project: Project;
+  items: QueueItem[];
+  reload(): void;
+  openChat(): void;
+  replaceProject(project: Project): void;
+  /** While the floating chat is open, the room it covers at the right of the window (a CSS length). */
+  chatReserve: string | null;
+};
 
 export function useProjectContext(): ProjectContext {
   return useOutletContext<ProjectContext>();
@@ -74,6 +83,7 @@ export function ProjectLayout() {
   const [items, setItems] = useState<QueueItem[] | null>(null);
   const [itemsError, setItemsError] = useState<string | null>(null);
   const [chatOpen, setChatOpen] = useState(false);
+  const chatSize = useChatSize();
   // The item view shows the chat as a pane, so the floating one closes rather than reopen on the way back.
   useEffect(() => {
     if (itemView) setChatOpen(false);
@@ -157,7 +167,14 @@ export function ProjectLayout() {
   const repo = repoLink(project);
   const source = sourceLink(project, items ?? []);
   const context: ProjectContext | null = items
-    ? { project, items, reload: () => void loadItems(), openChat: () => setChatOpen(true), replaceProject: setProject }
+    ? {
+        project,
+        items,
+        reload: () => void loadItems(),
+        openChat: () => setChatOpen(true),
+        replaceProject: setProject,
+        chatReserve: chatOpen && !itemView ? chatReserve(chatSize.size) : null,
+      }
     : null;
 
   const layoutClass = itemView ? `${styles.layout} ${styles.fill}` : `${styles.layout} ${styles.roomForChat}`;
@@ -204,6 +221,7 @@ export function ProjectLayout() {
           waiting={(items ?? []).filter((item) => boardColumn(item) === "needs").length}
           open={chatOpen}
           onOpenChange={setChatOpen}
+          chatSize={chatSize}
         />
       )}
     </div>

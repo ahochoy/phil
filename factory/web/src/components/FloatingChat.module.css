@@ -58,18 +58,22 @@
   color: var(--text-3);
 }
 
-/* The chat as a panel on the right, sliding in like the agent sidebar (HANDOFF section 3). */
+/*
+ * The chat as a panel on the right, sliding in like the agent sidebar (HANDOFF section 3). It is anchored
+ * at the bottom right; its size comes from the resize handles as --chat-w and --chat-h (useChatSize.ts),
+ * kept within 70% of the window's width and the height below the header (88 px above, 24 px below).
+ * Without --chat-h it fills that height. chatReserve in FloatingChat.tsx repeats the width formula.
+ */
 .panel {
   position: fixed;
-  top: 88px;
   right: 24px;
   bottom: 24px;
   z-index: 20;
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
-  width: 420px;
-  max-width: calc(100vw - 32px);
+  width: min(var(--chat-w, 420px), 70vw, calc(100vw - 32px));
+  height: min(var(--chat-h, 100vh), calc(100vh - 112px));
   overflow: hidden;
   border: 1px solid var(--border-2);
   border-radius: var(--radius-panel);
@@ -93,6 +97,49 @@
   }
 }
 
+/* Resize handles: the left edge, the top edge and the top-left corner, inside the panel's border. */
+.resizeWidth,
+.resizeHeight,
+.resizeCorner {
+  position: absolute;
+  z-index: 1;
+  touch-action: none;
+}
+
+.resizeWidth {
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 6px;
+  cursor: ew-resize;
+}
+
+.resizeHeight {
+  top: 0;
+  right: 0;
+  left: 0;
+  height: 6px;
+  cursor: ns-resize;
+}
+
+.resizeCorner {
+  z-index: 2;
+  top: 0;
+  left: 0;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
+}
+
+.resizeWidth:hover,
+.resizeHeight:hover,
+.resizeWidth:focus-visible,
+.resizeHeight:focus-visible {
+  background: var(--blue-lt);
+  opacity: 0.5;
+  outline: none;
+}
+
 @media (max-width: 599px) {
   .button {
     right: 16px;
@@ -105,6 +152,13 @@
     bottom: 16px;
     left: 16px;
     width: auto;
-    max-width: none;
+    height: auto;
+  }
+
+  /* On a phone the chat fills the screen; there is nothing to resize. */
+  .resizeWidth,
+  .resizeHeight,
+  .resizeCorner {
+    display: none;
   }
 }

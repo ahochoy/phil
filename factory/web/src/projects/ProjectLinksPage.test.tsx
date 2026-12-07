@@ -11,7 +11,7 @@ import { ProjectLinksPage } from "./ProjectLinksPage";
 
 function renderLinks(current: Project) {
   const replaceProject = vi.fn();
-  const context: ProjectContext = { project: current, items: [], reload: vi.fn(), openChat: vi.fn(), replaceProject };
+  const context: ProjectContext = { project: current, items: [], reload: vi.fn(), openChat: vi.fn(), replaceProject, chatReserve: null };
   render(
     <MantineProvider theme={theme} forceColorScheme="dark" env="test">
       <MemoryRouter initialEntries={["/projects/p1/links"]}>

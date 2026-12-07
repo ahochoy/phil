@@ -1,5 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { type CSSProperties, useEffect, useRef, useState } from "react";
 import type { Project } from "../api";
+import { ChatResizeHandles } from "./ChatResizeHandles";
+import { type ChatSize, useChatSize } from "./useChatSize";
 import avatar from "../assets/phil-avatar.png";
 import { Button } from "../ui/Button";
 import { StatusShape } from "../ui/StatusShape";
@@ -13,13 +15,27 @@ type Props = {
   /** Pass both to open the panel from elsewhere (the board's Reply in chat); otherwise it keeps its own state. */
   open?: boolean;
   onOpenChange?(open: boolean): void;
+  /** The panel's size, when the page needs to know it (the board keeps room for it); otherwise its own. */
+  chatSize?: ReturnType<typeof useChatSize>;
 };
+
+/** The size as CSS variables; the stylesheet keeps it within the window (FloatingChat.module.css). */
+export function chatSizeStyle(size: ChatSize): CSSProperties {
+  return { "--chat-w": `${size.width}px`, ...(size.height !== null ? { "--chat-h": `${size.height}px` } : {}) } as CSSProperties;
+}
+
+/** The room the open chat takes at the right of the window, as a CSS length: its width plus its gap. */
+export function chatReserve(size: ChatSize): string {
+  return `calc(min(${size.width}px, 70vw, 100vw - 32px) + 24px)`;
+}
 
 /**
  * The project chat behind a floating button at the bottom right: Phil's bobbing avatar, `# <project>` and
  * the questions waiting, with a red ▲ when there are any. It opens the chat as a panel on the right.
  */
-export function FloatingChat({ project, waiting, open: controlled, onOpenChange }: Props) {
+export function FloatingChat({ project, waiting, open: controlled, onOpenChange, chatSize }: Props) {
+  const ownSize = useChatSize();
+  const sizing = chatSize ?? ownSize;
   const [own, setOwn] = useState(false);
   const open = controlled ?? own;
   const setOpen = (next: boolean) => {
@@ -45,11 +61,13 @@ export function FloatingChat({ project, waiting, open: controlled, onOpenChange 
         tabIndex={-1}
         aria-label="Project chat"
         className={styles.panel}
+        style={chatSizeStyle(sizing.size)}
         data-motion=""
         onKeyDown={(e) => {
           if (e.key === "Escape") setOpen(false);
         }}
       >
+        <ChatResizeHandles panelRef={panelRef} {...sizing} />
         <ChatPanel
           projectId={project.id}
           title={channel}

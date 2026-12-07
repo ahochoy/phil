@@ -49,11 +49,24 @@ describe("ProjectBoardPage", () => {
       "GET /api/projects/p1/items": { body: { items: [waiting] } },
       "POST /api/projects/p1/chats": { status: 201, body: { chat: { id: "c1" } } },
     });
+    localStorage.setItem("phil.chatSize", JSON.stringify({ width: 500, height: null }));
     renderAt("/projects/p1");
+    // Closed, the board keeps no room for the chat: the Done column is last.
+    const columns = (await screen.findByRole("region", { name: "Needs you" })).parentElement!;
+    expect(columns.lastElementChild).toHaveAccessibleName("Done");
+
     await userEvent.click(await screen.findByRole("button", { name: "Reply in chat" }));
     const panel = screen.getByRole("complementary", { name: "Project chat" });
     expect(within(panel).getByRole("heading", { name: "# Acme app" })).toBeInTheDocument();
     await waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
+    // Open, it keeps the chat's width (and its gap) so the last column can scroll clear of it.
+    const reserve = columns.lastElementChild as HTMLElement;
+    expect(reserve).toHaveAttribute("aria-hidden", "true");
+    // jsdom reorders the calc() terms, so check its parts.
+    expect(reserve.style.flexBasis).toMatch(/^calc\(/);
+    expect(reserve.style.flexBasis).toContain("min(500px, 70vw,");
+    expect(reserve.style.flexBasis).toContain("24px");
+    localStorage.removeItem("phil.chatSize");
   });
 
   it("switching projects while the old project's items are still loading doesn't show them", async () => {

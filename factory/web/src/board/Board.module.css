@@ -4,17 +4,35 @@
   gap: 22px;
 }
 
-/* Six columns side by side; below 900 px they stack. */
+/*
+ * Six columns side by side, each a fixed width (Column.module.css), scrolling sideways when they don't fit.
+ * Below 900 px they stack.
+ */
 .columns {
   display: flex;
   align-items: flex-start;
   gap: 14px;
+  overflow-x: auto;
+  padding-bottom: 8px;
+  scrollbar-color: var(--border-3) transparent;
+  scrollbar-width: thin;
+}
+
+/* Room after the last column while the chat is open, so every column can scroll clear of it. */
+.reserve {
+  flex-shrink: 0;
+  align-self: stretch;
 }
 
 @media (max-width: 899px) {
   .columns {
     flex-direction: column;
     align-items: stretch;
+    overflow-x: visible;
+  }
+
+  .reserve {
+    display: none;
   }
 }
 

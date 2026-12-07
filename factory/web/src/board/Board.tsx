@@ -23,10 +23,12 @@ export type BoardProps = {
   onChanged?(): void;
   /** Opens the project chat; without it, cards don't offer Reply in chat. */
   onReplyInChat?(): void;
+  /** Room to leave after the last column (a CSS length), so it can scroll out from under the open chat. */
+  reserveRight?: string | null;
 };
 
 /** A project's items in six status columns, with the column toggles and the Done window above them. */
-export function Board({ items, project, onOpenItem, onChanged, onReplyInChat }: BoardProps) {
+export function Board({ items, project, onOpenItem, onChanged, onReplyInChat, reserveRight }: BoardProps) {
   const prefs = useBoardPrefs(project.id);
   const now = Date.now();
   const placed = placeItems(items, prefs.window, now);
@@ -88,6 +90,7 @@ export function Board({ items, project, onOpenItem, onChanged, onReplyInChat }: 
             {content[column]}
           </Column>
         ))}
+        {reserveRight && <div aria-hidden="true" className={styles.reserve} style={{ flexBasis: reserveRight }} />}
       </div>
     </div>
   );
