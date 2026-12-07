@@ -293,6 +293,8 @@ async function setup(kind: "github" | "linear" = "github") {
     endedRuns: undefined as number[] | undefined,
     // Reading that spend fails (D1 unavailable).
     endedRunsFail: false,
+    // Reading a chat fails (a chat report can't be written).
+    chatRead: false,
   };
   const agentDb: SqlDb = {
     ...db,
@@ -308,6 +310,7 @@ async function setup(kind: "github" | "linear" = "github") {
         faults.projectRead--;
         throw new Error("D1 unavailable");
       }
+      if (faults.chatRead && sql.startsWith("SELECT * FROM chats")) throw new Error("D1 unavailable");
       return db.first<T>(sql, params);
     },
     async run(sql: string, params: unknown[]) {
@@ -2071,6 +2074,66 @@ describe("ProjectAgent: PR revisions", { timeout: 30_000 }, () => {
     await updateRun(db, revision.id, { status: "needs_you", questionKind: "budget", question: "Budget reached: raise it to go on" });
     await t.stub.runFinished(t.project.id);
     expect((await t.chatLines()).filter((line) => line === "The revision of PR #7 is waiting on its budget.")).toHaveLength(2);
+  });
+
+  test("a revision paused on a question tells the chat once, quoted as plain text; a build's question tells no chat", async () => {
+    const t = await revisionSetup();
+    const pid = t.project.id;
+    expect(await t.apply()).toMatchObject({ status: "applied" });
+    const [, revision] = await t.runsOf(t.item.id);
+    const before = (await t.updates()).length;
+    await updateRun(db, revision.id, { status: "needs_you", questionKind: "ask", question: "Should I keep the **old** helper? See [the docs](https://evil.test/x)." });
+    await t.stub.runFinished(pid);
+    await t.stub.runFinished(pid);
+
+    const asking = "The revision of PR #7 is asking: Should I keep the old helper? See the docs.";
+    expect((await t.chatLines()).filter((line) => line === asking)).toHaveLength(1);
+    expect(await t.reportsArrive(1)).toEqual([{ type: "reply", chatId: t.chat.id, text: asking }]);
+    expect(await t.updates()).toHaveLength(before);
+
+    // Answered, and paused again on the factory budget: told with the budget line.
+    await updateRun(db, revision.id, { status: "running", questionKind: null, question: null, round: revision.round + 1 });
+    await updateRun(db, revision.id, { status: "needs_you", questionKind: "factory_budget", question: "Paused: the factory budget is used up." });
+    await t.stub.runFinished(pid);
+    expect((await t.chatLines()).at(-1)).toBe("The revision of PR #7 is waiting on its budget.");
+
+    // A build's question: no chat hears it.
+    const lines = (await t.chatLines()).length;
+    const other = await t.existing("ready");
+    await updateRun(db, revision.id, { status: "stopped" });
+    await setItem(db, t.item.id, { state: "pr_open" });
+    await t.stub.requestBuild(pid, other.id);
+    const [build] = await t.runsOf(other.id);
+    await updateRun(db, build.id, { status: "needs_you", questionKind: "ask", question: "Which provider?" });
+    await t.stub.runFinished(pid);
+    expect(await t.chatLines()).toHaveLength(lines);
+  });
+
+  test("a chat report that can't be written is logged; the ticket still hears, and the next build starts", async () => {
+    const t = await revisionSetup();
+    const pid = t.project.id;
+    expect(await t.apply()).toMatchObject({ status: "applied" });
+    const [, revision] = await t.runsOf(t.item.id);
+    const next = await t.existing("ready");
+    await t.stub.requestBuild(pid, next.id);
+    expect(await t.runsOf(next.id)).toEqual([]);
+
+    await updateRun(db, revision.id, { status: "failed" });
+    await setItem(db, t.item.id, { state: "pr_open" });
+    t.faults.chatRead = true;
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await t.stub.runFinished(pid, t.ended(revision, "failed", { reason: "The pull request's branch is gone." }));
+      expect(logged).toHaveBeenCalledWith(
+        "revision.chat_report_failed",
+        expect.objectContaining({ runId: revision.id, itemId: t.item.id, chatId: t.chat.id, error: expect.stringContaining("D1 unavailable") }),
+      );
+    } finally {
+      logged.mockRestore();
+      t.faults.chatRead = false;
+    }
+    expect((await t.updates()).at(-1)).toMatchObject({ kind: "comment", payload_json: JSON.stringify({ body: "Revision failed: The pull request's branch is gone." }) });
+    expect(await t.runsOf(next.id)).toMatchObject([{ status: "running" }]);
   });
 
   test("a revision whose chat is gone, or that names none, still tells the ticket", async () => {

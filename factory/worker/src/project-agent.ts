@@ -69,6 +69,7 @@ import {
   type Item,
   type ItemState,
   type Project,
+  type Run,
   type Step,
   WORKING_STATES,
   appendEvent,
@@ -99,6 +100,7 @@ import {
   type FiledItem,
   appendAssistantTurn,
   chatHistory,
+  revisionAskReport,
   revisionBudgetReport,
   revisionChatReport,
   revisionDroppedReport,
@@ -250,6 +252,13 @@ export type ChatServerMessage =
   | ({ type: "history" } & ChatHistory)
   | { type: "error"; message: string };
 
+// A short key for a text (FNV-1a, hex), for report ids that must tell two texts apart.
+function textKey(text: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193);
+  return (h >>> 0).toString(16);
+}
+
 // What a chat socket keeps (serializeAttachment): the chat its page last spoke for.
 type SocketChat = { chatId: string };
 
@@ -292,6 +301,7 @@ export class ProjectAgent extends DurableObject<Env> {
     return this.onBuilds(projectId, async (d) => {
       if (ended) await this.onRevisionEnded(d, projectId, ended);
       else await this.reportRevisionPauses(projectId);
+      // The chat reports never throw (reportToChat), so the slot is always filled.
       await builds.pumpBuilds(d, projectId);
     });
   }
@@ -303,31 +313,59 @@ export class ProjectAgent extends DurableObject<Env> {
    */
   private async onRevisionEnded(d: builds.BuildDeps, projectId: string, ended: RevisionEnded): Promise<void> {
     await builds.endRevision(d, projectId, ended);
-    await this.reportToChat(projectId, ended.chatId, revisionChatReport(ended), `revision:${ended.runId}:ended`);
+    await this.reportToChat(projectId, ended.chatId, revisionChatReport(ended), `revision:${ended.runId}:ended`, { runId: ended.runId, itemId: ended.itemId });
   }
 
-  // A run gave up the slot without ending: a revision paused on its own budget tells the chat that asked (its
-  // pause sends no email and no ticket comment). Keyed by the run and the budget it reached, so the same pause
-  // is told once, and a pause after a raise is told again.
+  // A run gave up the slot without ending: a paused revision tells the chat that asked (its pause sends no
+  // email and no ticket comment). A pause on its own budget is keyed by the budget it reached, so a pause
+  // after a raise is told again; a question (or the factory budget) by the round it paused at and what it
+  // says. The same pause is told once.
   private async reportRevisionPauses(projectId: string): Promise<void> {
-    const paused = (await listProjectRuns(this.db, projectId, ["needs_you"])).filter((r) => r.kind === "revision" && r.questionKind === "budget");
+    let paused: Run[];
+    try {
+      paused = (await listProjectRuns(this.db, projectId, ["needs_you"])).filter((r) => r.kind === "revision");
+    } catch (err) {
+      console.error("revision.chat_report_failed", { projectId, error: errorMessage(err) });
+      return;
+    }
     for (const run of paused) {
-      const request = await builds.revisionRequest(this.ctx.storage, run.itemId);
+      const where = { runId: run.id, itemId: run.itemId };
+      let request: builds.RevisionRequest | undefined;
+      try {
+        request = await builds.revisionRequest(this.ctx.storage, run.itemId);
+      } catch (err) {
+        console.error("revision.chat_report_failed", { ...where, error: errorMessage(err) });
+        continue;
+      }
       if (!request || run.prNumber === null) continue;
-      await this.reportToChat(projectId, request.chatId, revisionBudgetReport(run.prNumber), `revision:${run.id}:budget:${run.budgetUsd}`);
+      if (run.questionKind === "budget") {
+        await this.reportToChat(projectId, request.chatId, revisionBudgetReport(run.prNumber), `revision:${run.id}:budget:${run.budgetUsd}`, where);
+      } else if (run.questionKind === "factory_budget") {
+        await this.reportToChat(projectId, request.chatId, revisionBudgetReport(run.prNumber), `revision:${run.id}:factory_budget:${run.round}`, where);
+      } else if (run.questionKind === "ask" && run.question) {
+        const id = `revision:${run.id}:ask:${run.round}:${textKey(run.question)}`;
+        await this.reportToChat(projectId, request.chatId, revisionAskReport(run.prNumber, run.question), id, where);
+      }
     }
   }
 
   /**
    * Phil's line in a chat from outside a turn (a background run reporting back): added to the chat's
    * conversation and sent to the chat's open pages as a `reply` naming the chat. Nothing when the chat is
-   * gone or none was named, or when the report (`id`) is there already.
+   * gone or none was named, or when the report (`id`) is there already. Best effort: it never throws, so a
+   * chat that can't be written to never holds up a run's ending or the build slot; a failure is logged for
+   * Phil's developers (`where` names the run).
    */
-  private async reportToChat(projectId: string, chatId: string, text: string, id: string): Promise<void> {
+  private async reportToChat(projectId: string, chatId: string, text: string, id: string, where: { runId?: string; itemId: string }): Promise<void> {
     if (!chatId) return;
-    const project = await getProject(this.db, projectId);
-    if (!project) return;
-    if (!(await appendAssistantTurn({ env: this.env, db: this.db, project }, chatId, text, id))) return;
+    try {
+      const project = await getProject(this.db, projectId);
+      if (!project) return;
+      if (!(await appendAssistantTurn({ env: this.env, db: this.db, project }, chatId, text, id))) return;
+    } catch (err) {
+      console.error("revision.chat_report_failed", { ...where, chatId, error: errorMessage(err) });
+      return;
+    }
     for (const ws of this.ctx.getWebSockets(projectId)) {
       if ((ws.deserializeAttachment() as SocketChat | null)?.chatId === chatId) send(ws, { type: "reply", chatId, text });
     }
@@ -342,7 +380,7 @@ export class ProjectAgent extends DurableObject<Env> {
     const itemId = runs.at(-1)?.itemId;
     if (!itemId) return;
     const dropped = await builds.endRevisionOfPr(this.builds(), itemId, prNumber, merged);
-    if (dropped) await this.reportToChat(project.id, dropped.chatId, revisionDroppedReport(prNumber, merged), `revision:${itemId}:${dropped.after}:dropped`);
+    if (dropped) await this.reportToChat(project.id, dropped.chatId, revisionDroppedReport(prNumber, merged), `revision:${itemId}:${dropped.after}:dropped`, { itemId });
   }
 
   /**

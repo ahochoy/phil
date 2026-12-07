@@ -731,6 +731,8 @@ export async function appendAssistantTurn(deps: Pick<ChatDeps, "env" | "db" | "p
   if (waiting !== null) {
     const after = await graph.getState(config);
     if (after.next.length === 1 && after.next[0] === waiting) await graph.invoke(null, config);
+    // For Phil's developers: the line is kept, but the thread no longer waits where it did.
+    else console.warn("chat.append_unexpected_next", { chatId, waiting, next: after.next });
   }
   return true;
 }
@@ -752,6 +754,12 @@ export function revisionDroppedReport(prNumber: number, merged: boolean): string
 /** What the chat that asked a revision hears when it pauses on its own budget. */
 export function revisionBudgetReport(prNumber: number): string {
   return `The revision of PR #${prNumber} is waiting on its budget.`;
+}
+
+/** What the chat that asked a revision hears when it pauses to ask a question. The question is the agent's: untrusted. */
+export function revisionAskReport(prNumber: number, question: string): string {
+  // Quoted as other agent text is (one plain line), keeping its own closing mark.
+  return `The revision of PR #${prNumber} is asking: ${plainPreview(question, REPORT_TEXT_CHARS)}`;
 }
 
 /**
