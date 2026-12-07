@@ -179,6 +179,11 @@ const ChatState = Annotation.Root({
     reducer: (old, added) => [...old, ...added.filter((s) => !old.some((o) => o.key === s.key))],
     default: () => [],
   }),
+  // PR numbers get_pr_checks returned in this chat, which the PR tools may target; it only grows.
+  prsSeen: Annotation<number[]>({
+    reducer: (old, added) => [...old, ...added.filter((n, i) => !old.includes(n) && added.indexOf(n) === i)],
+    default: () => [],
+  }),
 });
 type S = typeof ChatState.State;
 
@@ -336,8 +341,18 @@ function lazyCodeReader(env: Env, repo: string): CodeReader | null {
   if (!repo) return null;
   let reader: CodeReader | undefined;
   const get = () => (reader ??= codeReader(env, repo));
-  return { read: (path) => get().read(path), search: (query) => get().search(query), prChecks: (n) => get().prChecks(n) };
+  return {
+    read: (path) => get().read(path),
+    search: (query) => get().search(query),
+    prChecks: (n) => get().prChecks(n),
+    failedChecks: (n) => get().failedChecks(n),
+    rerunChecks: (n, which) => get().rerunChecks(n, which),
+  };
 }
+
+// The chat's code reader: the one the deps give (null for none), or the project's repo read lazily.
+const chatCode = (deps: Pick<ChatDeps, "env" | "project" | "code">): CodeReader | null =>
+  deps.code === undefined ? lazyCodeReader(deps.env, deps.project.repo) : deps.code;
 
 function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { onToken(t: string): void; onStatus(t: string): void }) {
   const { db, adapter, project } = deps;
@@ -347,7 +362,7 @@ function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { on
     deps.model
       ? deps.model(step)
       : makeChatModel(deps.env, { step, model: modelFor(step, project.settings), tag: { chat: chatId }, logPayloads: project.settings.logPayloads });
-  const code = deps.code === undefined ? lazyCodeReader(deps.env, project.repo) : deps.code;
+  const code = chatCode(deps);
 
   // Chat failures have no item; they're recorded item-less, with the chat, for Phil's developers.
   const logFailure = (step: string, err: unknown) => appendEvent(db, null, "chat_failed", { chatId, step, error: errorMessage(err) });
@@ -370,8 +385,10 @@ function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { on
         // tickets or code) never count.
         userText: state.messages.filter((m) => m.role === "user").map((m) => m.text),
         surfaced: [...state.surfaced],
+        prsSeen: new Set(state.prsSeen),
         turnChanges: [],
       };
+      const prsSeen = () => [...tools.prsSeen];
       const chatState = chatStateText(mode, state.surfaced, await changesThisChat(db, chatId));
       const model = modelFor("converse", project.settings);
       let prompt: BaseMessage[] = [];
@@ -394,7 +411,7 @@ function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { on
         // logged, and the reply isn't kept in the conversation the model reads.
         if (err instanceof FactoryBudgetError) {
           out.reply = refusalText(err.refusal, "chat");
-          return { goal: null, failed: true, surfaced: tools.surfaced };
+          return { goal: null, failed: true, surfaced: tools.surfaced, prsSeen: prsSeen() };
         }
         // A reply cut off part way isn't kept: the page drops what it showed when the error arrives.
         // Changes made before the failure are still reported.
@@ -405,7 +422,7 @@ function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { on
         if (err instanceof FactoryBudgetUnavailableError) out.error = BUDGET_UNAVAILABLE_TEXT;
         else if (hasImages(prompt) && /image/i.test(errorMessage(err))) out.error = IMAGE_REFUSAL_TEXT;
         else out.error = "I couldn't reply just now. Send that again and I'll pick it up.";
-        return { goal: null, failed: true, surfaced: tools.surfaced };
+        return { goal: null, failed: true, surfaced: tools.surfaced, prsSeen: prsSeen() };
       }
       // Pending while anything in the chat waits for Apply, older rows included, with this turn's
       // applied changes shown after them; done only when nothing waits.
@@ -422,7 +439,7 @@ function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { on
         if (err instanceof FactoryBudgetError) out.error = refusalText(err.refusal, "chat");
         else await logFailure("record_goal", err);
       }
-      return { messages: [turn], goal: verdict.goal, match: null, failed: false, surfaced: tools.surfaced };
+      return { messages: [turn], goal: verdict.goal, match: null, failed: false, surfaced: tools.surfaced, prsSeen: prsSeen() };
     })
     .addNode("listen", (): Partial<S> => {
       const answer = interrupt<string, MessageAnswer>("message");
@@ -591,7 +608,7 @@ async function changesTurn(deps: ChatDeps, chatId: string, action: "apply" | "ca
   }
   const shown = (await pendingChanges(db, chatId)).filter((r) => ids.includes(r.id));
   const rows = await applyRows(
-    { db, adapter: deps.adapter, pickUp: deps.pickUp, chatId, projectId: project.id, sourceKind: project.sourceKind },
+    { db, adapter: deps.adapter, pickUp: deps.pickUp, chatId, projectId: project.id, sourceKind: project.sourceKind, code: chatCode(deps) },
     shown,
   );
   // A failed row keeps the card open, with its error, so Apply can retry it; so does a row not on the

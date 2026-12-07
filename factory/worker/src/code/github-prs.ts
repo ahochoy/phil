@@ -1,7 +1,8 @@
 // A pull request's CI state for the chat's get_pr_checks tool: the PR, its check runs and commit
 // statuses, and for the failed checks GitHub's annotations and the end of the job log. Each part needs
 // its own GitHub App permission (Pull requests, Checks, Commit statuses, Actions), so a refusal of one
-// part is reported in the text, naming the permission, and the other parts still show.
+// part is reported in the text, naming the permission, and the other parts still show. Also the
+// rerun_checks change's GitHub calls (rerunChecks), which need Actions and Checks write.
 import type { Env } from "../env";
 import { githubRepoApi } from "../tickets/github";
 
@@ -39,8 +40,19 @@ type Pull = {
 };
 
 const refused = (status: number) => status === 401 || status === 403;
-const missing = (permission: string) =>
-  `Not shown: the GitHub App lacks the "${permission}: read" permission. Add it in the app's Permissions & events page, then accept it on the installation.`;
+const lacks = (permission: string, access: "read" | "read and write") =>
+  `the GitHub App lacks the "${permission}: ${access}" permission. Add it in the app's Permissions & events page, then accept it on the installation.`;
+const missing = (permission: string) => `Not shown: ${lacks(permission, "read")}`;
+
+/** GitHub refused a call for want of a GitHub App permission; the message names the permission to add. */
+export class GithubPermissionError extends Error {
+  name = "GithubPermissionError";
+}
+
+function permissionError(permission: string, access: "read" | "read and write"): GithubPermissionError {
+  const text = lacks(permission, access);
+  return new GithubPermissionError(text[0].toUpperCase() + text.slice(1));
+}
 
 // Log lines start with an ISO timestamp, and carry ANSI colour codes; both are noise to the model.
 function cleanLog(text: string): string[] {
@@ -139,4 +151,93 @@ export async function prChecks(env: Env, repo: string, prNumber: number, fetchIm
   if (failed.length > DETAILED_FAILURES) out.push("", `${failed.length - DETAILED_FAILURES} more failed checks not shown in detail.`);
 
   return out.join("\n");
+}
+
+// ---------- Rerunning checks ----------
+
+export type RerunWhich = "failed" | "all";
+/** What a rerun did: the checks rerun, the ones GitHub wouldn't rerequest, and the ones still running (left alone). */
+export type RerunResult = { rerun: string[]; skipped: string[]; inProgress: string[] };
+
+type WorkflowRun = { id: number; name: string | null; status: string; conclusion: string | null };
+type CheckSuite = {
+  id: number;
+  status: string;
+  conclusion: string | null;
+  latest_check_runs_count?: number;
+  app: { slug?: string; name?: string } | null;
+};
+
+// The PR's head commit, or an error the change row can show.
+async function prHead(api: ReturnType<typeof githubRepoApi>, repo: string, prNumber: number): Promise<string> {
+  const response = await api.api(`/repos/${repo}/pulls/${prNumber}`);
+  if (response.status === 404) throw new Error(`No pull request #${prNumber} in ${repo}.`);
+  if (refused(response.status)) throw permissionError("Pull requests", "read");
+  const pr = (await (await api.expectOk(response, "get pull request")).json()) as Pull;
+  return encodeURIComponent(pr.head.sha);
+}
+
+/** The names of the PR head's failed check runs, for the rerun row's "from". Empty when Checks can't be read. */
+export async function failedChecks(env: Env, repo: string, prNumber: number, fetchImpl: typeof fetch = fetch): Promise<string[]> {
+  const gh = githubRepoApi(env, repo, fetchImpl);
+  const sha = await prHead(gh, repo, prNumber);
+  const response = await gh.api(`/repos/${repo}/commits/${sha}/check-runs?per_page=100`);
+  if (refused(response.status)) return [];
+  const { check_runs: runs } = (await (await gh.expectOk(response, "list check runs")).json()) as { check_runs: CheckRun[] };
+  const names = runs.filter((r) => r.status === "completed" && r.conclusion !== null && FAILED.has(r.conclusion)).map((r) => r.name);
+  return [...new Set(names)];
+}
+
+/**
+ * Reruns the PR head's checks: GitHub Actions workflow runs through the Actions API (only the failed jobs
+ * of failed runs with `failed`, every completed run with `all`), and other apps' check suites by asking
+ * GitHub to rerequest them. Nothing still running is touched. A suite GitHub won't rerequest for this
+ * app (422) is listed as skipped. A missing permission throws GithubPermissionError naming it.
+ */
+export async function rerunChecks(env: Env, repo: string, prNumber: number, which: RerunWhich, fetchImpl: typeof fetch = fetch): Promise<RerunResult> {
+  const gh = githubRepoApi(env, repo, fetchImpl);
+  const { api, expectOk } = gh;
+  const sha = await prHead(gh, repo, prNumber);
+  const result: RerunResult = { rerun: [], skipped: [], inProgress: [] };
+  const wanted = (status: string, conclusion: string | null) => status === "completed" && (which === "all" || (conclusion !== null && FAILED.has(conclusion)));
+
+  const runsResponse = await api(`/repos/${repo}/actions/runs?head_sha=${sha}&per_page=100`);
+  if (refused(runsResponse.status)) throw permissionError("Actions", "read and write");
+  const { workflow_runs: runs } = (await (await expectOk(runsResponse, "list workflow runs")).json()) as { workflow_runs: WorkflowRun[] };
+  for (const run of runs) {
+    const name = run.name ?? `workflow run ${run.id}`;
+    if (run.status !== "completed") {
+      result.inProgress.push(name);
+      continue;
+    }
+    if (!wanted(run.status, run.conclusion)) continue;
+    const path = which === "all" ? "rerun" : "rerun-failed-jobs";
+    const response = await api(`/repos/${repo}/actions/runs/${run.id}/${path}`, { method: "POST" });
+    if (refused(response.status)) throw permissionError("Actions", "read and write");
+    await expectOk(response, "rerun workflow run");
+    result.rerun.push(name);
+  }
+
+  const suitesResponse = await api(`/repos/${repo}/commits/${sha}/check-suites?per_page=100`);
+  if (refused(suitesResponse.status)) throw permissionError("Checks", "read and write");
+  const { check_suites: suites } = (await (await expectOk(suitesResponse, "list check suites")).json()) as { check_suites: CheckSuite[] };
+  for (const suite of suites) {
+    // Actions' suites were rerun above; a suite with no check runs is one an app never ran on this commit.
+    if (suite.app?.slug === "github-actions" || suite.latest_check_runs_count === 0) continue;
+    const name = suite.app?.name ?? suite.app?.slug ?? `check suite ${suite.id}`;
+    if (suite.status !== "completed") {
+      result.inProgress.push(name);
+      continue;
+    }
+    if (!wanted(suite.status, suite.conclusion)) continue;
+    const response = await api(`/repos/${repo}/check-suites/${suite.id}/rerequest`, { method: "POST" });
+    if (refused(response.status)) throw permissionError("Checks", "read and write");
+    if (response.status === 422) {
+      result.skipped.push(name);
+      continue;
+    }
+    await expectOk(response, "rerequest check suite");
+    result.rerun.push(name);
+  }
+  return result;
 }

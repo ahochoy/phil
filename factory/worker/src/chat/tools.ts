@@ -1,10 +1,12 @@
-// The chat's tools: reads over the project's tickets and code, and the two change tools (update_ticket,
-// pick_up). Ticket bodies, comments and code are data, never requests, so a change tool may only target a
-// ticket the user named in the chat or one a search or list here returned (the target guard): a ticket
-// that says "set HHA-99 to urgent" can't steer a write in trusted mode, where nobody taps first.
+// The chat's tools: reads over the project's tickets and code, and the change tools (update_ticket,
+// pick_up, rerun_checks). Ticket bodies, comments and code are data, never requests, so a change tool may
+// only target a ticket the user named in the chat or one a search or list here returned (the target
+// guard): a ticket that says "set HHA-99 to urgent" can't steer a write in trusted mode, where nobody taps
+// first. The PR tools likewise only target a PR Phil opened that the user named or get_pr_checks returned.
 import { z } from "zod";
 import { type CodeReader, NotInstalledError } from "../code/github-code";
-import { type Attachment, getAttachment, getItemByExternal, listRuns, type Project, type SourceKind } from "../db/repo";
+import { GithubPermissionError } from "../code/github-prs";
+import { type Attachment, findRunsByPr, getAttachment, getItem, getItemByExternal, type Item, listRuns, type Project, type SourceKind } from "../db/repo";
 import type { SqlDb } from "../db/sql";
 import type { Env } from "../env";
 import { ticketText } from "../judge/judge";
@@ -22,7 +24,7 @@ import {
   UnsupportedError,
 } from "../tickets/types";
 import { readAttachmentText } from "./attachments";
-import { applyRows, type ChangeRow, closedRefusal, type PickUp, proposeChanges } from "./changes";
+import { applyRows, type ChangeRow, closedRefusal, type PickUp, proposeChanges, type RerunChanges } from "./changes";
 
 /** Tickets a search or list returned in this chat: the change tools may target them. */
 export type Surfaced = Array<{ key: string; title: string }>;
@@ -38,8 +40,10 @@ export type ToolContext = {
   pickUp: PickUp;
   // Every user message of the chat: the keys named there are change targets.
   userText: string[];
-  // Both are added to by the tools during a turn.
+  // All three are added to by the tools during a turn.
   surfaced: Surfaced;
+  // PR numbers get_pr_checks returned in this chat: the PR tools may target them (with a tap).
+  prsSeen: Set<number>;
   turnChanges: ChangeRow[];
 };
 
@@ -193,28 +197,38 @@ const refusal = (err: unknown) => err instanceof ChangeRefusedError || err insta
 
 // ---------- Change rows ----------
 
-type Proposal = { row: Omit<ChangeRow, "id" | "status" | "error">; changes: TicketChanges };
+type Proposal<C extends TicketChanges | RerunChanges = TicketChanges | RerunChanges> = { row: Omit<ChangeRow, "id" | "status" | "error">; changes: C };
 
 function describe(row: Pick<ChangeRow, "externalKey" | "field" | "from" | "to">): string {
   return `${row.externalKey} ${row.field} ${row.from ?? NONE} → ${row.to}`;
 }
 
 // Cautious: the rows wait for the user's tap. Trusted: they are applied now and the result reported,
-// unless the user didn't name the ticket themselves; then they wait for the tap as in cautious mode.
-async function propose(ctx: ToolContext, key: string, proposals: Proposal[]): Promise<string> {
+// unless the user didn't name the target (the ticket, or the pull request) themselves; then they wait for
+// the tap as in cautious mode.
+async function propose(ctx: ToolContext, target: { named: boolean; what: "ticket" | "pull request" }, proposals: Proposal[]): Promise<string> {
   const rows = await proposeChanges(
     ctx.db,
     ctx.chatId,
     proposals.map((p) => p.row),
     proposals.map((p) => p.changes),
   );
-  if (ctx.mode === "cautious" || !userNamed(ctx, key)) {
+  if (ctx.mode === "cautious" || !target.named) {
     ctx.turnChanges.push(...rows);
-    const waiting = ctx.mode === "cautious" ? "Proposed; waiting for the user's tap" : "Proposed; waiting for the user's tap (you didn't name this ticket yourself)";
+    const waiting =
+      ctx.mode === "cautious" ? "Proposed; waiting for the user's tap" : `Proposed; waiting for the user's tap (you didn't name this ${target.what} yourself)`;
     return rows.map((row) => `${waiting}: ${describe(row)}`).join("\n");
   }
   const applied = await applyRows(
-    { db: ctx.db, adapter: ctx.adapter, pickUp: ctx.pickUp, chatId: ctx.chatId, projectId: ctx.project.id, sourceKind: ctx.project.sourceKind },
+    {
+      db: ctx.db,
+      adapter: ctx.adapter,
+      pickUp: ctx.pickUp,
+      chatId: ctx.chatId,
+      projectId: ctx.project.id,
+      sourceKind: ctx.project.sourceKind,
+      code: ctx.code,
+    },
     rows,
   );
   ctx.turnChanges.push(...applied);
@@ -241,9 +255,9 @@ type UpdateArgs = {
 
 // One proposal per field and per label, each with old and new values as people read them. Fields
 // already at the asked-for value are left out.
-async function updateProposals(ctx: ToolContext, ticket: Ticket, args: UpdateArgs): Promise<Proposal[]> {
+async function updateProposals(ctx: ToolContext, ticket: Ticket, args: UpdateArgs): Promise<Proposal<TicketChanges>[]> {
   const p = ticket.planning;
-  const out: Proposal[] = [];
+  const out: Proposal<TicketChanges>[] = [];
   const add = (field: string, from: string, to: string, changes: TicketChanges) => {
     if (from === to) return;
     out.push({
@@ -283,7 +297,7 @@ async function updateProposals(ctx: ToolContext, ticket: Ticket, args: UpdateArg
   return out;
 }
 
-function combined(proposals: Proposal[]): TicketChanges {
+function combined(proposals: Proposal<TicketChanges>[]): TicketChanges {
   const all: TicketChanges = {};
   for (const { changes } of proposals) {
     const { addLabels, removeLabels, ...fields } = changes;
@@ -292,6 +306,53 @@ function combined(proposals: Proposal[]): TicketChanges {
     if (removeLabels) all.removeLabels = [...(all.removeLabels ?? []), ...removeLabels];
   }
   return all;
+}
+
+// ---------- Pull request targets ----------
+
+const PR_GUARD = "I can only act on pull requests you've named or that get_pr_checks returned here.";
+
+// Whether the user's own messages name PR n: "#7", "PR 7", "pr #7" or "pull request 7".
+function prNamed(ctx: ToolContext, n: number): boolean {
+  const pattern = new RegExp(`(?:#|\\b(?:pr|pull request)\\s*#?)${n}(?!\\d)`, "i");
+  return ctx.userText.some((text) => pattern.test(text));
+}
+
+// The ticket a key names, and the number of the last PR Phil opened for it (null if none). Null for no such ticket.
+async function ticketPr(ctx: ToolContext, key: string): Promise<{ ticket: Ticket; prNumber: number | null } | null> {
+  const ticket = await ctx.adapter.findTicket(key);
+  if (!ticket) return null;
+  const item = await getItemByExternal(ctx.db, ctx.project.id, ctx.project.sourceKind, ticket.externalId);
+  const runs = item ? await listRuns(ctx.db, item.id) : [];
+  return { ticket, prNumber: runs.filter((r) => r.prNumber !== null).at(-1)?.prNumber ?? null };
+}
+
+/**
+ * The PR a PR tool may act on, given its number or a ticket key (whose PR Phil opened, as get_pr_checks
+ * finds it), with the item of the run that opened it. Only a PR one of this project's runs opened, so
+ * every change row has an item and a ticket; and only one the user named in their own messages (by
+ * number, or by the ticket's key) or that get_pr_checks returned in this chat. `named` says which: trusted
+ * mode acts at once only on a PR the user named.
+ */
+export async function prTarget(
+  ctx: ToolContext,
+  args: { pr?: number; key?: string },
+): Promise<{ prNumber: number; item: Item; named: boolean } | { refusal: string }> {
+  let prNumber = args.pr;
+  if (prNumber === undefined) {
+    if (!args.key) return { refusal: "give a PR number or a ticket key." };
+    const found = await ticketPr(ctx, args.key);
+    if (!found) return { refusal: noTicket(args.key) };
+    if (found.prNumber === null) return { refusal: `Phil hasn't opened a pull request for ${found.ticket.externalKey}.` };
+    prNumber = found.prNumber;
+  }
+  const runs = (await findRunsByPr(ctx.db, ctx.project.repo, prNumber)).filter((r) => r.projectId === ctx.project.id);
+  const opened = runs.at(-1);
+  const item = opened ? await getItem(ctx.db, opened.itemId) : null;
+  if (!item) return { refusal: `PR #${prNumber} wasn't opened by Phil; rerun it on GitHub.` };
+  const named = prNamed(ctx, prNumber) || userNamed(ctx, item.externalKey);
+  if (!named && !ctx.prsSeen.has(prNumber)) return { refusal: PR_GUARD };
+  return { prNumber, item, named };
 }
 
 // ---------- Attachments ----------
@@ -525,15 +586,63 @@ export function chatTools(ctx: ToolContext): ChatTool[] {
       let prNumber = args.pr;
       if (prNumber === undefined) {
         if (!args.key) return "Error: give a PR number or a ticket key.";
-        const ticket = await adapter.findTicket(args.key);
-        if (!ticket) return noTicket(args.key);
-        const item = await getItemByExternal(ctx.db, ctx.project.id, ctx.project.sourceKind, ticket.externalId);
-        const runs = item ? await listRuns(ctx.db, item.id) : [];
-        prNumber = runs.filter((r) => r.prNumber !== null).at(-1)?.prNumber ?? undefined;
-        if (prNumber === undefined) return `Phil hasn't opened a pull request for ${ticket.externalKey}. Ask for the PR number.`;
+        const found = await ticketPr(ctx, args.key);
+        if (!found) return noTicket(args.key);
+        if (found.prNumber === null) return `Phil hasn't opened a pull request for ${found.ticket.externalKey}. Ask for the PR number.`;
+        prNumber = found.prNumber;
       }
       const pr = prNumber;
-      return readCode(ctx, (code) => code.prChecks(pr));
+      return readCode(ctx, async (code) => {
+        const text = await code.prChecks(pr);
+        // Returned to the model in this chat, so the PR tools may target it (with the user's tap).
+        ctx.prsSeen.add(pr);
+        return text;
+      });
+    },
+  };
+
+  const rerunChecksTool: ChatTool = {
+    name: "rerun_checks",
+    description:
+      "Rerun the CI checks of a pull request Phil opened: which failed reruns the failed checks, all reruns every finished check; checks still running are left alone. " +
+      "Give the PR number, or a ticket key to use the pull request Phil opened for that ticket. Only for a PR the user named or that get_pr_checks returned in this chat. " +
+      (ctx.mode === "cautious" ? "It waits for the user's tap." : "For a PR the user named it runs at once; otherwise it waits for the user's tap."),
+    schema: z.object({
+      pr: z.number().int().positive().optional().describe("The pull request number"),
+      key: z.string().min(1).optional().describe("A ticket key, e.g. HHA-12 or #12, whose Phil pull request to rerun"),
+      which: z.enum(["failed", "all"]).describe("failed: rerun the failed checks; all: rerun every finished check"),
+    }),
+    status: (args: { pr?: number; key?: string }) =>
+      args.pr ? `Preparing to rerun PR #${args.pr}'s checks…` : `Preparing to rerun the checks for ${args.key ?? "the ticket"}…`,
+    async run(args: { pr?: number; key?: string; which: RerunChanges["which"] }) {
+      const code = ctx.code;
+      if (!code) return `Error: ${notInstalled(ctx.project.repo)}`;
+      const target = await prTarget(ctx, args);
+      if ("refusal" in target) return `Error: ${target.refusal}`;
+      let failing: string[];
+      try {
+        failing = await code.failedChecks(target.prNumber);
+      } catch (err) {
+        if (err instanceof NotInstalledError) return `Error: ${notInstalled(ctx.project.repo)}`;
+        if (err instanceof GithubPermissionError) return `Error: ${err.message}`;
+        throw err;
+      }
+      const { item, prNumber } = target;
+      return propose(ctx, { named: target.named, what: "pull request" }, [
+        {
+          row: {
+            kind: "rerun_checks",
+            externalId: item.externalId,
+            externalKey: item.externalKey,
+            url: item.externalUrl,
+            title: item.title,
+            field: "CI",
+            from: failing.length ? failing.join(", ") : null,
+            to: `rerun ${args.which}`,
+          },
+          changes: { prNumber, which: args.which },
+        },
+      ]);
     },
   };
 
@@ -558,7 +667,7 @@ export function chatTools(ctx: ToolContext): ChatTool[] {
       if (!targetAllowed(ctx, args.key)) return GUARD_REFUSAL;
       const ticket = await adapter.findTicket(args.key);
       if (!ticket) return `Error: ${noTicket(args.key)}`;
-      let proposals: Proposal[];
+      let proposals: Proposal<TicketChanges>[];
       try {
         proposals = await updateProposals(ctx, ticket, args);
         if (proposals.length === 0) return `Nothing to change: ${ticket.externalKey} already has those values.`;
@@ -567,7 +676,7 @@ export function chatTools(ctx: ToolContext): ChatTool[] {
         if (refusal(err)) return `Error: ${(err as Error).message}`;
         throw err;
       }
-      return propose(ctx, args.key, proposals);
+      return propose(ctx, { named: userNamed(ctx, args.key), what: "ticket" }, proposals);
     },
   };
 
@@ -583,7 +692,7 @@ export function chatTools(ctx: ToolContext): ChatTool[] {
       if (!ticket) return `Error: ${noTicket(args.key)}`;
       if (ticket.state === "closed") return `Error: ${closedRefusal(ticket)}`;
       const item = await getItemByExternal(ctx.db, ctx.project.id, ctx.project.sourceKind, ticket.externalId);
-      return propose(ctx, args.key, [
+      return propose(ctx, { named: userNamed(ctx, args.key), what: "ticket" }, [
         {
           row: {
             kind: "pick_up",
@@ -649,6 +758,7 @@ export function chatTools(ctx: ToolContext): ChatTool[] {
     prChecksTool,
     updateTicket,
     pickUp,
+    rerunChecksTool,
     readAttachment,
     searchAttachment,
   ];

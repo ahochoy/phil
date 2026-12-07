@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from "vitest";
-import { logExcerpt, prChecks } from "../../src/code/github-prs";
+import { GithubPermissionError, logExcerpt, prChecks, rerunChecks } from "../../src/code/github-prs";
 import type { Env } from "../../src/env";
 import { clearInstallationTokenCache } from "../../src/tickets/github";
 
@@ -126,6 +126,84 @@ describe("prChecks", () => {
   test("says when the PR doesn't exist", async () => {
     const { impl } = makeFetch({ [`${API}/pulls/9`]: () => json({ message: "Not Found" }, 404) });
     expect(await prChecks(await fakeEnv(), "acme/widgets", 9, impl)).toBe("No pull request #9 in acme/widgets.");
+  });
+});
+
+describe("rerunChecks", () => {
+  beforeEach(() => clearInstallationTokenCache());
+
+  const workflowRuns = () =>
+    json({
+      workflow_runs: [
+        { id: 11, name: "CI", status: "completed", conclusion: "failure" },
+        { id: 12, name: "Lint", status: "completed", conclusion: "success" },
+        { id: 13, name: "Deploy", status: "in_progress", conclusion: null },
+      ],
+    });
+  const suites = () =>
+    json({
+      check_suites: [
+        // The Actions suites are rerun through the workflow runs above, not rerequested.
+        { id: 21, status: "completed", conclusion: "failure", latest_check_runs_count: 1, app: { slug: "github-actions", name: "GitHub Actions" } },
+        { id: 22, status: "completed", conclusion: "failure", latest_check_runs_count: 1, app: { slug: "vercel", name: "Vercel" } },
+        { id: 23, status: "completed", conclusion: "failure", latest_check_runs_count: 2, app: { slug: "codecov", name: "Codecov" } },
+        { id: 24, status: "completed", conclusion: "success", latest_check_runs_count: 1, app: { slug: "sonar", name: "Sonar" } },
+      ],
+    });
+  const routes = (extra: Record<string, () => Response> = {}) => ({
+    [`${API}/pulls/7`]: pull,
+    [`${API}/actions/runs`]: workflowRuns,
+    [`${API}/commits/${SHA}/check-suites`]: suites,
+    [`${API}/actions/runs/11/rerun-failed-jobs`]: () => new Response(null, { status: 201 }),
+    [`${API}/actions/runs/11/rerun`]: () => new Response(null, { status: 201 }),
+    [`${API}/actions/runs/12/rerun`]: () => new Response(null, { status: 201 }),
+    [`${API}/check-suites/22/rerequest`]: () => new Response(null, { status: 201 }),
+    [`${API}/check-suites/23/rerequest`]: () => json({ message: "Unprocessable" }, 422),
+    [`${API}/check-suites/24/rerequest`]: () => new Response(null, { status: 201 }),
+    ...extra,
+  });
+  const posts = (calls: Call[]) => calls.filter((c) => c.method === "POST" && c.url.host === "api.github.com" && !c.url.pathname.startsWith("/app/")).map((c) => c.url.pathname);
+
+  test("with failed, reruns the failed workflow runs' jobs and rerequests the other failed suites", async () => {
+    const { calls, impl } = makeFetch(routes());
+    const result = await rerunChecks(await fakeEnv(), "acme/widgets", 7, "failed", impl);
+
+    const runsCall = calls.find((c) => c.url.pathname === "/repos/acme/widgets/actions/runs")!;
+    expect(runsCall.url.searchParams.get("head_sha")).toBe(SHA);
+    expect(posts(calls)).toEqual([
+      "/repos/acme/widgets/actions/runs/11/rerun-failed-jobs",
+      "/repos/acme/widgets/check-suites/22/rerequest",
+      "/repos/acme/widgets/check-suites/23/rerequest",
+    ]);
+    expect(result).toEqual({ rerun: ["CI", "Vercel"], skipped: ["Codecov"], inProgress: ["Deploy"] });
+  });
+
+  test("with all, reruns every completed workflow run, and never one in progress", async () => {
+    const { calls, impl } = makeFetch(routes());
+    const result = await rerunChecks(await fakeEnv(), "acme/widgets", 7, "all", impl);
+    expect(posts(calls)).toEqual([
+      "/repos/acme/widgets/actions/runs/11/rerun",
+      "/repos/acme/widgets/actions/runs/12/rerun",
+      "/repos/acme/widgets/check-suites/22/rerequest",
+      "/repos/acme/widgets/check-suites/23/rerequest",
+      "/repos/acme/widgets/check-suites/24/rerequest",
+    ]);
+    expect(posts(calls).some((p) => p.includes("/runs/13/"))).toBe(false);
+    expect(result).toEqual({ rerun: ["CI", "Lint", "Vercel", "Sonar"], skipped: ["Codecov"], inProgress: ["Deploy"] });
+  });
+
+  test("throws a permission error naming Actions: read and write on a 403", async () => {
+    const { impl } = makeFetch(routes({ [`${API}/actions/runs/11/rerun-failed-jobs`]: () => json({ message: "Resource not accessible by integration" }, 403) }));
+    const err = await rerunChecks(await fakeEnv(), "acme/widgets", 7, "failed", impl).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(GithubPermissionError);
+    expect((err as Error).message).toContain('"Actions: read and write"');
+  });
+
+  test("throws a permission error naming Checks: read and write when a rerequest is refused", async () => {
+    const { impl } = makeFetch(routes({ [`${API}/check-suites/22/rerequest`]: () => json({ message: "Resource not accessible by integration" }, 403) }));
+    const err = await rerunChecks(await fakeEnv(), "acme/widgets", 7, "failed", impl).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(GithubPermissionError);
+    expect((err as Error).message).toContain('"Checks: read and write"');
   });
 });
 

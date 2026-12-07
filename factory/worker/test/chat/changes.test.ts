@@ -2,6 +2,8 @@ import { applyD1Migrations, type D1Migration } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeAll, expect, test } from "vitest";
 import { applyRows, cancelRows, changesCard, changesThisChat, pendingChanges, proposeChanges, type PickUp } from "../../src/chat/changes";
+import type { CodeReader } from "../../src/code/github-code";
+import { GithubPermissionError } from "../../src/code/github-prs";
 import { createProject, type Project } from "../../src/db/repo";
 import { d1Sql } from "../../src/db/sql";
 import { FakeTicketAdapter, linearTicket } from "../support/fake-ticket-adapter";
@@ -321,6 +323,64 @@ test("an interrupted row can be cancelled or replaced by a new proposal", async 
     ["HHA-2", "High", "cancelled"],
     ["HHA-2", "Low", "pending"],
   ]);
+});
+
+const rerunRow = (n: number) => ({
+  kind: "rerun_checks" as const,
+  externalId: `issue-${n}`,
+  externalKey: `HHA-${n}`,
+  url: `https://linear.app/acme/issue/HHA-${n}`,
+  title: `Ticket ${n}`,
+  field: "CI",
+  from: "test",
+  to: "rerun failed",
+});
+
+function rerunCode(rerun: CodeReader["rerunChecks"]) {
+  const calls: Array<[number, string]> = [];
+  const code: CodeReader = {
+    read: async () => "",
+    search: async () => "",
+    prChecks: async () => "",
+    failedChecks: async () => [],
+    rerunChecks: async (prNumber, which) => {
+      calls.push([prNumber, which]);
+      return rerun(prNumber, which);
+    },
+  };
+  return { code, calls };
+}
+
+test("applying a rerun_checks row reruns the PR's checks and lists what was rerun", async () => {
+  const chatId = crypto.randomUUID();
+  const adapter = new FakeTicketAdapter();
+  const { code, calls } = rerunCode(async () => ({ rerun: ["CI", "Vercel"], skipped: ["Codecov"], inProgress: ["Deploy"] }));
+  const rows = await proposeChanges(db, chatId, [rerunRow(5)], [{ prNumber: 7, which: "failed" }]);
+  const after = await applyRows({ db, adapter, pickUp, chatId, projectId: project.id, sourceKind: "linear", code }, rows);
+
+  expect(calls).toEqual([[7, "failed"]]);
+  expect(after.map((r) => [r.kind, r.status, r.to])).toEqual([
+    ["rerun_checks", "applied", "reran CI, Vercel; GitHub won't let Phil rerun Codecov; still running: Deploy"],
+  ]);
+  expect(adapter.updates).toEqual([]);
+  const events = await db.all<{ detail_json: string }>("SELECT detail_json FROM item_events WHERE kind = 'ticket_changed' AND detail_json LIKE ?", [
+    `%${chatId}%`,
+  ]);
+  expect(events.map((e) => JSON.parse(e.detail_json))).toEqual([
+    { chatId, externalKey: "HHA-5", field: "CI", from: "test", to: "reran CI, Vercel; GitHub won't let Phil rerun Codecov; still running: Deploy" },
+  ]);
+});
+
+test("a rerun_checks row the GitHub App lacks the permission for fails with the message", async () => {
+  const chatId = crypto.randomUUID();
+  const message = 'The GitHub App lacks the "Actions: read and write" permission.';
+  const { code } = rerunCode(async () => {
+    throw new GithubPermissionError(message);
+  });
+  const rows = await proposeChanges(db, chatId, [rerunRow(6)], [{ prNumber: 8, which: "all" }]);
+  const after = await applyRows({ db, adapter: new FakeTicketAdapter(), pickUp, chatId, projectId: project.id, sourceKind: "linear", code }, rows);
+  expect(after.map((r) => [r.status, r.error])).toEqual([["failed", message]]);
+  expect((await pendingChanges(db, chatId)).map((r) => r.status)).toEqual(["failed"]);
 });
 
 test("rows from another chat are not applied", async () => {

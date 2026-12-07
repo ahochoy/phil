@@ -1,6 +1,6 @@
 import type { Env } from "../env";
 import { githubRepoApi, NotInstalledError, sanitizeSearchText } from "../tickets/github";
-import { prChecks } from "./github-prs";
+import { failedChecks, prChecks, type RerunResult, type RerunWhich, rerunChecks } from "./github-prs";
 
 export { NotInstalledError };
 
@@ -11,6 +11,10 @@ export type CodeReader = {
   search(query: string): Promise<string>;
   /** A pull request's state, checks and the reasons its failed checks failed (code/github-prs.ts). */
   prChecks(prNumber: number): Promise<string>;
+  /** The names of a pull request's failed checks on its head commit. */
+  failedChecks(prNumber: number): Promise<string[]>;
+  /** Reruns a pull request's checks (code/github-prs.ts); throws GithubPermissionError for a missing permission. */
+  rerunChecks(prNumber: number, which: RerunWhich): Promise<RerunResult>;
 };
 
 export const CODE_CHARS = 8000;
@@ -87,5 +91,7 @@ export function codeReader(env: Env, repo: string, fetchImpl: typeof fetch = fet
     },
 
     prChecks: (prNumber) => prChecks(env, repo, prNumber, fetchImpl),
+    failedChecks: (prNumber) => failedChecks(env, repo, prNumber, fetchImpl),
+    rerunChecks: (prNumber, which) => rerunChecks(env, repo, prNumber, which, fetchImpl),
   };
 }

@@ -50,6 +50,7 @@ function setup(opts: { mode?: "cautious" | "trusted"; userText?: string[]; code?
     pickUp,
     userText: opts.userText ?? [],
     surfaced: [],
+    prsSeen: new Set(),
     turnChanges: [],
   };
   const tools = chatTools(ctx);
@@ -62,6 +63,37 @@ function setup(opts: { mode?: "cautious" | "trusted"; userText?: string[]; code?
 }
 
 const GUARD = "Error: I can only change tickets you've named or that came up in a search or list here.";
+
+// A code reader whose PRs fail "test" and "lint", and that records what it reruns.
+function fakeCode() {
+  const reruns: Array<[number, string]> = [];
+  const code: CodeReader = {
+    read: async () => "",
+    search: async () => "",
+    prChecks: async (n) => `checks of #${n}`,
+    failedChecks: async () => ["test", "lint"],
+    rerunChecks: async (n, which) => {
+      reruns.push([n, which]);
+      return { rerun: ["CI"], skipped: [], inProgress: [] };
+    },
+  };
+  return { code, reruns };
+}
+
+// A ticket whose item has a run that opened PR `prNumber`.
+async function philsPr(n: number, prNumber: number) {
+  const ticket = linearTicket(n);
+  const { item } = await upsertItem(db, project.id, {
+    kind: "linear",
+    externalId: ticket.externalId,
+    externalKey: ticket.externalKey,
+    externalUrl: ticket.url,
+    title: ticket.title,
+  });
+  const created = await createRun(db, item, { attempt: 1, budgetUsd: 1, branch: null });
+  await updateRun(db, created.id, { prNumber });
+  return { ticket, item };
+}
 
 describe("namedKeys", () => {
   test("finds Linear keys and GitHub numbers in what the user wrote", () => {
@@ -84,6 +116,7 @@ describe("chat tools", () => {
       "get_pr_checks",
       "update_ticket",
       "pick_up",
+      "rerun_checks",
       "read_attachment",
       "search_attachment",
     ]);
@@ -421,19 +454,25 @@ describe("chat tools", () => {
       prChecks: async () => {
         throw new NotInstalledError("acme/tools");
       },
+      failedChecks: async () => {
+        throw new NotInstalledError("acme/tools");
+      },
+      rerunChecks: async () => {
+        throw new NotInstalledError("acme/tools");
+      },
     };
     const failing = setup({ code: notInstalled });
     expect(await failing.run("read_code", { path: "src/a.ts" })).toBe(message);
     expect(await failing.run("search_code", { query: "limit" })).toBe(message);
     expect(await failing.run("get_pr_checks", { pr: 4 })).toBe(message);
 
-    const working = setup({ code: { read: async (p) => `text of ${p}`, search: async (q) => `src/a.ts: ${q}`, prChecks: async (n) => `checks of #${n}` } });
+    const working = setup({ code: { ...fakeCode().code, read: async (p) => `text of ${p}`, search: async (q) => `src/a.ts: ${q}` } });
     expect(await working.run("read_code", { path: "src/a.ts" })).toBe("text of src/a.ts");
     expect(await working.run("search_code", { query: "limit" })).toBe("src/a.ts: limit");
   });
 
   test("get_pr_checks reads a PR by number, or the PR Phil opened for a ticket", async () => {
-    const code: CodeReader = { read: async () => "", search: async () => "", prChecks: async (n) => `checks of #${n}` };
+    const { code } = fakeCode();
     const { run, adapter } = setup({ code });
     expect(await run("get_pr_checks", { pr: 12 })).toBe("checks of #12");
     expect(await run("get_pr_checks", {})).toBe("Error: give a PR number or a ticket key.");
@@ -459,6 +498,69 @@ describe("chat tools", () => {
     await createRun(db, item, { ...runInput, attempt: 3 });
     expect(await run("get_pr_checks", { key: ticket.externalKey })).toBe("checks of #41");
     expect(await run("get_pr_checks", { key: "NOPE-1" })).toMatch(/NOPE-1/);
+  });
+});
+
+describe("rerun_checks", () => {
+  test("in cautious mode proposes a CI row with the failing checks, and posts nothing", async () => {
+    const { code, reruns } = fakeCode();
+    const { ticket } = await philsPr(51, 70);
+    const { run, ctx } = setup({ code, userText: ["rerun PR #70"], tickets: [ticket] });
+    expect(await run("rerun_checks", { pr: 70, which: "failed" })).toBe("Proposed; waiting for the user's tap: HHA-51 CI test, lint → rerun failed");
+    expect(reruns).toEqual([]);
+    const pending = await pendingChanges(db, ctx.chatId);
+    expect(pending.map((r) => [r.kind, r.externalKey, r.url, r.title, r.field, r.from, r.to, r.status])).toEqual([
+      ["rerun_checks", "HHA-51", ticket.url, ticket.title, "CI", "test, lint", "rerun failed", "pending"],
+    ]);
+    const stored = await db.first<{ changes_json: string }>("SELECT changes_json FROM chat_changes WHERE id = ?", [pending[0].id]);
+    expect(JSON.parse(stored!.changes_json)).toEqual({ prNumber: 70, which: "failed" });
+  });
+
+  test("in trusted mode, a PR the user named reruns at once", async () => {
+    const { code, reruns } = fakeCode();
+    const { ticket } = await philsPr(52, 71);
+    const { run, ctx } = setup({ code, mode: "trusted", userText: ["rerun PR #71"], tickets: [ticket] });
+    expect(await run("rerun_checks", { pr: 71, which: "failed" })).toBe("Applied: HHA-52 CI test, lint → reran CI");
+    expect(reruns).toEqual([[71, "failed"]]);
+    expect(ctx.turnChanges.map((r) => [r.kind, r.status])).toEqual([["rerun_checks", "applied"]]);
+  });
+
+  test("in trusted mode, a PR known only through get_pr_checks waits for the tap", async () => {
+    const { code, reruns } = fakeCode();
+    const { ticket } = await philsPr(53, 72);
+    const { run, ctx } = setup({ code, mode: "trusted", userText: ["why is CI red?"], tickets: [ticket] });
+    expect(await run("get_pr_checks", { pr: 72 })).toBe("checks of #72");
+    expect([...ctx.prsSeen]).toEqual([72]);
+    expect(await run("rerun_checks", { pr: 72, which: "all" })).toBe(
+      "Proposed; waiting for the user's tap (you didn't name this pull request yourself): HHA-53 CI test, lint → rerun all",
+    );
+    expect(reruns).toEqual([]);
+  });
+
+  test("a PR the user named by its ticket's key counts as named", async () => {
+    const { code, reruns } = fakeCode();
+    const { ticket } = await philsPr(54, 73);
+    const { run } = setup({ code, mode: "trusted", userText: ["rerun the failed checks on hha-54"], tickets: [ticket] });
+    expect(await run("rerun_checks", { key: "HHA-54", which: "failed" })).toBe("Applied: HHA-54 CI test, lint → reran CI");
+    expect(reruns).toEqual([[73, "failed"]]);
+  });
+
+  test("refuses a PR no run of this project opened", async () => {
+    const { code } = fakeCode();
+    const { run, ctx } = setup({ code, mode: "trusted", userText: ["rerun PR #99"] });
+    expect(await run("rerun_checks", { pr: 99, which: "failed" })).toBe("Error: PR #99 wasn't opened by Phil; rerun it on GitHub.");
+    expect(await changesThisChat(db, ctx.chatId)).toEqual([]);
+  });
+
+  test("refuses a PR the user never named and get_pr_checks never returned", async () => {
+    const { code, reruns } = fakeCode();
+    const { ticket } = await philsPr(55, 74);
+    const { run, ctx } = setup({ code, mode: "trusted", userText: ["look at the build"], tickets: [ticket] });
+    expect(await run("rerun_checks", { pr: 74, which: "failed" })).toBe(
+      "Error: I can only act on pull requests you've named or that get_pr_checks returned here.",
+    );
+    expect(reruns).toEqual([]);
+    expect(await changesThisChat(db, ctx.chatId)).toEqual([]);
   });
 });
 

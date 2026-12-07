@@ -1,13 +1,22 @@
 // The ticket changes a chat proposes or makes, kept in chat_changes (migrations/0003_chat_changes.sql, rebuilt by 0004).
 // Each row is one field of one ticket, so one adapter call per row: a failure part-way through a set of
 // changes leaves every row saying exactly what did and didn't happen.
+import type { CodeReader } from "../code/github-code";
+import type { RerunResult, RerunWhich } from "../code/github-prs";
 import { appendEvent, getItemByExternal, type ItemState, type SourceKind } from "../db/repo";
 import type { SqlDb } from "../db/sql";
 import type { Ticket, TicketAdapter, TicketChanges } from "../tickets/types";
 
+// update: a ticket's field. pick_up: queues the ticket for Phil. rerun_checks: reruns the checks of a
+// PR Phil opened for the ticket (field "CI"). revise_pr: a revision of that PR (not applied yet).
+export type ChangeKind = "update" | "pick_up" | "rerun_checks" | "revise_pr";
+
+/** What a rerun_checks row keeps in changes_json. */
+export type RerunChanges = { prNumber: number; which: RerunWhich };
+
 export type ChangeRow = {
   id: string;
-  kind: "update" | "pick_up";
+  kind: ChangeKind;
   externalId: string;
   externalKey: string;
   // The ticket's link when the change was proposed; null on rows from before it was kept.
@@ -48,7 +57,7 @@ type Row = {
   id: string;
   chat_id: string;
   seq: number;
-  kind: "update" | "pick_up";
+  kind: ChangeKind;
   external_id: string;
   external_key: string;
   url: string | null;
@@ -80,17 +89,18 @@ function fromRow(row: Row): ChangeRow {
 }
 
 /**
- * Stores proposed changes as pending rows, in order; `changes[i]` is the TicketChanges for `rows[i]`.
- * A new row for the same ticket and field replaces (cancels) an older one still waiting (pending,
- * failed or interrupted), so a corrected proposal doesn't leave both on the card.
+ * Stores proposed changes as pending rows, in order; `changes[i]` is what `rows[i]` does: the
+ * TicketChanges of an update, or a rerun_checks row's RerunChanges. A new row for the same ticket and
+ * field replaces (cancels) an older one still waiting (pending, failed or interrupted), so a corrected
+ * proposal doesn't leave both on the card.
  */
 export async function proposeChanges(
   db: SqlDb,
   chatId: string,
   rows: Omit<ChangeRow, "id" | "status" | "error">[],
-  changes: TicketChanges[],
+  changes: Array<TicketChanges | RerunChanges>,
 ): Promise<ChangeRow[]> {
-  if (rows.length !== changes.length) throw new Error("proposeChanges: one TicketChanges per row");
+  if (rows.length !== changes.length) throw new Error("proposeChanges: one set of changes per row");
   const last = await db.first<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM chat_changes WHERE chat_id = ?", [chatId]);
   let seq = last?.seq ?? 0;
   const now = Date.now();
@@ -175,7 +185,24 @@ export async function changesCard(db: SqlDb, chatId: string, rows: ChangeRow[]):
   return waiting.length ? { mode: "pending", rows: [...waiting, ...done] } : { mode: "done", rows: done };
 }
 
-export type ApplyDeps = { db: SqlDb; adapter: TicketAdapter; pickUp: PickUp; chatId: string; projectId: string; sourceKind: SourceKind };
+export type ApplyDeps = {
+  db: SqlDb;
+  adapter: TicketAdapter;
+  pickUp: PickUp;
+  chatId: string;
+  projectId: string;
+  sourceKind: SourceKind;
+  // Reruns a PR's checks for rerun_checks rows; null or left out, those rows fail saying so.
+  code?: CodeReader | null;
+};
+
+/** A rerun's result as the row shows it: what was rerun, what GitHub wouldn't rerun, what was still running. */
+export function rerunSummary(result: RerunResult): string {
+  const parts = [result.rerun.length ? `reran ${result.rerun.join(", ")}` : "nothing to rerun"];
+  if (result.skipped.length) parts.push(`GitHub won't let Phil rerun ${result.skipped.join(", ")}`);
+  if (result.inProgress.length) parts.push(`still running: ${result.inProgress.join(", ")}`);
+  return parts.join("; ");
+}
 
 /**
  * Applies the given rows of this chat in the order they were proposed and returns them as they now
@@ -224,6 +251,12 @@ export async function applyRows(deps: ApplyDeps, rows: ChangeRow[]): Promise<Cha
         const result = await deps.pickUp(await deps.adapter.getTicket(row.external_id));
         // Picking up an item that is already active changes nothing; the row says so.
         if (!result.started) to = `already ${result.state}`;
+      } else if (row.kind === "rerun_checks") {
+        if (!deps.code) throw new Error("The GitHub App isn't installed on this project's repo, so I can't rerun its checks.");
+        const { prNumber, which } = JSON.parse(row.changes_json) as RerunChanges;
+        to = rerunSummary(await deps.code.rerunChecks(prNumber, which));
+      } else if (row.kind === "revise_pr") {
+        throw new Error("Revising a pull request isn't available yet.");
       } else {
         await deps.adapter.updateTicket(row.external_id, JSON.parse(row.changes_json) as TicketChanges);
       }
