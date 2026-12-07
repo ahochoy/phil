@@ -51,7 +51,8 @@ export function ProjectsPage() {
     const ids = tabKey === "" ? [] : tabKey.split(",");
     const spendRequest = api.getSpend().then(
       (response) => setSpend(new Map(response.month.byProject.filter((p) => p.projectId !== null).map((p) => [p.projectId as string, p.costUsd]))),
-      () => setSpend(null),
+      // A failed poll keeps the figures already shown; the column stays a dash only if spend never loaded.
+      () => {},
     );
     await Promise.all([
       spendRequest,

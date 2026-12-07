@@ -38,13 +38,14 @@ export function mergedTime(item: Item): number {
 }
 
 /** Splits items into the six columns. Stopped and dropped items are left out. */
-export function placeItems(items: QueueItem[], window: DoneWindow, now: number): Record<Column, QueueItem[]> {
+export function placeItems(items: QueueItem[], window: DoneWindow | "all", now: number): Record<Column, QueueItem[]> {
   const placed = Object.fromEntries(COLUMNS.map((column) => [column, [] as QueueItem[]])) as Record<Column, QueueItem[]>;
   for (const item of items) {
     const column = boardColumn(item);
     if (column) placed[column].push(item);
   }
-  const span = DONE_WINDOWS.find((w) => w.value === window)?.ms ?? DAY_MS;
+  // "all" (the projects list's all-time count) keeps every merge.
+  const span = window === "all" ? Infinity : (DONE_WINDOWS.find((w) => w.value === window)?.ms ?? DAY_MS);
   placed.done = placed.done.filter((item) => mergedTime(item) >= now - span).sort((a, b) => mergedTime(b) - mergedTime(a));
   // Next up is the build order: oldest queued first (a queued item always has buildQueuedAt).
   placed.next.sort((a, b) => (a.buildQueuedAt ?? 0) - (b.buildQueuedAt ?? 0));

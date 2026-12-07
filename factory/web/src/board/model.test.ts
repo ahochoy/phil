@@ -97,6 +97,17 @@ describe("placeItems", () => {
     );
     expect(placed.done.map((i) => i.id)).toEqual(["new", "old"]);
   });
+  test('the "all" window keeps every merge, newest merge first', () => {
+    const placed = placeItems(
+      [
+        qi({ id: "old", state: "merged", mergedAt: NOW - 400 * DAY }),
+        qi({ id: "new", state: "merged", mergedAt: NOW - 1000 }),
+      ],
+      "all",
+      NOW,
+    );
+    expect(placed.done.map((i) => i.id)).toEqual(["new", "old"]);
+  });
   test("Next up is oldest queued first", () => {
     const placed = placeItems(
       [qi({ id: "b", state: "ready", buildQueuedAt: 2 }), qi({ id: "a", state: "ready", buildQueuedAt: 1 })],

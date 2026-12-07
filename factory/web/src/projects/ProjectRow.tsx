@@ -1,6 +1,6 @@
 import { Link } from "react-router";
 import type { Project, QueueItem, SourceKind } from "../api";
-import { boardColumn, DEFAULT_DONE_WINDOW, placeItems, projectChip, projectTone } from "../board/model";
+import { boardColumn, placeItems, projectChip, projectTone } from "../board/model";
 import { formatRelative, formatUsd } from "../format";
 import { BoardBar } from "../home/BoardBar";
 import { Chip } from "../ui/Chip";
@@ -47,7 +47,7 @@ export function ProjectRow({ project, items, failed, spendUsd, now }: Props) {
       </span>
       <span className={styles.board}>
         {items ? (
-          <BoardBar placed={placeItems(items, DEFAULT_DONE_WINDOW, now)} />
+          <BoardBar placed={placeItems(items, "all", now)} />
         ) : (
           <span className={styles.quiet}>{failed ? "Couldn't load the items" : "Loading"}</span>
         )}
@@ -58,9 +58,7 @@ export function ProjectRow({ project, items, failed, spendUsd, now }: Props) {
       </span>
       <span className={styles.activity}>
         <span className={styles.hidden}>Last activity: </span>
-        {archived ? (
-          <span className={styles.quiet}>Archived {formatArchived(project.archivedAt as number)}</span>
-        ) : latest ? (
+        {latest ? (
           <>
             <span className={styles.activityTitle}>{latest.title}</span>
             <span className={styles.when}> · {formatRelative(latest.updatedAt, now)}</span>
@@ -74,7 +72,7 @@ export function ProjectRow({ project, items, failed, spendUsd, now }: Props) {
         <span>{spendUsd === null ? "—" : formatUsd(spendUsd)}</span>
       </span>
       <span className={styles.chips}>
-        {archived && <Chip tone="neutral">Archived</Chip>}
+        {project.archivedAt !== null && <Chip tone="neutral">Archived {formatArchived(project.archivedAt)}</Chip>}
         {!archived && project.status === "paused" && <Chip tone="outline">Paused</Chip>}
         {chip && <Chip tone={chip.tone}>{chip.label}</Chip>}
       </span>

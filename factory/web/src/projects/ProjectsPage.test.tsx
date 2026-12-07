@@ -1,6 +1,6 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Project, QueueItem } from "../api";
 import { item, project, renderRoute, runSummary, spendResponse, stubFetch } from "../test/utils";
 import { ProjectsPage } from "./ProjectsPage";
@@ -103,11 +103,46 @@ describe("ProjectsPage", () => {
     const row = await screen.findByRole("link", { name: /Phil CLI/ });
     expect(row).toHaveAttribute("href", "/projects/p3");
     expect(row.className).toMatch(/dimmed/);
-    expect(within(row).getByText("Archived")).toBeInTheDocument();
-    expect(within(row).getByText(/Archived Oct 8/)).toBeInTheDocument();
+    expect(within(row).getByText("Archived Oct 8")).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /Householder/ })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: /^Archived/ })).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("textbox", { name: "Search the archive" })).toBeInTheDocument();
+  });
+
+  it("the board bar counts every merge, however old", async () => {
+    const longAgo = Date.now() - 40 * 86_400_000;
+    stubProjects([oldCli], { p3: [queued({ id: "m", projectId: "p3", state: "merged", mergedAt: longAgo, updatedAt: longAgo })] });
+    renderRoute(<ProjectsPage />, "/projects", "/projects?archived=1");
+    const row = await screen.findByRole("link", { name: /Phil CLI/ });
+    const bar = await within(row).findByRole("img", { name: /1 item/ });
+    expect(bar).toHaveAccessibleName("1 item: 1 done");
+    expect(within(row).queryByRole("img", { name: "No items" })).not.toBeInTheDocument();
+    // The row still reports last activity, and the archive date sits on the chip.
+    expect(within(row).getByText(/^·/)).toBeInTheDocument();
+    expect(within(row).getByText("Archived Oct 8")).toBeInTheDocument();
+  });
+
+  it("a failed spend poll keeps the figures already shown", async () => {
+    let calls = 0;
+    const routes: Parameters<typeof stubFetch>[0] = {
+      "GET /api/projects": { body: { projects: [householder] } },
+      "GET /api/projects/p1/items": { body: { items: [] } },
+      "GET /api/spend": () => (++calls === 1 ? { body: spendResponse() } : { status: 500, body: { error: "down" } }),
+    };
+    stubFetch(routes);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      renderRoute(<ProjectsPage />, "/projects");
+      const row = await screen.findByRole("link", { name: /Householder/ });
+      await waitFor(() => expect(within(row).getByText("$8.70")).toBeInTheDocument());
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_500);
+      });
+      expect(calls).toBeGreaterThan(1);
+      expect(within(row).getByText("$8.70")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("the Archived tab opens straight from ?archived=1", async () => {
