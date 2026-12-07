@@ -1,7 +1,7 @@
 import { MantineProvider } from "@mantine/core";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 import type { Project, QueueItem } from "../api";
 import { theme } from "../theme";
@@ -43,15 +43,24 @@ function queued(over: Parameters<typeof item>[0], run: QueueItem["run"] = null):
 }
 
 function Where() {
-  return <p data-testid="where">{useLocation().pathname}</p>;
+  const navigate = useNavigate();
+  return (
+    <>
+      <p data-testid="where">{useLocation().pathname}</p>
+      <button type="button" onClick={() => navigate(-1)}>
+        Back
+      </button>
+    </>
+  );
 }
 
-/** /projects/new with the modal open; where it leads to only reports its address. */
+/** /projects/new with the modal open, reached from /before; where it leads to only reports its address. */
 function renderAddRoutes() {
   return render(
     <MantineProvider theme={theme} forceColorScheme="dark">
-      <MemoryRouter initialEntries={["/projects/new"]}>
+      <MemoryRouter initialEntries={["/before", "/projects/new"]} initialIndex={1}>
         <Routes>
+          <Route path="/before" element={<Where />} />
           <Route path="/projects/new" element={<ProjectsPage adding />} />
           <Route path="/projects" element={<Where />} />
           <Route path="/projects/:id" element={<Where />} />
@@ -225,6 +234,9 @@ describe("ProjectsPage", () => {
     await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(await screen.findByTestId("where")).toHaveTextContent("/projects");
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add project" })).not.toBeInTheDocument());
+    // /projects/new was replaced, so Back goes to the page before it rather than reopening the modal.
+    await userEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(await screen.findByTestId("where")).toHaveTextContent("/before");
   });
 
   it("creating a project goes to its board", async () => {
@@ -237,6 +249,8 @@ describe("ProjectsPage", () => {
     const dialog = await screen.findByRole("dialog", { name: "Add project" });
     await userEvent.click(within(dialog).getByRole("button", { name: "Create project" }));
     expect(await screen.findByTestId("where")).toHaveTextContent("/projects/p9");
+    await userEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(await screen.findByTestId("where")).toHaveTextContent("/before");
   });
 
   it("a project whose items fail to load still shows its row", async () => {

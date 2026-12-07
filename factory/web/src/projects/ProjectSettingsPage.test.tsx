@@ -311,6 +311,51 @@ describe("ProjectSettingsPage", () => {
     await waitFor(() => expect(replaceProject).toHaveBeenCalledWith(expect.objectContaining({ archivedAt: null })));
   });
 
+  /** A fetch whose PATCH waits until released; the ticket sync answers at once. */
+  function gatedPatch(answer: Project) {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "PATCH") {
+        await gate;
+        return json({ project: answer });
+      }
+      return json({ statuses, settings: defaults, saved: false });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return { fetchMock, release };
+  }
+
+  it("Archive is disabled while a save is running", async () => {
+    const { fetchMock, release } = gatedPatch(project);
+    renderSettings();
+    await screen.findByDisplayValue("Acme app");
+    await save();
+    expect(screen.getByRole("button", { name: "Saving…" })).toBeDisabled();
+    const archive = screen.getByRole("button", { name: "Archive project" });
+    expect(archive).toBeDisabled();
+    await userEvent.setup().click(archive);
+    release();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Archive project" })).toBeEnabled());
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(1);
+  });
+
+  it("Save is disabled while archiving is running", async () => {
+    const archived = { ...project, status: "paused" as const, archivedAt: Date.parse("2026-12-06T10:00:00Z") };
+    const { fetchMock, release } = gatedPatch(archived);
+    renderSettings();
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Archive project" }));
+    expect(screen.getByRole("button", { name: "Archiving…" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Save project" })).toBeDisabled();
+    await save();
+    release();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save project" })).toBeEnabled());
+    const patches = fetchMock.mock.calls.filter(([, init]) => init?.method === "PATCH");
+    expect(patches).toHaveLength(1);
+    expect(JSON.parse(String(patches[0][1]?.body))).toEqual({ archived: true });
+  });
+
   it("saving an archived project never sends a status", async () => {
     const archived = { ...project, status: "paused" as const, archivedAt: Date.parse("2026-12-06T10:00:00Z") };
     const fetchMock = stubFetch({ ...ticketSyncStub(), "PATCH /api/projects/p1": { body: { project: archived } } });

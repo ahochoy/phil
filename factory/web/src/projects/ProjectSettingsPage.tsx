@@ -1,5 +1,5 @@
 import { Checkbox, NativeSelect, Radio, Textarea, TextInput } from "@mantine/core";
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { api, STEPS, type Project, type ProjectInput, type Registry, type SourceKind, type Step, type TicketStatus, type TicketSyncSettings } from "../api";
 import { useProjectContext } from "../pages/ProjectLayout";
 import { Button } from "../ui/Button";
@@ -133,6 +133,10 @@ export function ProjectSettingsPage() {
   const [archiving, setArchiving] = useState(false);
   const [archiveError, setArchiveError] = useState<string | null>(null);
   const archived = project.archivedAt !== null;
+  // Save and Archive never run together: a late save could undo an archive (its copy of the project, or a
+  // status that resumes it). The ref blocks a second start before the busy state has re-rendered.
+  const inFlight = useRef(false);
+  const busy = saving || archiving;
 
   // The ticket statuses come from the ticket system, so they load apart from the project and may fail alone.
   useEffect(() => {
@@ -185,6 +189,8 @@ export function ProjectSettingsPage() {
       setError(problem);
       return;
     }
+    if (inFlight.current) return;
+    inFlight.current = true;
     setSaving(true);
     setError(null);
     try {
@@ -194,11 +200,14 @@ export function ProjectSettingsPage() {
     } catch (err) {
       setError(message(err, "could not save the project"));
     } finally {
+      inFlight.current = false;
       setSaving(false);
     }
   }
 
   async function archive(next: boolean) {
+    if (inFlight.current) return;
+    inFlight.current = true;
     setArchiving(true);
     setArchiveError(null);
     try {
@@ -209,6 +218,7 @@ export function ProjectSettingsPage() {
     } catch (err) {
       setArchiveError(message(err, next ? "could not archive the project" : "could not unarchive the project"));
     } finally {
+      inFlight.current = false;
       setArchiving(false);
     }
   }
@@ -438,7 +448,7 @@ export function ProjectSettingsPage() {
           <span role="status" className={styles.saved}>
             {saved ? "Saved" : ""}
           </span>
-          <Button variant="primary" type="submit" className={styles.save} disabled={saving} aria-busy={saving}>
+          <Button variant="primary" type="submit" className={styles.save} disabled={busy} aria-busy={saving}>
             {saving ? "Saving…" : "Save project"}
           </Button>
         </div>
@@ -449,14 +459,14 @@ export function ProjectSettingsPage() {
           {archived ? (
             <>
               <p className={styles.help}>Unarchiving leaves the project paused; resume it here afterwards.</p>
-              <Button variant="outline" disabled={archiving} aria-busy={archiving} onClick={() => void archive(false)}>
+              <Button variant="outline" disabled={busy} aria-busy={archiving} onClick={() => void archive(false)}>
                 {archiving ? "Unarchiving…" : "Unarchive project"}
               </Button>
             </>
           ) : (
             <>
               <p className={styles.help}>You can unarchive it here later; it's listed under Projects, Archived.</p>
-              <Button variant="danger" disabled={archiving} aria-busy={archiving} onClick={() => void archive(true)}>
+              <Button variant="danger" disabled={busy} aria-busy={archiving} onClick={() => void archive(true)}>
                 {archiving ? "Archiving…" : "Archive project"}
               </Button>
             </>

@@ -28,8 +28,9 @@ export function ProjectsPage({ adding = false }: { adding?: boolean }) {
       <ProjectsList />
       <AddProjectModal
         opened={adding}
-        onClose={() => navigate("/projects")}
-        onCreated={(project) => navigate(`/projects/${encodeURIComponent(project.id)}`)}
+        // Replace /projects/new in the history, so Back doesn't open the modal again.
+        onClose={() => navigate("/projects", { replace: true })}
+        onCreated={(project) => navigate(`/projects/${encodeURIComponent(project.id)}`, { replace: true })}
       />
     </>
   );
