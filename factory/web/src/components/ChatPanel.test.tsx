@@ -529,6 +529,43 @@ describe("ChatPanel attachments", () => {
     expect(upload).not.toHaveBeenCalled();
   });
 
+  it("pastes short text normally when the clipboard also holds an image preview", async () => {
+    const upload = vi.spyOn(api, "uploadAttachment");
+    await connect();
+    const image = new File(["png"], "preview.png", { type: "image/png" });
+    const proceeded = fireEvent.paste(screen.getByLabelText("Message"), { clipboardData: { getData: () => "a1\tb2", files: [image] } });
+    expect(proceeded).toBe(true);
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  it("turns long text into a file, not the image preview, when both are on the clipboard", async () => {
+    const upload = vi.spyOn(api, "uploadAttachment").mockResolvedValue(ref({ name: "pasted-text-1.txt" }));
+    await connect();
+    const image = new File(["png"], "preview.png", { type: "image/png" });
+    const long = "b".repeat(4001);
+    const proceeded = fireEvent.paste(screen.getByLabelText("Message"), { clipboardData: { getData: () => long, files: [image] } });
+    expect(proceeded).toBe(false);
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+    expect(upload.mock.calls[0][2]).toBe("pasted-text-1.txt");
+  });
+
+  it("does not intercept a long paste at the five-file cap, and does not spend a paste number", async () => {
+    const upload = vi.spyOn(api, "uploadAttachment").mockImplementation(async (_p, _f, name) => ref({ id: name, name }));
+    await connect();
+    const files = Array.from({ length: 5 }, (_, i) => new File(["x"], `f${i}.txt`, { type: "text/plain" }));
+    await userEvent.upload(fileInput(), files);
+    await screen.findByText("f4.txt");
+    const box = screen.getByLabelText("Message");
+    const proceeded = fireEvent.paste(box, { clipboardData: { getData: () => "a".repeat(4001), files: [] } });
+    expect(proceeded).toBe(true);
+    expect(upload).toHaveBeenCalledTimes(5);
+    // Freeing a slot, the next long paste is the first pasted file.
+    await userEvent.click(screen.getAllByRole("button", { name: "Remove" })[0]);
+    fireEvent.paste(box, { clipboardData: { getData: () => "a".repeat(4001), files: [] } });
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(6));
+    expect(upload.mock.calls[5][2]).toBe("pasted-text-1.txt");
+  });
+
   it("uploads an image pasted from the clipboard", async () => {
     const upload = vi.spyOn(api, "uploadAttachment").mockResolvedValue(ref({ name: "shot.png", kind: "image", mime: "image/png", lines: null }));
     await connect();

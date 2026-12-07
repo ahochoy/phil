@@ -279,14 +279,17 @@ export function ChatPanel({ projectId, title, actions }: { projectId: string; ti
   }
 
   function onPaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+    // At the cap nothing is intercepted, so no pasted text is lost; the "up to 5 files" note is already showing.
+    if (full) return;
     const data = event.clipboardData;
+    const pasted = data.getData("text");
     const images = Array.from(data.files ?? []).filter((f) => f.type.startsWith("image/"));
-    if (images.length > 0) {
+    // A spreadsheet or document copy carries text and an image preview; the text is what the person meant.
+    if (images.length > 0 && pasted === "") {
       event.preventDefault();
       addFiles(images.map((f) => ({ blob: f, name: f.name || "pasted-image.png" })));
       return;
     }
-    const pasted = data.getData("text");
     // A long paste would swamp the message box and the model's prompt; it travels as a file Phil can read in parts.
     if (pasted.length > PASTE_AS_FILE_CHARS) {
       event.preventDefault();
