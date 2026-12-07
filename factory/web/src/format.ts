@@ -1,5 +1,8 @@
 import type { RunStage, RunStatus } from "./api";
 
+/** A GitHub repository written as owner/name, safe to put in a github.com URL. */
+export const OWNER_NAME = /^[\w.-]+\/[\w.-]+$/;
+
 /** A link target is used only when it parses as http: or https:; anything else is shown as text. */
 export function safeHref(url: string): string | null {
   try {

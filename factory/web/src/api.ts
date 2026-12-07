@@ -204,11 +204,16 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     init.headers = { "Content-Type": "application/json" };
     init.body = JSON.stringify(body);
   }
-  // A server that never answers must not hang a page that polls: the request is aborted and rejects like a
-  // network error. Reads give up quickly; steering calls (which can wait on the build's agent) get longer.
+  // A server that never answers must not hang a page that polls: the request is aborted and rejects with
+  // status 0, like a network error. Reads give up quickly; steering calls (which can wait on the build's
+  // agent) get longer.
   const controller = new AbortController();
   init.signal = controller.signal;
-  const timer = setTimeout(() => controller.abort(), method === "GET" ? GET_TIMEOUT_MS : WRITE_TIMEOUT_MS);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, method === "GET" ? GET_TIMEOUT_MS : WRITE_TIMEOUT_MS);
   try {
     const response = await fetch(path, init);
     if (response.status === 401) {
@@ -222,6 +227,10 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     const data = (await response.json().catch(() => null)) as { error?: string } | null;
     if (!response.ok) throw new ApiError(response.status, data?.error ?? `request failed (${response.status})`);
     return data as T;
+  } catch (err) {
+    // The browser's own text ("signal is aborted without reason") means nothing to the person.
+    if (timedOut) throw new ApiError(0, TIMED_OUT);
+    throw err;
   } finally {
     clearTimeout(timer);
   }
@@ -229,6 +238,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 
 const GET_TIMEOUT_MS = 15_000;
 const WRITE_TIMEOUT_MS = 30_000;
+const TIMED_OUT = "The factory didn't answer in time. It may still have acted; check before trying again.";
 
 export const api = {
   listProjects: async () => (await request<{ projects: Project[] }>("GET", "/api/projects")).projects,

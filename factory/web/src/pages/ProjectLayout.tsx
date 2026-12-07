@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, NavLink, Outlet, useMatch, useOutletContext, useParams } from "react-router";
 import { api, type Project, type QueueItem } from "../api";
 import { boardColumn, projectTone } from "../board/model";
 import { FloatingChat } from "../components/FloatingChat";
-import { safeHref } from "../format";
+import { OWNER_NAME, safeHref } from "../format";
 import { useHeaderCrumbs } from "../shell/headerCrumbs";
 import { usePolling } from "../usePolling";
 import { Chip } from "../ui/Chip";
@@ -23,8 +23,6 @@ export type ProjectContext = { project: Project; items: QueueItem[]; reload(): v
 export function useProjectContext(): ProjectContext {
   return useOutletContext<ProjectContext>();
 }
-
-const OWNER_NAME = /^[\w.-]+\/[\w.-]+$/;
 
 /** The repository on GitHub, when the project's repo reads as owner/name. */
 function repoLink(project: Project): { label: string; href: string } | null {
@@ -101,20 +99,40 @@ export function ProjectLayout() {
     };
   }, [id]);
 
+  // Only the newest load's answer counts, and only while its project is still the one shown: a slow answer
+  // for the project left behind, or one overtaken by a reload, is dropped.
+  const shownId = useRef(id);
+  shownId.current = id;
+  const latestLoad = useRef(0);
+  const loading = useRef(false);
   const loadItems = useCallback(async () => {
+    const load = ++latestLoad.current;
+    const current = () => load === latestLoad.current && shownId.current === id;
+    loading.current = true;
     try {
       const loaded = await api.listItems(id);
+      if (!current()) return;
       setItems(loaded);
       setItemsError(null);
     } catch (err) {
+      if (!current()) return;
       setItemsError(err instanceof Error ? err.message : "could not load the items");
+    } finally {
+      if (load === latestLoad.current) loading.current = false;
     }
   }, [id]);
 
   useEffect(() => {
     void loadItems();
   }, [loadItems]);
-  usePolling(() => void loadItems(), POLL_MS, !missing);
+  // A poll waits its turn: none starts while a load is still out.
+  usePolling(
+    () => {
+      if (!loading.current) void loadItems();
+    },
+    POLL_MS,
+    !missing,
+  );
 
   useHeaderCrumbs(
     project

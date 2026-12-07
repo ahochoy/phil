@@ -33,7 +33,17 @@ export function ItemView() {
         <ChatPanel projectId={project.id} title={`# ${project.name}`} />
       </aside>
       <div className={styles.sidebar}>
-        <AgentSidebar key={itemId} itemId={itemId} repo={project.repo} onChanged={reload} onClose={() => navigate(projectPath)} />
+        <AgentSidebar
+          key={itemId}
+          itemId={itemId}
+          repo={project.repo}
+          onChanged={reload}
+          onClose={() => navigate(projectPath)}
+          onProject={(owner) => {
+            // A link that puts the item under the wrong project goes to the item's own project instead.
+            if (owner !== project.id) navigate(`/projects/${encodeURIComponent(owner)}/items/${encodeURIComponent(itemId)}`, { replace: true });
+          }}
+        />
       </div>
     </div>
   );

@@ -1,9 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { api, ApiError, type BuildVerb, type Item, type ItemEvent, type QueueItem, type Run } from "../api";
 import { boardColumn } from "../board/model";
 import { StopWorkDialog } from "../components/StopWorkDialog";
-import { attentionReason, formatCost, formatDuration, formatTimer, formatUsd, isActiveRun, safeHref, STUCK_AFTER_MS } from "../format";
+import { attentionReason, formatCost, formatDuration, formatTimer, formatUsd, isActiveRun, OWNER_NAME, safeHref, STUCK_AFTER_MS } from "../format";
 import { Chip } from "../ui/Chip";
 import { COLUMN_LABEL } from "../ui/columns";
 import { DotWave } from "../ui/DotWave";
@@ -21,7 +21,6 @@ export type Area = "answer" | "budget" | "nudge" | "sync" | "control";
 /** Sends a verb. On success the item reloads; on failure the server's message shows beside `area`. */
 export type Steer = (area: Area, verb: BuildVerb, body?: Record<string, unknown>) => Promise<boolean>;
 
-const OWNER_NAME = /^[\w.-]+\/[\w.-]+$/;
 const SOURCE_LABEL = { linear: "Linear", github: "GitHub" } as const;
 
 /** The item as the board sees it, so the sidebar's status matches the item's column. */
@@ -110,8 +109,28 @@ function Tiles({ run }: { run: Run }) {
  * rest of the item's record under Details. `repo` (owner/name) lets the branch link to GitHub; `onChanged`
  * hears about each change the sidebar makes, so the board can read its items again.
  */
-export function AgentSidebar({ itemId, onClose, repo, onChanged }: { itemId: string; onClose(): void; repo?: string; onChanged?(): void }) {
+export function AgentSidebar({
+  itemId,
+  onClose,
+  repo,
+  onChanged,
+  onProject,
+}: {
+  itemId: string;
+  onClose(): void;
+  repo?: string;
+  onChanged?(): void;
+  /** Told which project the item belongs to once it loads, so a page can check it shows the right one. */
+  onProject?(projectId: string): void;
+}) {
   const { data, error, reload, refreshFailed, trimmed, now } = useItemDetail(itemId);
+  const projectId = data?.item.projectId;
+  const onProjectRef = useRef(onProject);
+  onProjectRef.current = onProject;
+  // Once per project, not on every poll.
+  useEffect(() => {
+    if (projectId !== undefined) onProjectRef.current?.(projectId);
+  }, [projectId]);
   const [errors, setErrors] = useState<Partial<Record<Area, string>>>({});
   const [busy, setBusy] = useState<Area | null>(null);
   const [stopOpen, setStopOpen] = useState(false);

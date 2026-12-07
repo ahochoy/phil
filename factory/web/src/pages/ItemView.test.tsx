@@ -111,6 +111,22 @@ describe("ItemView", () => {
     expect(screen.queryByRole("region", { name: "Board" })).not.toBeInTheDocument();
   });
 
+  it("an item of another project opens under its own project", async () => {
+    vi.stubGlobal("WebSocket", FakeSocket);
+    const other = { ...project, id: "p2", name: "Other app" };
+    stubFetch({
+      "GET /api/projects": { body: { projects: [project, other] } },
+      "GET /api/projects/p1/items": { body: { items: [waiting] } },
+      "GET /api/projects/p2/items": { body: { items: [] } },
+      "POST /api/projects/p1/chats": { status: 201, body: { chat: { id: "c1" } } },
+      "POST /api/projects/p2/chats": { status: 201, body: { chat: { id: "c2" } } },
+      "GET /api/items/i9": detail({ id: "i9", projectId: "p2", externalKey: "ENG-9", title: "Elsewhere" }),
+    });
+    renderAt("/projects/p1/items/i9");
+    await waitFor(() => expect(screen.getByTestId("where")).toHaveTextContent(/^\/projects\/p2\/items\/i9$/));
+    expect(await screen.findByRole("heading", { name: "# Other app" })).toBeInTheDocument();
+  });
+
   it("choosing another row switches the sidebar", async () => {
     const user = userEvent.setup();
     stubProject([waiting, queued]);

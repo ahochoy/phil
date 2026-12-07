@@ -1,7 +1,7 @@
 import { MantineProvider } from "@mantine/core";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router";
+import { Link, MemoryRouter, Route, Routes } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { QueueItem } from "../api";
 import { FakeSocket, item, project, stubFetch } from "../test/utils";
@@ -54,5 +54,43 @@ describe("ProjectBoardPage", () => {
     const panel = screen.getByRole("complementary", { name: "Project chat" });
     expect(within(panel).getByRole("heading", { name: "# Acme app" })).toBeInTheDocument();
     await waitFor(() => expect(FakeSocket.instances).toHaveLength(1));
+  });
+
+  it("switching projects while the old project's items are still loading doesn't show them", async () => {
+    const second = { ...project, id: "p2", name: "Second" };
+    let answerOld: (response: Response) => void = () => undefined;
+    const reply = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const path = String(input);
+        if (path === "/api/projects") return reply({ projects: [project, second] });
+        if (path === "/api/projects/p1/items") return new Promise<Response>((resolve) => (answerOld = resolve));
+        if (path === "/api/projects/p2/items") return reply({ items: [{ ...waiting, id: "i2", projectId: "p2", title: "New project's item" }] });
+        throw new Error(`unexpected request: ${path}`);
+      }),
+    );
+    render(
+      <MantineProvider theme={theme} forceColorScheme="dark" env="test">
+        <MemoryRouter initialEntries={["/projects/p1"]}>
+          <Link to="/projects/p2">Go to Second</Link>
+          <Routes>
+            <Route path="/projects/:id" element={<ProjectLayout />}>
+              <Route index element={<ProjectBoardPage />} />
+            </Route>
+          </Routes>
+        </MemoryRouter>
+      </MantineProvider>,
+    );
+    await screen.findByText("Loading the board");
+
+    await userEvent.click(screen.getByRole("link", { name: "Go to Second" }));
+    expect(await screen.findByText("New project's item")).toBeInTheDocument();
+
+    // The first project's answer arrives late.
+    answerOld(reply({ items: [{ ...waiting, title: "Old project's item" }] }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByText("Old project's item")).not.toBeInTheDocument();
+    expect(screen.getByText("New project's item")).toBeInTheDocument();
   });
 });
