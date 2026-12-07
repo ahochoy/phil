@@ -309,6 +309,40 @@ describe("projects", () => {
     expect(restored.status).toBe(200);
     expect(((await restored.json()) as { project: Project }).project).toMatchObject({ archivedAt: null, status: "paused" });
   });
+
+  test("PATCH status active on an archived project is refused", async () => {
+    const project = await seedProject();
+    expect((await api(`/api/projects/${project.id}`, { method: "PATCH", json: { archived: true } })).status).toBe(200);
+
+    const res = await api(`/api/projects/${project.id}`, { method: "PATCH", json: { status: "active" } });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "Unarchive the project first." });
+    expect(await getProject(db, project.id)).toMatchObject({ archivedAt: expect.any(Number), status: "paused" });
+
+    // Unarchiving in the same request may resume it.
+    const both = await api(`/api/projects/${project.id}`, { method: "PATCH", json: { archived: false, status: "active" } });
+    expect(both.status).toBe(200);
+    expect(await getProject(db, project.id)).toMatchObject({ archivedAt: null, status: "active" });
+  });
+
+  test("a setPaused failure leaves the project not archived", async () => {
+    const project = await seedProject();
+    const stub = env.PROJECT_AGENT.getByName(project.id);
+    const getByName = env.PROJECT_AGENT.getByName.bind(env.PROJECT_AGENT);
+    vi.spyOn(env.PROJECT_AGENT, "getByName").mockImplementation((name: string) => {
+      if (name !== project.id) return getByName(name);
+      return new Proxy(stub, {
+        get(target, prop, receiver) {
+          if (prop === "setPaused") return async () => { throw new Error("agent unreachable"); };
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    });
+
+    const res = await api(`/api/projects/${project.id}`, { method: "PATCH", json: { archived: true } });
+    expect(res.status).toBeGreaterThanOrEqual(500);
+    expect(await getProject(db, project.id)).toMatchObject({ archivedAt: null });
+  });
 });
 
 describe("the Origin check (CSRF and cross-site WebSocket hijacking)", () => {

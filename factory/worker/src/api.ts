@@ -418,6 +418,10 @@ async function patchProject(request: Request, env: Env, id: string): Promise<Res
 
   const { status, archived, sourceKind, sourceRef, sourceParentRef, ...rest } = input;
   const patch: Partial<Omit<Project, "id">> = { ...rest };
+  // An archived project stays paused until it is unarchived (the same request may do both).
+  if (status === "active" && current.archivedAt !== null && archived !== false) {
+    return errorResponse(409, "Unarchive the project first.");
+  }
   // Archiving needs nothing in flight; the project is then paused, so no new work starts. Unarchiving only
   // clears the date and leaves the project paused for the user to resume.
   if (archived === true) {
@@ -436,6 +440,11 @@ async function patchProject(request: Request, env: Env, id: string): Promise<Res
     Object.assign(patch, { sourceKind: kind, sourceRef: ref, sourceParentRef: parent });
   }
 
+  const wanted = archived === true ? "paused" : status;
+  const pause = wanted !== undefined && wanted !== current.status;
+  // Archiving pauses before archived_at is written, so an agent that can't be reached leaves the project
+  // paused but not archived, never archived and still active.
+  if (archived === true && pause) await env.PROJECT_AGENT.getByName(id).setPaused(id, true);
   if (Object.keys(patch).length > 0) {
     try {
       await updateProject(db, id, patch);
@@ -444,8 +453,7 @@ async function patchProject(request: Request, env: Env, id: string): Promise<Res
       throw err;
     }
   }
-  const wanted = archived === true ? "paused" : status;
-  if (wanted !== undefined && wanted !== current.status) {
+  if (archived !== true && pause) {
     await env.PROJECT_AGENT.getByName(id).setPaused(id, wanted === "paused");
   }
   return json(200, { project: await getProject(db, id) });

@@ -48,7 +48,7 @@ export async function prClosed(
   if (item) {
     // An item retried since (after a Stop, its PR left open) is on a newer attempt: this PR no longer moves it.
     const current = (await latestRun(db, item.id))?.prNumber === pr.number;
-    const { moves, updates } = itemChanges(project, item, current, pr);
+    const { moves, updates } = itemChanges(project, item, current, pr, now);
     const tell = !quiet && !(await ticketDeleted(db, item));
     statements.push(...moves, ...(tell ? enqueueStatements(item, updates, now) : []));
   }
@@ -74,10 +74,10 @@ function itemChanges(
   item: Item,
   current: boolean,
   pr: { number: number; url: string; merged: boolean },
+  at: number,
 ): { moves: { sql: string; params: unknown[] }[]; updates: NewUpdate[] } {
   const key = `pr:${project.id}:${pr.number}`;
   if (pr.merged) {
-    const at = Date.now();
     return {
       moves: current
         ? [
