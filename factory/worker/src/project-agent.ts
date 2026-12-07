@@ -58,16 +58,18 @@ import { z } from "zod";
 import { BUDGET_UNAVAILABLE_TEXT, FactoryBudgetError, FactoryBudgetUnavailableError, ledgerFor } from "./budget/hold";
 import type { LedgerPort } from "./budget/ledger";
 import * as builds from "./builds";
-import { SWEEP_ALARM_DELAY_MS, sweepUnsentAttachments } from "./chat/attachments";
+import { MAX_ATTACHMENTS, SWEEP_ALARM_DELAY_MS, sweepUnsentAttachments } from "./chat/attachments";
 import { type ChangesCard, closedRefusal } from "./chat/changes";
 import { otherComment, retryComment, statusComment, untrackedComment } from "./comments";
 import {
+  type AttachmentRef,
   type Item,
   type ItemState,
   type Project,
   type Step,
   WORKING_STATES,
   appendEvent,
+  claimAttachments,
   getItem,
   getItemByExternal,
   getProject,
@@ -202,7 +204,15 @@ const MAX_CARD_ROWS = 500;
 
 /** What the chat page sends over the socket. */
 export const ChatClientMessage = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("user"), chatId: z.string().min(1), text: z.string().trim().min(1).max(MAX_CHAT_TEXT) }),
+  // The text may be empty when files come with it. The attachment ids are the ones the upload API returned.
+  z
+    .object({
+      type: z.literal("user"),
+      chatId: z.string().min(1),
+      text: z.string().trim().max(MAX_CHAT_TEXT),
+      attachments: z.array(z.string().uuid()).max(MAX_ATTACHMENTS).optional(),
+    })
+    .refine((m) => m.text.length > 0 || (m.attachments?.length ?? 0) > 0),
   z.object({ type: z.literal("confirm"), chatId: z.string().min(1), choice: z.enum(["use", "file_new"]) }),
   z.object({ type: z.literal("history"), chatId: z.string().min(1) }),
   // The ids of the rows the card showed: Apply and Cancel touch only those, never a row proposed since.
@@ -622,7 +632,14 @@ export class ProjectAgent extends DurableObject<Env> {
   override async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
     let message: ChatClientMessage;
     try {
-      message = ChatClientMessage.parse(JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw)));
+      const parsed: unknown = JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw));
+      // An over-long text gets its own error: the page can tell the user to attach it as a file.
+      const probe = parsed as { type?: unknown; text?: unknown } | null;
+      if (probe?.type === "user" && typeof probe.text === "string" && probe.text.length > MAX_CHAT_TEXT) {
+        send(ws, { type: "error", message: "That message is too long to send as text; attach it as a file instead." });
+        return;
+      }
+      message = ChatClientMessage.parse(parsed);
     } catch {
       send(ws, { type: "error", message: "I didn't understand that message." });
       return;
@@ -1094,9 +1111,20 @@ export class ProjectAgent extends DurableObject<Env> {
         handOff: (item, created, goal) => this.handOffFromChat(item, created, goal, paused),
         pickUp: (ticket) => this.pickUpFromChat(project, adapter, ticket, paused),
       };
+      // The files are claimed before the turn: one that isn't this project's (or is another chat's) stops
+      // the message, and no turn runs.
+      let attachments: AttachmentRef[] | undefined;
+      if (message.type === "user" && message.attachments?.length) {
+        const claimed = await claimAttachments(db, projectId, message.chatId, message.attachments, this.now());
+        if (claimed.refused.length > 0) {
+          send(ws, { type: "error", message: "I couldn't find one of those attachments; attach it again." });
+          return;
+        }
+        attachments = claimed.ok;
+      }
       const input: ChatInput =
         message.type === "user"
-          ? { text: message.text }
+          ? { text: message.text, ...(attachments ? { attachments } : {}) }
           : message.type === "confirm"
             ? { confirm: message.choice }
             : { changes: message.action, ids: message.ids };

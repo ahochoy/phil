@@ -694,6 +694,22 @@ describe("chat graph", { timeout: 30_000 }, () => {
     expect(t.adapter.labelled).toEqual([{ externalId: "id-61", label: "phil" }]);
   });
 
+  test("a turn with an attachment keeps it on the user turn, in the first message and in a later one", async () => {
+    const t = setup({ converse: [{ text: "Which page?" }, OPEN, { text: "Thanks." }, OPEN] });
+    const chat = await createChat(db, project.id);
+    const first = { id: crypto.randomUUID(), name: "notes.txt", kind: "text" as const, mime: "text/plain", size: 12, lines: 3 };
+    const second = { id: crypto.randomUUID(), name: "shot.png", kind: "image" as const, mime: "image/png", size: 99, lines: null };
+
+    await t.turn(chat.id, { text: "See the notes.", attachments: [first] });
+    await t.turn(chat.id, { text: "", attachments: [second] });
+
+    const { messages } = await chatHistory(t.deps, chat.id);
+    expect(messages[0]).toEqual({ role: "user", text: "See the notes.", attachments: [first] });
+    expect(messages[1]).toEqual({ role: "assistant", text: "Which page?" });
+    expect(messages[2].attachments?.[0].name).toBe("shot.png");
+    expect(messages[3]).toEqual({ role: "assistant", text: "Thanks." });
+  });
+
   test("history is rebuilt from the chat thread", async () => {
     const t = setup({
       converse: [{ text: "Which page?" }, OPEN, { text: "Got it." }, SETTLED],

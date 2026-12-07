@@ -8,7 +8,7 @@ import { ledgerFor, withFactoryHold } from "../budget/hold";
 import type { LedgerPort } from "../budget/ledger";
 import { goalBody } from "../comments";
 import type { ProjectContext } from "../context";
-import { type Path, type Project, type Step, recordModelCall } from "../db/repo";
+import { type AttachmentRef, type Path, type Project, type Step, recordModelCall } from "../db/repo";
 import type { SqlDb } from "../db/sql";
 import type { Env } from "../env";
 import { makeChatModel, modelFor, usageFrom } from "../model/client";
@@ -37,8 +37,11 @@ import {
   TriageReply,
 } from "./schemas";
 
-/** One message of a chat with Phil. */
-export type ChatTurn = { role: "user" | "assistant"; text: string };
+/**
+ * One message of a chat with Phil. A user turn may carry the files sent with it. The field is optional
+ * because turns checkpointed before attachments existed don't have it.
+ */
+export type ChatTurn = { role: "user" | "assistant"; text: string; attachments?: AttachmentRef[] };
 
 /** The goal a chat settled on, as Phil files it: a title and a Markdown body. */
 export type SettledGoal = { settled: false; goal: null } | { settled: true; goal: { title: string; body: string } };

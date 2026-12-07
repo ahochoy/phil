@@ -49,6 +49,7 @@ import { agreedGoalComment } from "../comments";
 import { type ProjectContext, loadProjectContext } from "../context";
 import {
   type ActionMode,
+  type AttachmentRef,
   type Item,
   type Project,
   type Step,
@@ -97,7 +98,7 @@ export type ChatDeps = {
 
 // Apply and Cancel carry the ids of the rows on the card the user tapped, so a row proposed since (one
 // the user never saw) is never applied or cancelled by that tap.
-export type ChatInput = { text: string } | { confirm: "use" | "file_new" } | { changes: "apply" | "cancel"; ids: string[] };
+export type ChatInput = { text: string; attachments?: AttachmentRef[] } | { confirm: "use" | "file_new" } | { changes: "apply" | "cancel"; ids: string[] };
 // The match shows who opened the ticket and how it starts, so the owner can spot a ticket an outsider
 // wrote to be matched. `preview` is plain text; the page must render it as text.
 export type ConfirmCard = {
@@ -128,7 +129,13 @@ type Progress = {
   commentRecorded: boolean;
   labelled: boolean;
 };
-type ConfirmAnswer = { choice: "use" | "file_new" } | { text: string };
+type MessageAnswer = { text: string; attachments?: AttachmentRef[] };
+type ConfirmAnswer = { choice: "use" | "file_new" } | MessageAnswer;
+
+// A user turn for the thread; the attachments key is left out when there are none.
+function userTurn(answer: MessageAnswer): ChatTurn {
+  return { role: "user", text: answer.text, ...(answer.attachments?.length ? { attachments: answer.attachments } : {}) };
+}
 
 const PHIL_LABEL = "phil";
 const SEARCH_LIMIT = 10;
@@ -338,8 +345,8 @@ function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { on
       return { messages: [turn], goal: verdict.goal, match: null, failed: false, surfaced: tools.surfaced };
     })
     .addNode("listen", (): Partial<S> => {
-      const text = interrupt<string, string>("message");
-      return { messages: [{ role: "user", text }], failed: false };
+      const answer = interrupt<string, MessageAnswer>("message");
+      return { messages: [userTurn(answer)], failed: false };
     })
     .addNode("find_ticket", async (state: S): Promise<Partial<S>> => {
       const goal = state.goal as Goal;
@@ -386,7 +393,7 @@ function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { on
       // A message instead of a tap: back to the conversation, which settles the goal again. runChatTurn
       // refuses text once filing had a side effect, so here nothing has happened and it all starts over.
       if ("text" in answer) {
-        return { messages: [{ role: "user", text: answer.text }], goal: null, match: null, choice: null, progress: NO_PROGRESS, failed: false };
+        return { messages: [userTurn(answer)], goal: null, match: null, choice: null, progress: NO_PROGRESS, failed: false };
       }
       return { choice: answer.choice, failed: false };
     })
@@ -550,15 +557,18 @@ export async function runChatTurn(
     else if (waiting === "confirm") await graph.invoke(new Command({ resume: { choice: input.confirm } }), config);
     else return { error: "There's nothing to confirm yet." };
   } else {
-    if (chat.title === NEW_CHAT_TITLE) await setChat(db, chatId, { title: input.text.trim().slice(0, TITLE_CHARS) });
-    if (waiting === "confirm") await graph.invoke(new Command({ resume: { text: input.text } }), config);
-    else if (waiting === "listen") await graph.invoke(new Command({ resume: input.text }), config);
+    // A message of only files is titled by the first file's name.
+    const title = input.text.trim() || input.attachments?.[0]?.name || "";
+    if (chat.title === NEW_CHAT_TITLE && title) await setChat(db, chatId, { title: title.slice(0, TITLE_CHARS) });
+    const answer: MessageAnswer = { text: input.text, ...(input.attachments?.length ? { attachments: input.attachments } : {}) };
+    if (waiting === "confirm") await graph.invoke(new Command({ resume: answer }), config);
+    else if (waiting === "listen") await graph.invoke(new Command({ resume: answer }), config);
     // A new thread, a filed one (its run reached END), or one whose last run stopped part way before
     // filing had a side effect: start a run with the message. The conversation is kept; the goal and
     // filing start over, so the next filing can't mistake the last one's ticket for its own.
     else {
       await graph.invoke(
-        { messages: [{ role: "user", text: input.text }], goal: null, match: null, choice: null, progress: NO_PROGRESS },
+        { messages: [userTurn(answer)], goal: null, match: null, choice: null, progress: NO_PROGRESS },
         config,
       );
     }

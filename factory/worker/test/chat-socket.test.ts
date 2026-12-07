@@ -2,7 +2,7 @@ import { applyD1Migrations, runDurableObjectAlarm, runInDurableObject, type D1Mi
 import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, test } from "vitest";
 import { retryComment } from "../src/comments";
-import { createChat, createProject, createRun, getItemByExternal, listEvents, setItem, updateRun, upsertItem } from "../src/db/repo";
+import { createChat, createProject, createRun, getItemByExternal, insertAttachment, listEvents, setItem, updateRun, upsertItem } from "../src/db/repo";
 import { d1Sql } from "../src/db/sql";
 import { readiness } from "../src/judge/judge";
 import { COALESCE_MS, type ProjectAgent } from "../src/project-agent";
@@ -434,6 +434,73 @@ describe("chat over WebSocket", { timeout: 30_000 }, () => {
     c.send({ type: "user", chatId: t.chat.id, text: "Customers want gift wrap." });
     const [reply] = await c.waitFor("reply");
     expect(reply.text).toBe("Which page?");
+  });
+
+  describe("attachments", () => {
+    const upload = (projectId: string) => {
+      const id = crypto.randomUUID();
+      return insertAttachment(db, {
+        id,
+        projectId,
+        name: "notes.txt",
+        kind: "text",
+        mime: "text/plain",
+        size: 12,
+        lines: 3,
+        r2Key: `${projectId}/${id}`,
+        createdAt: 1000,
+      }).then(() => id);
+    };
+
+    test("a message over the text limit gets the attach-it-as-a-file error", async () => {
+      const t = await setup([{ text: "unused" }]);
+      const c = await t.connect();
+      c.send({ type: "user", chatId: t.chat.id, text: "x".repeat(20_001) });
+      const [error] = await c.waitFor("error");
+      expect(error.message).toBe("That message is too long to send as text; attach it as a file instead.");
+    });
+
+    test("empty text with one valid attachment is accepted, and history returns the attachment", async () => {
+      const t = await setup([{ text: "Got the file." }, OPEN]);
+      const id = await upload(t.project.id);
+      const c = await t.connect();
+      c.send({ type: "user", chatId: t.chat.id, text: "", attachments: [id] });
+      await c.waitFor("reply");
+      c.send({ type: "history", chatId: t.chat.id });
+      const [history] = await c.waitFor("history");
+      const messages = history.messages as { role: string; attachments?: { id: string; name: string }[] }[];
+      expect(messages[0].attachments?.map((a) => a.name)).toEqual(["notes.txt"]);
+    });
+
+    test("six attachments are refused", async () => {
+      const t = await setup([{ text: "unused" }]);
+      const c = await t.connect();
+      c.send({ type: "user", chatId: t.chat.id, text: "hi", attachments: Array.from({ length: 6 }, () => crypto.randomUUID()) });
+      const [error] = await c.waitFor("error");
+      expect(error.message).toBe("I didn't understand that message.");
+    });
+
+    test("an attachment of another project is not found, and no turn runs", async () => {
+      const t = await setup([{ text: "unused" }]);
+      const other = await createProject(db, {
+        name: "Other",
+        sourceKind: "github",
+        sourceRef: `acme/${crypto.randomUUID()}`,
+        repo: "acme/other",
+        status: "active",
+        specMd: "",
+        contextMd: "",
+        policyMd: "",
+        settings: {},
+      });
+      const foreign = await upload(other.id);
+      const c = await t.connect();
+      c.send({ type: "user", chatId: t.chat.id, text: "see this", attachments: [foreign] });
+      const [error] = await c.waitFor("error");
+      expect(error.message).toBe("I couldn't find one of those attachments; attach it again.");
+      expect(c.received.some((m) => m.type === "token" || m.type === "reply")).toBe(false);
+      expect(t.converseModel.prompts).toHaveLength(0);
+    });
   });
 
   test("apply over the socket returns a changes message", async () => {
