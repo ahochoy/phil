@@ -1,6 +1,6 @@
 # Factory chat: attachments and PR follow-ups
 
-Date: 2026-12-07. Status: draft for approval.
+Date: 2026-12-07. Status: approved; built.
 
 ## Why
 

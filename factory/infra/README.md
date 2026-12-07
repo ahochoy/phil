@@ -195,7 +195,7 @@ After the deploy:
 
 Files attached in the chat are stored in an R2 bucket, `phil-factory-attachments`, declared in `main.tf` as `cloudflare_r2_bucket.attachments`. A lifecycle rule (`cloudflare_r2_bucket_lifecycle.attachments`) deletes every object 180 days after it was written; change `max_age` (in seconds) there to keep files for a different time. The Worker binds the bucket as `ATTACHMENTS` (`r2_buckets` in `wrangler.jsonc`). A file that was uploaded but never sent is deleted after a day, together with its row in D1.
 
-If you are upgrading from an earlier version, do these in this order:
+If you are upgrading from an earlier version, this is the final deploy order for chat attachments, reruns and revisions. Do these in this order, each before the next:
 
 1. **Apply Terraform** (step 4) so the bucket and its lifecycle rule exist. The bucket must exist when the Worker deploys, or the deploy fails. Your API token needs edit permission on R2 Storage. Expect the plan to add the bucket and the lifecycle rule and nothing else.
 2. **Raise the GitHub App permissions**: Actions and Checks to read and write, and accept them on each installation (see step 2).
