@@ -101,8 +101,9 @@ async function philsPr(n: number, prNumber: number) {
     title: ticket.title,
   });
   const created = await createRun(db, item, { attempt: 1, budgetUsd: 1, branch: null });
-  await updateRun(db, created.id, { prNumber });
-  return { ticket, item };
+  const prUrl = `https://github.com/${project.repo}/pull/${prNumber}`;
+  await updateRun(db, created.id, { prNumber, prUrl });
+  return { ticket, item, prUrl };
 }
 
 describe("namedKeys", () => {
@@ -513,15 +514,15 @@ describe("chat tools", () => {
 });
 
 describe("rerun_checks", () => {
-  test("in cautious mode proposes a CI row with the failing checks, and posts nothing", async () => {
+  test("in cautious mode proposes a CI row with the failing checks, linked to the PR, and posts nothing", async () => {
     const { code, reruns } = fakeCode();
-    const { ticket } = await philsPr(51, 70);
+    const { ticket, prUrl } = await philsPr(51, 70);
     const { run, ctx } = setup({ code, userText: ["rerun PR #70"], tickets: [ticket] });
     expect(await run("rerun_checks", { pr: 70, which: "failed" })).toBe("Proposed; waiting for the user's tap: HHA-51 CI test, lint → rerun failed");
     expect(reruns).toEqual([]);
     const pending = await pendingChanges(db, ctx.chatId);
     expect(pending.map((r) => [r.kind, r.externalKey, r.url, r.title, r.field, r.from, r.to, r.status])).toEqual([
-      ["rerun_checks", "HHA-51", ticket.url, ticket.title, "CI", "test, lint", "rerun failed", "pending"],
+      ["rerun_checks", "HHA-51", prUrl, ticket.title, "CI", "test, lint", "rerun failed", "pending"],
     ]);
     const stored = await db.first<{ changes_json: string }>("SELECT changes_json FROM chat_changes WHERE id = ?", [pending[0].id]);
     expect(JSON.parse(stored!.changes_json)).toEqual({ prNumber: 70, which: "failed" });
@@ -579,15 +580,15 @@ describe("revise_pr", () => {
   // Longer than the 120 characters a row shows.
   const LONG = `Fix the lint errors in checkout.ts. ${"Keep the gift-wrap tickbox where it is. ".repeat(4)}`.trim();
 
-  test("in cautious mode proposes a revision row with the instruction cut to 120 characters, and queues nothing", async () => {
-    const { ticket } = await philsPr(61, 80);
+  test("in cautious mode proposes a revision row, linked to the PR, with the instruction cut to 120 characters, and queues nothing", async () => {
+    const { ticket, prUrl } = await philsPr(61, 80);
     const { run, ctx, revised } = setup({ userText: ["please fix the lint on PR #80"], tickets: [ticket] });
     const cut = `${LONG.slice(0, 119)}…`;
     expect(await run("revise_pr", { pr: 80, instruction: LONG })).toBe(`Proposed; waiting for the user's tap: HHA-61 revision none → ${cut}`);
     expect(revised).toEqual([]);
     const pending = await pendingChanges(db, ctx.chatId);
     expect(pending.map((r) => [r.kind, r.externalKey, r.url, r.title, r.field, r.from, r.to, r.status])).toEqual([
-      ["revise_pr", "HHA-61", ticket.url, ticket.title, "revision", null, cut, "pending"],
+      ["revise_pr", "HHA-61", prUrl, ticket.title, "revision", null, cut, "pending"],
     ]);
     expect(pending[0].to).toHaveLength(120);
     const stored = await db.first<{ changes_json: string }>("SELECT changes_json FROM chat_changes WHERE id = ?", [pending[0].id]);

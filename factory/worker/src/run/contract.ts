@@ -13,8 +13,9 @@ export const TERMINAL_STATUSES: ReadonlySet<RunStatus> = new Set(["failed", "sto
  * - closed, unlabeled: the ticket was closed or lost the phil label (the project drops the item)
  * - retry: a new attempt replaces it (the item is the new attempt's)
  * - dropped: its item was dropped or is no longer building, so it must not go on
+ * - pr_merged, pr_closed: the pull request a revision run works on was merged or closed
  */
-export type StopReason = "user" | "closed" | "unlabeled" | "retry" | "dropped";
+export type StopReason = "user" | "closed" | "unlabeled" | "retry" | "dropped" | "pr_merged" | "pr_closed";
 
 export const STOP_OUTCOMES: Record<StopReason, string> = {
   user: "Stopped by you",
@@ -22,6 +23,8 @@ export const STOP_OUTCOMES: Record<StopReason, string> = {
   unlabeled: "Label removed",
   retry: "Replaced by a new attempt",
   dropped: "The item was dropped",
+  pr_merged: "The pull request was merged",
+  pr_closed: "The pull request was closed",
 };
 
 /**
@@ -59,6 +62,14 @@ export type RevisionEnded = {
   reason?: string;
   summary?: string;
 };
+
+/** Whether a revision was stopped because its PR merged or closed (and which), from its ending's reason. */
+export function revisionStoppedByPr(ended: RevisionEnded): "merged" | "closed" | null {
+  if (ended.outcome !== "stopped") return null;
+  if (ended.reason === STOP_OUTCOMES.pr_merged) return "merged";
+  if (ended.reason === STOP_OUTCOMES.pr_closed) return "closed";
+  return null;
+}
 
 /**
  * How a request to a run went. A refusal ("This run isn't waiting for an answer") is the user's to

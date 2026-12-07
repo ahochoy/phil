@@ -40,9 +40,10 @@ import {
 
 /**
  * One message of a chat with Phil. A user turn may carry the files sent with it. The field is optional
- * because turns checkpointed before attachments existed don't have it.
+ * because turns checkpointed before attachments existed don't have it. A report a background run added
+ * (appendAssistantTurn) carries the id it was added under, so the same report is never added twice.
  */
-export type ChatTurn = { role: "user" | "assistant"; text: string; attachments?: AttachmentRef[] };
+export type ChatTurn = { role: "user" | "assistant"; text: string; attachments?: AttachmentRef[]; id?: string };
 
 /** The goal a chat settled on, as Phil files it: a title and a Markdown body. */
 export type SettledGoal = { settled: false; goal: null } | { settled: true; goal: { title: string; body: string } };

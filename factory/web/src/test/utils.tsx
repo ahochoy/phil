@@ -94,6 +94,7 @@ export function run(over: Partial<Run> = {}): Run {
     id: "r1",
     itemId: "i1",
     projectId: "p1",
+    kind: "build",
     attempt: 1,
     status: "running",
     stage: "build",

@@ -30,6 +30,7 @@ import { getAttachment, insertAttachment } from "../src/db/repo";
 import { type SqlDb, d1Sql } from "../src/db/sql";
 import { enqueueTicketUpdates, markDelivered, markFailed, syncStateOf } from "../src/db/ticket-updates";
 import type { Env } from "../src/env";
+import { chatHistory } from "../src/graphs/chat";
 import { JudgeError, type MentionIntent, type Readiness, type Triage } from "../src/judge/judge";
 import { COALESCE_MS, type ProjectAgent, adapterFor } from "../src/project-agent";
 import { SWEEP_COMMAND } from "../src/run/commands";
@@ -1800,7 +1801,36 @@ describe("ProjectAgent: PR revisions", { timeout: 30_000 }, () => {
     const entry = () => runInDurableObject(t.stub, (_agent: ProjectAgent, state) => state.storage.get(`revision:${item.id}`));
     const updates = () =>
       db.all<{ kind: string; payload_json: string }>("SELECT kind, payload_json FROM ticket_updates WHERE item_id = ? ORDER BY seq", [item.id]);
-    return { ...t, item, chat, apply, entry, updates };
+    // What the chat that asked shows: its messages' text, as a page that reconnects rebuilds them.
+    const chatLines = async () => (await chatHistory({ env: env as unknown as Env, db, project: t.project }, chat.id)).messages.map((m) => m.text);
+    // The replies the open chat page got that weren't a turn's own: background reports, which name their chat.
+    const reports = () => received.filter((m) => m.type === "reply" && "chatId" in m) as unknown as { type: string; chatId: string; text: string }[];
+    // Waits for the page to get `n` reports (a socket message arrives after the call that sent it returns).
+    const reportsArrive = async (n: number) => {
+      for (let i = 0; i < 200 && reports().length < n; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+      return reports();
+    };
+    const prEvent = (merged: boolean): PrEvent => ({
+      kind: "pr_closed",
+      deliveryId: crypto.randomUUID(),
+      repo: "acme/shop",
+      prNumber: 7,
+      prUrl: "https://github.com/acme/shop/pull/7",
+      merged,
+      branch: "phil/hh-7",
+    });
+    // The ending the revision's RunAgent reports.
+    const ended = (run: Run, outcome: RevisionEnded["outcome"], extra: Partial<RevisionEnded> = {}): RevisionEnded => ({
+      runId: run.id,
+      itemId: item.id,
+      attempt: run.attempt,
+      prNumber: 7,
+      instruction: INSTRUCTION,
+      chatId: chat.id,
+      outcome,
+      ...extra,
+    });
+    return { ...t, item, chat, apply, entry, updates, chatLines, reports, reportsArrive, prEvent, ended };
   }
 
   test("a revision waits for the slot at pr_open, tells the ticket, then runs on the PR's branch", async () => {
@@ -1986,6 +2016,136 @@ describe("ProjectAgent: PR revisions", { timeout: 30_000 }, () => {
     expect(await t.stub.stopWork(t.project.id, t.item.id, KEEP_STOP)).toEqual({ ok: true });
     expect(await getRun(db, revision.id)).toMatchObject({ status: "stopped", outcome: "Stopped by you" });
     expect(await getItem(db, t.item.id)).toMatchObject({ state: "pr_open" });
+  });
+
+  test.each([
+    [
+      "pushed",
+      { sha: "c".repeat(40), summary: "Fixed the **lint** errors in [checkout](https://evil.test/x).\n\nAll green." },
+      "Pushed `ccccccc` to PR #7: Fixed the lint errors in checkout. All green. CI will rerun.",
+    ],
+    ["pushed", { sha: "d".repeat(40) }, "Pushed `ddddddd` to PR #7: Fix the lint errors in checkout.ts. CI will rerun."],
+    ["no_changes", {}, "The agent found nothing to change for Fix the lint errors in checkout.ts."],
+    [
+      "failed",
+      { reason: "Someone pushed to the branch while I worked; ask me again." },
+      "The revision of PR #7 failed: Someone pushed to the branch while I worked; ask me again.",
+    ],
+    ["stopped", { reason: "Stopped by you" }, "The revision of PR #7 was stopped."],
+  ] as const)("a revision that ended %s reports to the chat that asked, once", async (outcome, extra, report) => {
+    const t = await revisionSetup();
+    expect(await t.apply()).toMatchObject({ status: "applied" });
+    const [, revision] = await t.runsOf(t.item.id);
+    await updateRun(db, revision.id, { status: outcome === "failed" || outcome === "stopped" ? outcome : "pr_open" });
+    await t.stub.runFinished(t.project.id, t.ended(revision, outcome, extra));
+
+    expect((await t.chatLines()).at(-1)).toBe(report);
+    expect(await t.reportsArrive(1)).toEqual([{ type: "reply", chatId: t.chat.id, text: report }]);
+
+    // Reported again (finishing up tried again): the chat shows it once, and the page isn't sent it again.
+    await t.stub.runFinished(t.project.id, t.ended(revision, outcome, extra));
+    expect((await t.chatLines()).filter((line) => line === report)).toHaveLength(1);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(t.reports()).toHaveLength(1);
+  });
+
+  test("a revision paused on its budget stays building and tells the chat, with no ticket comment", async () => {
+    const t = await revisionSetup();
+    expect(await t.apply()).toMatchObject({ status: "applied" });
+    const [, revision] = await t.runsOf(t.item.id);
+    const before = (await t.updates()).length;
+    // The RunAgent writes the pause and gives up the slot.
+    await updateRun(db, revision.id, { status: "needs_you", questionKind: "budget", question: "Budget reached: raise it to go on" });
+    await t.stub.runFinished(t.project.id);
+
+    expect(await getItem(db, t.item.id)).toMatchObject({ state: "building" });
+    expect((await t.chatLines()).at(-1)).toBe("The revision of PR #7 is waiting on its budget.");
+    expect(await t.reportsArrive(1)).toEqual([{ type: "reply", chatId: t.chat.id, text: "The revision of PR #7 is waiting on its budget." }]);
+    expect(await t.updates()).toHaveLength(before);
+    // The slot freed again (another run's pause or end) says nothing more about this pause.
+    await t.stub.runFinished(t.project.id);
+    expect((await t.chatLines()).filter((line) => line === "The revision of PR #7 is waiting on its budget.")).toHaveLength(1);
+
+    // Raised, run, and paused again at the new budget: that pause is told too.
+    await updateRun(db, revision.id, { status: "running", questionKind: null, question: null, budgetUsd: 10 });
+    await updateRun(db, revision.id, { status: "needs_you", questionKind: "budget", question: "Budget reached: raise it to go on" });
+    await t.stub.runFinished(t.project.id);
+    expect((await t.chatLines()).filter((line) => line === "The revision of PR #7 is waiting on its budget.")).toHaveLength(2);
+  });
+
+  test("a revision whose chat is gone, or that names none, still tells the ticket", async () => {
+    const t = await revisionSetup();
+    expect(await t.apply()).toMatchObject({ status: "applied" });
+    const [, revision] = await t.runsOf(t.item.id);
+    await updateRun(db, revision.id, { status: "failed" });
+    await db.run("DELETE FROM chats WHERE id = ?", [t.chat.id]);
+    await t.stub.runFinished(t.project.id, t.ended(revision, "failed", { reason: "The pull request's branch is gone." }));
+    expect((await t.updates()).at(-1)).toMatchObject({ kind: "comment", payload_json: JSON.stringify({ body: "Revision failed: The pull request's branch is gone." }) });
+
+    // One started before revisions carried their chat.
+    const other = await revisionSetup();
+    expect(await other.apply()).toMatchObject({ status: "applied" });
+    const [, older] = await other.runsOf(other.item.id);
+    await updateRun(db, older.id, { status: "stopped" });
+    await other.stub.runFinished(other.project.id, other.ended(older, "stopped", { chatId: "", reason: "Stopped by you" }));
+    expect((await other.updates()).at(-1)).toMatchObject({ kind: "comment", payload_json: JSON.stringify({ body: "Revision stopped." }) });
+    expect(await other.chatLines()).toEqual([]);
+  });
+
+  test.each([
+    [true, "merged"],
+    [false, "pr_open"],
+  ] as const)("the PR merging or closing (merged: %s) while a revision waits drops it and tells the chat", async (merged, state) => {
+    const t = await revisionSetup();
+    const pid = t.project.id;
+    const busy = await t.existing("ready");
+    await t.stub.requestBuild(pid, busy.id);
+    expect(await t.apply()).toMatchObject({ status: "applied" });
+
+    await t.stub.handlePrEvent(pid, t.prEvent(merged));
+
+    expect(await getItem(db, t.item.id)).toMatchObject({ state, buildQueuedAt: null });
+    expect(await t.entry()).toBeUndefined();
+    const report = `PR #7 was ${merged ? "merged" : "closed"}, so I dropped the revision.`;
+    expect((await t.chatLines()).at(-1)).toBe(report);
+    expect(await t.reportsArrive(1)).toEqual([{ type: "reply", chatId: t.chat.id, text: report }]);
+    // No "Revision stopped." on the ticket: the PR's own comment says what happened.
+    expect((await t.updates()).map((u) => JSON.parse(u.payload_json).body).filter(Boolean)).not.toContain("Revision stopped.");
+
+    // The slot frees: the dropped revision doesn't run.
+    const [busyRun] = await t.runsOf(busy.id);
+    await updateRun(db, busyRun.id, { status: "pr_open" });
+    await t.stub.runFinished(pid);
+    expect(await t.runsOf(t.item.id)).toHaveLength(1);
+  });
+
+  test.each([
+    [true, "merged", "The pull request was merged"],
+    [false, "pr_open", "The pull request was closed"],
+  ] as const)("the PR merging or closing (merged: %s) while a revision runs stops it; its ending says so in the chat, not on the ticket", async (merged, state, outcome) => {
+    const t = await revisionSetup();
+    const pid = t.project.id;
+    expect(await t.apply()).toMatchObject({ status: "applied" });
+    const [, revision] = await t.runsOf(t.item.id);
+    expect(await getItem(db, t.item.id)).toMatchObject({ state: "building" });
+
+    // Its agent can't be reached: the run is ended in the database with the PR's outcome.
+    t.runs.faults.stop = 1;
+    await t.stub.handlePrEvent(pid, t.prEvent(merged));
+
+    expect(await getItem(db, t.item.id)).toMatchObject({ state });
+    expect(t.runs.of("stop")).toEqual([{ runId: revision.id, call: "stop", args: [merged ? "pr_merged" : "pr_closed"] }]);
+    expect(await getRun(db, revision.id)).toMatchObject({ status: "stopped", outcome });
+    expect((await t.kinds(t.item.id)).includes("pr_closed")).toBe(!merged);
+
+    // The RunAgent's ending: no "Revision stopped." for the ticket, and the item isn't put back.
+    await t.stub.runFinished(pid, t.ended(revision, "stopped", { reason: outcome }));
+    const bodies = (await t.updates()).map((u) => (JSON.parse(u.payload_json) as { body?: string }).body).filter(Boolean);
+    expect(bodies).not.toContain("Revision stopped.");
+    expect(bodies.at(-1)).toMatch(merged ? /^PR merged: / : /^PR closed without merging: /);
+    expect(await getItem(db, t.item.id)).toMatchObject({ state });
+    const report = `PR #7 was ${merged ? "merged" : "closed"}, so I dropped the revision.`;
+    expect((await t.chatLines()).at(-1)).toBe(report);
   });
 
   test("a merged PR isn't revised", async () => {

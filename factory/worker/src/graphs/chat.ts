@@ -72,6 +72,8 @@ import { type ChatTurn, type JudgeDeps, JudgeError, type SettledGoal, contextTex
 import conversePrompt from "../judge/prompts/converse.md";
 import { makeChatModel, modelFor } from "../model/client";
 import { runToolLoop } from "../model/tool-loop";
+import { type RevisionEnded, revisionStoppedByPr } from "../run/contract";
+import { instructionLine } from "../ticket-sync/events";
 import type { Ticket, TicketAdapter } from "../tickets/types";
 
 // Items whose ticket a chat-agreed goal doesn't send back through triage (hand_off).
@@ -696,18 +698,86 @@ export async function runChatTurn(
   return out;
 }
 
+// The chat's graph for reading or editing its thread outside a turn: it runs no node, so it never touches
+// the ticket system, the code or the model.
+function threadGraph(deps: Pick<ChatDeps, "env" | "db" | "project">, chatId: string): Graph {
+  const unused = async () => {
+    throw new Error("this graph runs no node");
+  };
+  return buildGraph({ ...deps, adapter: {} as TicketAdapter, pickUp: unused, revise: unused, code: null }, chatId, {}, {
+    onToken: () => undefined,
+    onStatus: () => undefined,
+  });
+}
+
+/**
+ * Adds Phil's line to the chat's conversation from outside a turn: a background run (a revision) reporting
+ * back to the chat that asked. `id` names the report, so one sent again adds nothing. True if the line was
+ * added; false when the chat is gone (or another project's), or the report with that id is there already.
+ */
+export async function appendAssistantTurn(deps: Pick<ChatDeps, "env" | "db" | "project">, chatId: string, text: string, id?: string): Promise<boolean> {
+  if (!chatId) return false;
+  const chat = await getChat(deps.db, chatId);
+  if (!chat || chat.projectId !== deps.project.id) return false;
+  const graph = threadGraph(deps, chatId);
+  const { snapshot, waiting } = await threadState(graph, chatId);
+  const messages = (snapshot.values as Partial<S>).messages ?? [];
+  if (id !== undefined && messages.some((m) => m.id === id)) return false;
+  const turn: ChatTurn = { role: "assistant", text, ...(id !== undefined ? { id } : {}) };
+  const config = threadConfig(chatId);
+  await graph.updateState(config, { messages: [turn] });
+  // The update drops the wait the thread was at (listen, or the confirm card) but leaves its node next. Run
+  // that node again: all it does is wait, so the thread waits where it did, and the next turn resumes it.
+  if (waiting !== null) {
+    const after = await graph.getState(config);
+    if (after.next.length === 1 && after.next[0] === waiting) await graph.invoke(null, config);
+  }
+  return true;
+}
+
+// The most of an agent's summary (or a failure's reason) a chat report quotes.
+const REPORT_TEXT_CHARS = 1000;
+
+// Agent or third-party text inside one of Phil's chat sentences: one plain line (no Markdown, tags or link
+// targets, as a ticket's preview is shown), without the full stop the sentence closes with.
+function inSentence(text: string): string {
+  return plainPreview(text, REPORT_TEXT_CHARS).replace(/[.!?…]+$/, "");
+}
+
+/** What the chat that asked a revision hears when its PR merged or closed first (the revision is dropped). */
+export function revisionDroppedReport(prNumber: number, merged: boolean): string {
+  return `PR #${prNumber} was ${merged ? "merged" : "closed"}, so I dropped the revision.`;
+}
+
+/** What the chat that asked a revision hears when it pauses on its own budget. */
+export function revisionBudgetReport(prNumber: number): string {
+  return `The revision of PR #${prNumber} is waiting on its budget.`;
+}
+
+/**
+ * What the chat that asked a revision hears when it ends (the spec's table). The agent's summary is
+ * untrusted: it is quoted as plain text. An empty commit has no summary; the instruction stands in.
+ */
+export function revisionChatReport(ended: RevisionEnded): string {
+  const byPr = revisionStoppedByPr(ended);
+  if (byPr) return revisionDroppedReport(ended.prNumber, byPr === "merged");
+  switch (ended.outcome) {
+    case "pushed":
+      return `Pushed \`${(ended.sha ?? "").slice(0, 7)}\` to PR #${ended.prNumber}: ${inSentence(ended.summary || instructionLine(ended.instruction))}. CI will rerun.`;
+    case "no_changes":
+      return `The agent found nothing to change for ${inSentence(instructionLine(ended.instruction))}.`;
+    case "failed":
+      return `The revision of PR #${ended.prNumber} failed: ${inSentence(ended.reason ?? "unknown")}.`;
+    case "stopped":
+      return `The revision of PR #${ended.prNumber} was stopped.`;
+  }
+}
+
 /** The chat rebuilt from its thread's checkpoint, for a page that (re)connects. */
 export async function chatHistory(deps: Pick<ChatDeps, "env" | "db" | "project">, chatId: string): Promise<ChatHistory> {
   const chat = await getChat(deps.db, chatId);
   if (!chat || chat.projectId !== deps.project.id) return { messages: [] };
-  // Reading the checkpoint runs no node, so the graph never touches the ticket system or the code here.
-  const unused = async () => {
-    throw new Error("chatHistory runs no node");
-  };
-  const graph = buildGraph({ ...deps, adapter: {} as TicketAdapter, pickUp: unused, revise: unused, code: null }, chatId, {}, {
-    onToken: () => undefined,
-    onStatus: () => undefined,
-  });
+  const graph = threadGraph(deps, chatId);
   const { snapshot, waiting } = await threadState(graph, chatId);
   const values = snapshot.values as Partial<S>;
   const history: ChatHistory = { messages: values.messages ?? [] };

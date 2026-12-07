@@ -214,6 +214,80 @@ describe("prClosed", () => {
     expect(await itemAttention(db, (await getItem(db, item.id)) as Item)).toBeNull();
   });
 
+  // The item's first attempt opened PR `pr`; its second is a revision of that PR, still live.
+  async function revising(t: Awaited<ReturnType<typeof setup>>, pr: number, status: "running" | "needs_you" = "running") {
+    const opened = await t.withPr("pr_open", pr);
+    const revision = await createRun(db, opened.item, { attempt: 2, budgetUsd: 5, branch: `phil/eng-${pr}`, kind: "revision", prNumber: pr, prUrl: opened.url, prState: "open" });
+    await updateRun(db, revision.id, { status });
+    await setItem(db, opened.item.id, { state: "building" });
+    return { ...opened, revisionId: revision.id };
+  }
+
+  test.each(["running", "needs_you"] as const)("a merge while the item's revision of that PR is live (%s) moves the item to merged", async (status) => {
+    const t = await setup();
+    const pid = t.project.id;
+    const { item, url, runId, revisionId } = await revising(t, 31, status);
+
+    expect(await prClosed(db, t.project, { number: 31, url, merged: true }, NOW)).toBe("recorded");
+
+    expect(await t.stateOf(item.id)).toBe("merged");
+    expect(await getRun(db, runId)).toMatchObject({ prState: "merged" });
+    expect(await getRun(db, revisionId)).toMatchObject({ prState: "merged" });
+    expect((await t.queued(item.id)).at(-1)).toEqual([`pr:${pid}:31:comment`, "comment", { body: `PR merged: ${url}` }]);
+  });
+
+  test("a close while the item's revision of that PR runs puts the item back at pr_open, needing a decision", async () => {
+    const t = await setup();
+    const pid = t.project.id;
+    const { item, url } = await revising(t, 32);
+
+    expect(await prClosed(db, t.project, { number: 32, url, merged: false }, NOW)).toBe("recorded");
+
+    expect(await t.stateOf(item.id)).toBe("pr_open");
+    expect(await t.queued(item.id)).toEqual([
+      [`pr:${pid}:32:label`, "add_label", { label: "phil-failed" }],
+      [`pr:${pid}:32:comment`, "comment", { body: `PR closed without merging: ${url}. Needs a decision in the factory.` }],
+    ]);
+    expect(await itemAttention(db, (await getItem(db, item.id)) as Item)).toBe("pr_closed");
+  });
+
+  test("a building item whose live run isn't a revision of that PR isn't moved", async () => {
+    const t = await setup();
+    const { item, url } = await t.withPr("pr_open", 33);
+    // A revision of the PR that already ended, while the item builds for some other reason.
+    const ended = await createRun(db, item, { attempt: 2, budgetUsd: 5, branch: "phil/eng-33", kind: "revision", prNumber: 33, prUrl: url, prState: "open" });
+    await updateRun(db, ended.id, { status: "failed" });
+    await setItem(db, item.id, { state: "building" });
+
+    expect(await prClosed(db, t.project, { number: 33, url, merged: true }, NOW)).toBe("recorded");
+    expect(await t.stateOf(item.id)).toBe("building");
+  });
+
+  test("a waiting revision's place in the build queue goes with the merge", async () => {
+    const t = await setup();
+    const { item, url } = await t.withPr("pr_open", 34);
+    await setItem(db, item.id, { buildQueuedAt: NOW - 1 });
+
+    expect(await prClosed(db, t.project, { number: 34, url, merged: true }, NOW)).toBe("recorded");
+    expect(await getItem(db, item.id)).toMatchObject({ state: "merged", buildQueuedAt: null });
+  });
+
+  test("the safety check finds a merge during a revision once, through the revision's run", async () => {
+    const t = await setup();
+    const { item, runId, revisionId } = await revising(t, 35);
+    const gh = fakeGithub(new Map([[35, { state: "closed" as const, merged: true }]]));
+
+    await checkOpenPrs(db, t.project, gh.github, NOW);
+    await checkOpenPrs(db, t.project, gh.github, NOW + 1);
+
+    // One PR, asked about once: the build's and the revision's runs are recorded together.
+    expect(gh.looked).toEqual([35]);
+    expect(await t.stateOf(item.id)).toBe("merged");
+    expect(await getRun(db, runId)).toMatchObject({ prState: "merged" });
+    expect(await getRun(db, revisionId)).toMatchObject({ prState: "merged" });
+    expect((await t.queued(item.id)).filter(([, kind]) => kind === "comment")).toHaveLength(1);
+  });
+
   test("a PR number no run of the project has is unknown and changes nothing", async () => {
     const t = await setup();
     const other = await setup();

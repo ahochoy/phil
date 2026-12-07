@@ -51,6 +51,9 @@
 // does the chat's pick_up of an existing ticket. Chat
 // comes from the web app behind Cloudflare Access, as the project's owner, so there's no trust check.
 // A reply streams to the socket that asked; the turn never depends on that socket staying open.
+// A revision asked for in a chat reports back to it (reportToChat): how it ended, a pause on its budget, or
+// its PR merging or closing first. The report joins the chat's conversation and goes to the pages open on
+// that chat as a `reply` naming it.
 import "./langgraph-runtime";
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import { DurableObject } from "cloudflare:workers";
@@ -70,12 +73,14 @@ import {
   WORKING_STATES,
   appendEvent,
   claimAttachments,
+  findRunsByPr,
   getItem,
   getItemByExternal,
   getProject,
   itemAttention,
   latestRun,
   listEvents,
+  listProjectRuns,
   philCommentIds,
   openPrRuns,
   recordDelivery,
@@ -92,7 +97,11 @@ import {
   type ChatInput,
   type ConfirmCard,
   type FiledItem,
+  appendAssistantTurn,
   chatHistory,
+  revisionBudgetReport,
+  revisionChatReport,
+  revisionDroppedReport,
   runChatTurn,
 } from "./graphs/chat";
 import { runTriage } from "./graphs/triage";
@@ -229,16 +238,20 @@ export type ChatClientMessage = z.infer<typeof ChatClientMessage>;
 /**
  * What the agent sends back. `status` is a line while a tool runs; it means the tokens streamed so far
  * were a preamble, not the reply. `error` covers bad messages and failed turns; the page shows its text.
+ * A `reply` with a `chatId` isn't a turn's: it is a background run's report into that chat.
  */
 export type ChatServerMessage =
   | { type: "token"; text: string }
   | { type: "status"; text: string }
-  | { type: "reply"; text: string }
+  | { type: "reply"; text: string; chatId?: string }
   | ({ type: "changes" } & ChangesCard)
   | ({ type: "confirm" } & ConfirmCard)
   | { type: "filed"; item: FiledItem }
   | ({ type: "history" } & ChatHistory)
   | { type: "error"; message: string };
+
+// What a chat socket keeps (serializeAttachment): the chat its page last spoke for.
+type SocketChat = { chatId: string };
 
 // Sending to a socket the page has closed throws; the turn carries on regardless.
 function send(ws: WebSocket, message: ChatServerMessage): void {
@@ -278,17 +291,58 @@ export class ProjectAgent extends DurableObject<Env> {
   runFinished(projectId: string, ended?: RevisionEnded): Promise<void> {
     return this.onBuilds(projectId, async (d) => {
       if (ended) await this.onRevisionEnded(d, projectId, ended);
+      else await this.reportRevisionPauses(projectId);
       await builds.pumpBuilds(d, projectId);
     });
   }
 
   /**
-   * A revision run ended: its request is forgotten and the ticket told how it went (builds.endRevision).
-   * The chat report and the PR's sync hang off here too (`ended.chatId` names the chat that asked, even
-   * when a report sent again finds the request already forgotten).
+   * A revision run ended: its request is forgotten and the ticket told how it went (builds.endRevision),
+   * and the chat that asked hears it too (`ended.chatId` names it, even when a report sent again finds the
+   * request already forgotten). The report is keyed by the run, so one sent again adds nothing.
    */
   private async onRevisionEnded(d: builds.BuildDeps, projectId: string, ended: RevisionEnded): Promise<void> {
     await builds.endRevision(d, projectId, ended);
+    await this.reportToChat(projectId, ended.chatId, revisionChatReport(ended), `revision:${ended.runId}:ended`);
+  }
+
+  // A run gave up the slot without ending: a revision paused on its own budget tells the chat that asked (its
+  // pause sends no email and no ticket comment). Keyed by the run and the budget it reached, so the same pause
+  // is told once, and a pause after a raise is told again.
+  private async reportRevisionPauses(projectId: string): Promise<void> {
+    const paused = (await listProjectRuns(this.db, projectId, ["needs_you"])).filter((r) => r.kind === "revision" && r.questionKind === "budget");
+    for (const run of paused) {
+      const request = await builds.revisionRequest(this.ctx.storage, run.itemId);
+      if (!request || run.prNumber === null) continue;
+      await this.reportToChat(projectId, request.chatId, revisionBudgetReport(run.prNumber), `revision:${run.id}:budget:${run.budgetUsd}`);
+    }
+  }
+
+  /**
+   * Phil's line in a chat from outside a turn (a background run reporting back): added to the chat's
+   * conversation and sent to the chat's open pages as a `reply` naming the chat. Nothing when the chat is
+   * gone or none was named, or when the report (`id`) is there already.
+   */
+  private async reportToChat(projectId: string, chatId: string, text: string, id: string): Promise<void> {
+    if (!chatId) return;
+    const project = await getProject(this.db, projectId);
+    if (!project) return;
+    if (!(await appendAssistantTurn({ env: this.env, db: this.db, project }, chatId, text, id))) return;
+    for (const ws of this.ctx.getWebSockets(projectId)) {
+      if ((ws.deserializeAttachment() as SocketChat | null)?.chatId === chatId) send(ws, { type: "reply", chatId, text });
+    }
+  }
+
+  /**
+   * The project's PR `prNumber` merged or closed (recorded by prClosed, now or before): a revision of it can't
+   * go on (builds.endRevisionOfPr). One that was still waiting is dropped, and the chat that asked told.
+   */
+  private async followPrClose(project: Project, prNumber: number, merged: boolean): Promise<void> {
+    const runs = (await findRunsByPr(this.db, project.repo, prNumber)).filter((r) => r.projectId === project.id);
+    const itemId = runs.at(-1)?.itemId;
+    if (!itemId) return;
+    const dropped = await builds.endRevisionOfPr(this.builds(), itemId, prNumber, merged);
+    if (dropped) await this.reportToChat(project.id, dropped.chatId, revisionDroppedReport(prNumber, merged), `revision:${itemId}:${dropped.after}:dropped`);
   }
 
   /**
@@ -502,6 +556,7 @@ export class ProjectAgent extends DurableObject<Env> {
       await this.ctx.storage.put("projectId", projectId);
       if (!(await recordDelivery(this.db, "github", `${e.deliveryId}:${projectId}`))) return;
       const result = await prClosed(this.db, project, { number: e.prNumber, url: e.prUrl, merged: e.merged }, this.now());
+      if (result !== "unknown") await this.followPrClose(project, e.prNumber, e.merged);
       if (result === "recorded") await this.deliverUpdates(projectId);
       await this.scheduleNext(projectId);
     });
@@ -522,11 +577,18 @@ export class ProjectAgent extends DurableObject<Env> {
         return;
       }
       const storage = this.ctx.storage;
-      await checkOpenPrs(this.db, project, this.hooks.github ?? githubPrClient(this.env), now, {
-        list: async () => [...(await storage.list<ClosedCheck>({ prefix: CLOSED_CHECK })).values()],
-        stop: (item, check) => this.endWork(project, item, check.deliveryId, "closed"),
-        settled: (check) => storage.delete(`${CLOSED_CHECK}${check.itemId}`).then(() => undefined),
-      });
+      await checkOpenPrs(
+        this.db,
+        project,
+        this.hooks.github ?? githubPrClient(this.env),
+        now,
+        {
+          list: async () => [...(await storage.list<ClosedCheck>({ prefix: CLOSED_CHECK })).values()],
+          stop: (item, check) => this.endWork(project, item, check.deliveryId, "closed"),
+          settled: (check) => storage.delete(`${CLOSED_CHECK}${check.itemId}`).then(() => undefined),
+        },
+        (prNumber, merged) => this.followPrClose(project, prNumber, merged),
+      );
     } catch (err) {
       console.error("ticket_sync.pr_check_failed", { projectId, error: errorMessage(err) });
     }
@@ -660,6 +722,9 @@ export class ProjectAgent extends DurableObject<Env> {
       return;
     }
     const [projectId] = this.ctx.getTags(ws);
+    // The socket remembers the chat it last spoke for (a page holds one chat per socket), so a background
+    // report reaches the pages open on its chat; it survives hibernation.
+    ws.serializeAttachment({ chatId: message.chatId } satisfies SocketChat);
     await this.serial(() => this.onChatMessage(ws, projectId, message));
   }
 
@@ -863,6 +928,8 @@ export class ProjectAgent extends DurableObject<Env> {
         return;
       }
       if (outcome === "merged") {
+        const prNumber = (await latestRun(this.db, item.id))?.prNumber;
+        if (prNumber != null) await this.followPrClose(project, prNumber, true);
         await this.deliverUpdates(project.id);
         await this.scheduleNext(project.id);
         return;

@@ -346,7 +346,7 @@ export async function prTarget(
   ctx: ToolContext,
   args: { pr?: number; key?: string },
   notPhils = "rerun it on GitHub.",
-): Promise<{ prNumber: number; item: Item; named: boolean } | { refusal: string }> {
+): Promise<{ prNumber: number; prUrl: string; item: Item; named: boolean } | { refusal: string }> {
   let prNumber = args.pr;
   if (prNumber === undefined) {
     if (!args.key) return { refusal: "give a PR number or a ticket key." };
@@ -361,7 +361,9 @@ export async function prTarget(
   if (!item) return { refusal: `PR #${prNumber} wasn't opened by Phil; ${notPhils}` };
   const named = prNamed(ctx, prNumber) || userNamed(ctx, item.externalKey);
   if (!named && !ctx.prsSeen.has(prNumber)) return { refusal: PR_GUARD };
-  return { prNumber, item, named };
+  // The PR's link, for its change row (the page shows "PR #N" linked to it).
+  const prUrl = runs.filter((r) => r.prUrl).at(-1)?.prUrl ?? `https://github.com/${ctx.project.repo}/pull/${prNumber}`;
+  return { prNumber, prUrl, item, named };
 }
 
 // ---------- Attachments ----------
@@ -643,7 +645,7 @@ export function chatTools(ctx: ToolContext): ChatTool[] {
             kind: "rerun_checks",
             externalId: item.externalId,
             externalKey: item.externalKey,
-            url: item.externalUrl,
+            url: target.prUrl,
             title: item.title,
             field: "CI",
             from: failing.length ? failing.join(", ") : null,
@@ -685,7 +687,7 @@ export function chatTools(ctx: ToolContext): ChatTool[] {
             kind: "revise_pr",
             externalId: item.externalId,
             externalKey: item.externalKey,
-            url: item.externalUrl,
+            url: target.prUrl,
             title: item.title,
             field: "revision",
             from: null,

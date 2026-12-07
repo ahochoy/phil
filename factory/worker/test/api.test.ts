@@ -626,7 +626,10 @@ describe("following and steering a build", () => {
     const body = (await res.json()) as { run: Run; feed: RunEvent[]; runs: unknown[] };
     expect(body.run).toMatchObject({ id: latest.id, attempt: 2, status: "running" });
     expect(body.feed.map((e) => e.text)).toEqual(["one", "two", "three"]);
-    expect(body.runs).toEqual([{ id: first.id, attempt: 1, status: "failed", outcome: "Build failed", spentUsd: 1.25, startedAt: 1000, endedAt: 2000 }]);
+    // Each earlier attempt says what kind of run it was, and its PR (a revision shows as one of its PR).
+    expect(body.runs).toEqual([
+      { id: first.id, attempt: 1, kind: "build", prNumber: null, status: "failed", outcome: "Build failed", spentUsd: 1.25, startedAt: 1000, endedAt: 2000 },
+    ]);
 
     const after = (await (await api(`/api/items/${item.id}?after=${body.feed[0].id}`)).json()) as { feed: RunEvent[] };
     expect(after.feed.map((e) => e.text)).toEqual(["two", "three"]);

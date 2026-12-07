@@ -276,6 +276,55 @@ describe("ChatPanel", () => {
     expect(within(card).queryByRole("link", { name: "HHA-6" })).not.toBeInTheDocument();
   });
 
+  it("a PR row shows PR #N linked to the PR, not the ticket key, and the instruction", async () => {
+    const socket = await connect();
+    receive(socket, {
+      type: "changes",
+      mode: "pending",
+      rows: [
+        {
+          ...pendingRow,
+          kind: "revise_pr",
+          url: "https://github.com/acme/shop/pull/7",
+          field: "revision",
+          from: null,
+          to: "Fix the lint errors in checkout.ts.",
+        },
+      ],
+    });
+    const card = screen.getByTestId("changes-card");
+    expect(within(card).getByRole("link", { name: "PR #7" })).toHaveAttribute("href", "https://github.com/acme/shop/pull/7");
+    expect(within(card).queryByText("HHA-4")).not.toBeInTheDocument();
+    expect(within(card).getByText("Fix the lint errors in checkout.ts.")).toBeInTheDocument();
+    expect(within(card).queryByText(/none →/)).not.toBeInTheDocument();
+  });
+
+  it("a rerun row shows PR #N linked to the PR", async () => {
+    const socket = await connect();
+    receive(socket, {
+      type: "changes",
+      mode: "pending",
+      rows: [{ ...pendingRow, kind: "rerun_checks", url: "https://github.com/acme/shop/pull/12", field: "CI", from: "test", to: "rerun failed" }],
+    });
+    const card = screen.getByTestId("changes-card");
+    expect(within(card).getByRole("link", { name: "PR #12" })).toHaveAttribute("href", "https://github.com/acme/shop/pull/12");
+    expect(within(card).getByText("test → rerun failed")).toBeInTheDocument();
+  });
+
+  it("a background report for this chat shows as Phil's line without ending the turn under way; one for another chat doesn't show", async () => {
+    const socket = await connect();
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText("Message"), "how's the revision going?");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+
+    receive(socket, { type: "reply", chatId: "other-chat", text: "Not for you." });
+    receive(socket, { type: "reply", chatId: "c1", text: "Pushed `ccccccc` to PR #7: Fixed it. CI will rerun." });
+    expect(screen.queryByText("Not for you.")).not.toBeInTheDocument();
+    expect(screen.getByTestId("assistant-message")).toHaveTextContent("Pushed ccccccc to PR #7: Fixed it. CI will rerun.");
+    // The turn the user started is still under way.
+    expect(screen.getByTestId("chat-thinking")).toBeInTheDocument();
+  });
+
   it("Cancel sends the cancel action", async () => {
     const socket = await connect();
     receive(socket, { type: "changes", mode: "pending", rows: [pendingRow] });

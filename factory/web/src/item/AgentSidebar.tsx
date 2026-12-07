@@ -249,6 +249,7 @@ export function AgentSidebar({
               {attentionReason(item.needsAttention)}
             </p>
           )}
+          {run?.kind === "revision" && run.prNumber !== null && <p className={styles.note}>{`Revision of PR #${run.prNumber}`}</p>}
           {run && <p className={styles.statusLine}>{statusLine(run, now)}</p>}
           {run && !active && run.outcome && <p className={run.status === "failed" ? styles.failed : styles.note}>{run.outcome}</p>}
           {queuedAgain && !active && <p className={styles.note}>Queued to build.</p>}

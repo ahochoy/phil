@@ -16,9 +16,10 @@ function perStep(calls: ModelCall[]) {
   return [...steps.values()];
 }
 
+// A revision of a PR is named for its PR; a build by its attempt.
 function attemptLine(past: PastRun): string {
   return [
-    `Attempt ${past.attempt}`,
+    past.kind === "revision" && past.prNumber !== null ? `Revision of PR #${past.prNumber}` : `Attempt ${past.attempt}`,
     past.status,
     past.outcome,
     formatCost(past.spentUsd),

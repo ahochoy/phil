@@ -6,6 +6,7 @@
 import { type Item, type Project, eventStatement, findRunsByPr, getItem, latestRun, openPrRuns } from "../db/repo";
 import type { SqlDb } from "../db/sql";
 import { type NewUpdate, enqueueStatements } from "../db/ticket-updates";
+import { LIVE_STATUSES } from "../run/contract";
 import type { PrClient } from "../run/github-pr";
 import { PHIL_LABELS, STEP_LABELS } from "./mapping";
 
@@ -19,6 +20,8 @@ export type PrClosedResult = "recorded" | "already" | "unknown";
  *   and the ticket gets "PR merged: <url>".
  * - closed on a pr_open item: `phil-failed`, a comment asking for a decision, and an item event `pr_closed`
  *   (the item needs attention until Retry). On any other item: the comment only.
+ * An item building a revision of the PR moves as a pr_open one does (a close puts it back at pr_open); the
+ * revision itself is the ProjectAgent's to stop, or to drop while it waits (builds.endRevisionOfPr).
  * A PR opened before ticket sync (pr_state `legacy`, migration 0009) that GitHub dates closed before sync
  * started (`closedAt` < the run's prSyncFrom) is recorded quietly: runs and item as above, but nothing goes
  * to the ticket. Without a `closedAt` (the webhook, which reports a close as it happens) it is told in full.
@@ -47,8 +50,11 @@ export async function prClosed(
   ];
   if (item) {
     // An item retried since (after a Stop, its PR left open) is on a newer attempt: this PR no longer moves it.
-    const current = (await latestRun(db, item.id))?.prNumber === pr.number;
-    const { moves, updates } = itemChanges(project, item, current, pr, now);
+    // One whose latest run is a live revision of this PR is building on it, and moves as a pr_open item would.
+    const latest = await latestRun(db, item.id);
+    const current = latest?.prNumber === pr.number;
+    const revising = current && item.state === "building" && latest.kind === "revision" && LIVE_STATUSES.has(latest.status);
+    const { moves, updates } = itemChanges(project, item, current, revising, pr, now);
     const tell = !quiet && !(await ticketDeleted(db, item));
     statements.push(...moves, ...(tell ? enqueueStatements(item, updates, now) : []));
   }
@@ -68,21 +74,28 @@ async function ticketDeleted(db: SqlDb, item: Item): Promise<boolean> {
   return row?.reason === "deleted";
 }
 
-// What the close does to the item (moves: its state, its events) and what the ticket hears (updates).
+// What the close does to the item (moves: its state, its events) and what the ticket hears (updates). An
+// item revising this PR (`revising`: building, its live run a revision of it) moves from building as a
+// pr_open item would; its run is stopped by the ProjectAgent (builds.endRevisionOfPr), and its ending puts
+// back only an item still building. Either way the item leaves the build queue: a pr_open item is queued
+// only for a revision of its PR, which can't go on.
 function itemChanges(
   project: Project,
   item: Item,
   current: boolean,
+  revising: boolean,
   pr: { number: number; url: string; merged: boolean },
   at: number,
 ): { moves: { sql: string; params: unknown[] }[]; updates: NewUpdate[] } {
   const key = `pr:${project.id}:${pr.number}`;
+  // The run may have ended (and put the item back at pr_open) since it was read: either state moves.
+  const from = revising ? "state IN ('pr_open', 'building')" : "state = 'pr_open'";
   if (pr.merged) {
     return {
       moves: current
         ? [
             {
-              sql: "UPDATE items SET state = 'merged', updated_at = ?, merged_at = ? WHERE id = ? AND state = 'pr_open'",
+              sql: `UPDATE items SET state = 'merged', build_queued_at = NULL, updated_at = ?, merged_at = ? WHERE id = ? AND ${from}`,
               params: [at, at, item.id],
             },
           ]
@@ -94,11 +107,14 @@ function itemChanges(
       ],
     };
   }
-  if (item.state !== "pr_open" || !current) {
+  if ((item.state !== "pr_open" && !revising) || !current) {
     return { moves: [], updates: [{ key: `${key}:comment`, kind: "comment", body: `PR closed without merging: ${pr.url}.` }] };
   }
   return {
-    moves: [eventStatement(item.id, "pr_closed", { prNumber: pr.number, prUrl: pr.url })],
+    moves: [
+      { sql: `UPDATE items SET state = 'pr_open', build_queued_at = NULL, updated_at = ? WHERE id = ? AND ${from}`, params: [at, item.id] },
+      eventStatement(item.id, "pr_closed", { prNumber: pr.number, prUrl: pr.url }),
+    ],
     updates: [
       { key: `${key}:label`, kind: "add_label", label: PHIL_LABELS.failed },
       { key: `${key}:comment`, kind: "comment", body: `PR closed without merging: ${pr.url}. Needs a decision in the factory.` },
@@ -140,10 +156,17 @@ export type ClosedChecks = {
  * The safety check: first settles `closed` checks as closedTicketPr would have (one whose item is no longer
  * pr_open, merged or stopped meanwhile, is only forgotten). Then asks GitHub for each of the project's PRs
  * not yet recorded merged or closed (whatever its item's state) and records a close the webhook missed
- * through prClosed. One lookup failing is logged and doesn't stop the others; it is asked again at the next
- * check.
+ * through prClosed, then hands it to `follow` (the ProjectAgent ends a revision of it). One lookup failing is
+ * logged and doesn't stop the others; it is asked again at the next check.
  */
-export async function checkOpenPrs(db: SqlDb, project: Project, github: PrClient, now: number, closed?: ClosedChecks): Promise<void> {
+export async function checkOpenPrs(
+  db: SqlDb,
+  project: Project,
+  github: PrClient,
+  now: number,
+  closed?: ClosedChecks,
+  follow?: (prNumber: number, merged: boolean) => Promise<void>,
+): Promise<void> {
   for (const check of closed ? await closed.list() : []) {
     try {
       const item = await getItem(db, check.itemId);
@@ -164,6 +187,7 @@ export async function checkOpenPrs(db: SqlDb, project: Project, github: PrClient
         { number: prNumber, url: run.prUrl ?? `https://github.com/${project.repo}/pull/${prNumber}`, merged: pr.merged, closedAt: pr.closedAt },
         now,
       );
+      await follow?.(prNumber, pr.merged);
     } catch (err) {
       console.error("ticket_sync.pr_check_failed", { projectId: project.id, prNumber, error: err instanceof Error ? err.message : String(err) });
     }

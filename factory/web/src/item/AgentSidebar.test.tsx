@@ -442,6 +442,36 @@ describe("AgentSidebar", () => {
     expect(box).toHaveValue("hello");
   });
 
+  it("a revision run shows as the revision of its PR, now and among earlier attempts", async () => {
+    const user = useClock();
+    stubFetch({
+      "GET /api/items/i1": {
+        body: detail({
+          run: run({ id: "r3", attempt: 3, kind: "revision", prNumber: 7, prUrl: "https://github.com/acme/shop/pull/7" }),
+          runs: [
+            { id: "r1", attempt: 1, kind: "build", prNumber: 7, status: "pr_open", outcome: "PR opened", spentUsd: 1, startedAt: START - 7_200_000, endedAt: START - 7_000_000 },
+            { id: "r2", attempt: 2, kind: "revision", prNumber: 7, status: "pr_open", outcome: "No changes were needed.", spentUsd: 0.5, startedAt: START - 3_600_000, endedAt: START - 3_500_000 },
+          ],
+        }),
+      },
+    });
+    renderSidebar();
+
+    expect(await screen.findByText("Revision of PR #7")).toBeInTheDocument();
+    await openDetails(user);
+    const earlier = within(screen.getByRole("list", { name: "Earlier attempts" })).getAllByRole("listitem");
+    expect(earlier[0]).toHaveTextContent(/^Attempt 1 · pr_open/);
+    expect(earlier[1]).toHaveTextContent(/^Revision of PR #7 · pr_open · No changes were needed\./);
+  });
+
+  it("a build run doesn't say revision", async () => {
+    useClock();
+    stubFetch({ "GET /api/items/i1": { body: detail({ run: run({ prNumber: 7, prUrl: "https://github.com/acme/shop/pull/7" }) }) } });
+    renderSidebar();
+    expect(await screen.findByRole("link", { name: "PR #7" })).toBeInTheDocument();
+    expect(screen.queryByText(/Revision of/)).not.toBeInTheDocument();
+  });
+
   it("retry shown for failed item and sends note", async () => {
     useClock();
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });

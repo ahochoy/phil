@@ -9,6 +9,7 @@ import {
   getChat,
   getItem,
   getItemByExternal,
+  getProject,
   listEvents,
   setItem,
   upsertItem,
@@ -21,6 +22,7 @@ import {
   type ChatOutput,
   IMAGE_CHARS,
   IMAGE_TURNS,
+  appendAssistantTurn,
   chatHistory,
   chatStateText,
   messageChars,
@@ -1199,5 +1201,71 @@ describe("what the model sees of attachments", { timeout: 30_000 }, () => {
     expect(out.reply).toBe("Line 20 says it.");
     const toolResult = t.converse.prompts[1].at(-1) as BaseMessage;
     expect(String(toolResult.content)).toContain("20: line 20");
+  });
+});
+
+describe("appendAssistantTurn", { timeout: 30_000 }, () => {
+  test("adds Phil's line to a chat waiting for a message, once per id; the conversation carries on after it", async () => {
+    const t = setup({ converse: [{ text: "Which page?" }, OPEN, { text: "Noted." }, OPEN] });
+    const chat = await createChat(db, project.id);
+    await t.turn(chat.id, { text: "Customers want gift wrap." });
+
+    expect(await appendAssistantTurn(t.deps, chat.id, "The revision of PR #7 was stopped.", "revision:r1:ended")).toBe(true);
+    // The same report again (an ending reported twice) adds nothing.
+    expect(await appendAssistantTurn(t.deps, chat.id, "The revision of PR #7 was stopped.", "revision:r1:ended")).toBe(false);
+    expect((await chatHistory(t.deps, chat.id)).messages.map((m) => [m.role, m.text])).toEqual([
+      ["user", "Customers want gift wrap."],
+      ["assistant", "Which page?"],
+      ["assistant", "The revision of PR #7 was stopped."],
+    ]);
+
+    const { out } = await t.turn(chat.id, { text: "The checkout page." });
+    expect(out.reply).toBe("Noted.");
+    // The model reads the report as Phil's own line, before the new message.
+    const prompt = t.converse.prompts.at(-1) as BaseMessage[];
+    expect(String(prompt.at(-1)?.content)).toContain("<phil>\nThe revision of PR #7 was stopped.\n</phil>\n\n<user>\nThe checkout page.\n</user>");
+    expect((await chatHistory(t.deps, chat.id)).messages.map((m) => m.text).slice(-3)).toEqual([
+      "The revision of PR #7 was stopped.",
+      "The checkout page.",
+      "Noted.",
+    ]);
+  });
+
+  test("a chat showing its confirm card keeps the card, and its tap still files", async () => {
+    const t = setup({
+      converse: [{ text: "Which page?" }, OPEN, { text: "Got it." }, SETTLED],
+      match: [{ args: { externalId: null, why: "none" } }],
+    });
+    const chat = await createChat(db, project.id);
+    await toConfirm(t, chat.id);
+
+    expect(await appendAssistantTurn(t.deps, chat.id, "PR #7 was merged, so I dropped the revision.", "x")).toBe(true);
+    const history = await chatHistory(t.deps, chat.id);
+    expect(history.messages.at(-1)).toMatchObject({ role: "assistant", text: "PR #7 was merged, so I dropped the revision." });
+    expect(history.confirm?.draft.title).toBe(GOAL.title);
+
+    const { out } = await t.turn(chat.id, { confirm: "file_new" });
+    expect(out.filed).toBeDefined();
+    expect(t.adapter.created).toHaveLength(1);
+  });
+
+  test("a chat that is gone, another project's, or none at all gets nothing, and nothing throws", async () => {
+    const t = setup();
+    const gone = await createChat(db, project.id);
+    await db.run("DELETE FROM chats WHERE id = ?", [gone.id]);
+    expect(await appendAssistantTurn(t.deps, gone.id, "Hello.")).toBe(false);
+    expect(await appendAssistantTurn(t.deps, "", "Hello.")).toBe(false);
+    const other = await createChat(db, (await trustedProject()).id);
+    expect(await appendAssistantTurn(t.deps, other.id, "Hello.")).toBe(false);
+    expect((await chatHistory({ ...t.deps, project: (await getProject(db, other.projectId)) as Project }, other.id)).messages).toEqual([]);
+  });
+
+  test("a chat with no turns yet starts its thread with the line", async () => {
+    const t = setup({ converse: [{ text: "Sure." }, OPEN] });
+    const chat = await createChat(db, project.id);
+    expect(await appendAssistantTurn(t.deps, chat.id, "The revision of PR #7 failed: the branch is gone.")).toBe(true);
+    expect((await chatHistory(t.deps, chat.id)).messages).toEqual([{ role: "assistant", text: "The revision of PR #7 failed: the branch is gone." }]);
+    const { out } = await t.turn(chat.id, { text: "Try again." });
+    expect(out.reply).toBe("Sure.");
   });
 });

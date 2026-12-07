@@ -19,9 +19,10 @@ type ConfirmCard = {
 };
 type Filed = { id: string; externalKey: string; url: string };
 // Mirrors the worker's ChangeRow/ChangesCard (worker/src/chat/changes.ts). Rows from before the worker
-// kept the ticket's url have none.
+// kept the ticket's url have none. A PR kind's url is the PR's.
 type ChangeRow = {
   id: string;
+  kind: "update" | "pick_up" | "rerun_checks" | "revise_pr";
   externalKey: string;
   url?: string | null;
   title: string;
@@ -47,6 +48,14 @@ const changeChipLabel: Record<ChangeRow["status"], string> = {
   failed: "Failed",
   cancelled: "Cancelled",
 };
+
+// A row about a pull request (a rerun or a revision) is named for the PR, from its link; a ticket's, by its key.
+const PR_KINDS: ReadonlySet<ChangeRow["kind"]> = new Set(["rerun_checks", "revise_pr"]);
+function rowLabel(row: ChangeRow): string {
+  if (!PR_KINDS.has(row.kind)) return row.externalKey;
+  const n = row.url?.match(/\/pull\/(\d+)\/?$/)?.[1];
+  return n ? `PR #${n}` : "Pull request";
+}
 
 // A done card with nothing on it has nothing to show.
 function visibleChanges(card: ChangesCard | null | undefined): ChangesCard | null {
@@ -146,6 +155,12 @@ export function ChatPanel({ projectId, title, actions }: { projectId: string; ti
           setToolStatus("");
           break;
         case "reply":
+          // A reply naming its chat is a background run's report, not this turn's reply: it joins the
+          // conversation if it is this chat's, and the turn under way (if any) carries on.
+          if (typeof msg.chatId === "string") {
+            if (msg.chatId === chatIdRef.current) setMessages((m) => [...m, { role: "assistant", text: String(msg.text ?? "") }]);
+            break;
+          }
           setStreaming("");
           setToolStatus("");
           setMessages((m) => [...m, { role: "assistant", text: String(msg.text ?? "") }]);
@@ -404,13 +419,14 @@ export function ChatPanel({ projectId, title, actions }: { projectId: string; ti
                 <li key={row.id} className={styles.changeRow}>
                   <span className={styles.line}>
                     {/* A row without a url (an old one) shows the key as plain text. */}
-                    <TicketLink url={row.url ?? ""} label={row.externalKey} />
+                    <TicketLink url={row.url ?? ""} label={rowLabel(row)} />
                     <span className={styles.strong}>{row.title}</span>
                     <Chip tone={changeChipTone[row.status]}>{changeChipLabel[row.status]}</Chip>
                   </span>
                   <span className={styles.line}>
                     <span>{row.field}</span>
-                    <span className={styles.dim}>{`${row.from ?? "none"} → ${row.to}`}</span>
+                    {/* A revision changes nothing from a value: it shows the instruction. */}
+                    <span className={styles.dim}>{row.kind === "revise_pr" ? row.to : `${row.from ?? "none"} → ${row.to}`}</span>
                   </span>
                   {row.status === "failed" && row.error && <span className={styles.rowError}>{row.error}</span>}
                 </li>

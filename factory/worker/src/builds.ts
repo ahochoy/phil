@@ -64,7 +64,15 @@ import {
 } from "./ticket-sync/events";
 import type { Note } from "./judge/judge";
 import { describeError } from "./model/client";
-import { LIVE_STATUSES, type RevisionEnded, type RunReply, type RunStartInput, STOP_OUTCOMES, type StopReason } from "./run/contract";
+import {
+  LIVE_STATUSES,
+  type RevisionEnded,
+  type RunReply,
+  type RunStartInput,
+  STOP_OUTCOMES,
+  type StopReason,
+  revisionStoppedByPr,
+} from "./run/contract";
 import type { PrClient } from "./run/github-pr";
 import { branchFor } from "./run/steps";
 
@@ -320,13 +328,22 @@ export async function queueBuild(d: BuildDeps, item: Item): Promise<void> {
   await setItem(d.db, item.id, { buildQueuedAt: item.buildQueuedAt ?? d.now() });
 }
 
+/** The item's revision request (waiting for the slot, or its run not yet ended), if any. */
+export function revisionRequest(storage: DurableObjectStorage, itemId: string): Promise<RevisionRequest | undefined> {
+  return storage.get<RevisionRequest>(REVISION + itemId);
+}
+
 /** Forgets the item's waiting revision, if any (its item was dropped). */
 export async function forgetRevision(storage: DurableObjectStorage, itemId: string): Promise<void> {
   await storage.delete(REVISION + itemId);
 }
 
-/** What the ticket hears when a revision ends (the spec's table). */
-export function revisionEndComment(ended: RevisionEnded): string {
+/**
+ * What the ticket hears when a revision ends (the spec's table). Nothing when its PR merged or closed: the
+ * ticket already heard that, from ticket sync.
+ */
+export function revisionEndComment(ended: RevisionEnded): string | null {
+  if (revisionStoppedByPr(ended)) return null;
   switch (ended.outcome) {
     case "pushed":
       return revisionPushedText(ended.sha ?? "", ended.instruction);
@@ -347,14 +364,39 @@ export function revisionEndComment(ended: RevisionEnded): string {
  */
 export async function endRevision(d: BuildDeps, projectId: string, ended: RevisionEnded): Promise<RevisionRequest | null> {
   const item = await getItem(d.db, ended.itemId);
-  if (item && item.projectId === projectId) {
-    await enqueueTicketUpdates(d.db, item, revisionEndedUpdates(item.id, ended.runId, revisionEndComment(ended)), d.now());
+  const comment = revisionEndComment(ended);
+  if (item && item.projectId === projectId && comment !== null) {
+    await enqueueTicketUpdates(d.db, item, revisionEndedUpdates(item.id, ended.runId, comment), d.now());
   }
   const request = await d.storage.get<RevisionRequest>(REVISION + ended.itemId);
   const mine = request !== undefined && request.after < ended.attempt;
   if (mine) await d.storage.delete(REVISION + ended.itemId);
   await d.deliverTicketUpdates(projectId);
   return mine ? request : null;
+}
+
+/**
+ * The item's PR `prNumber` merged or closed (ticket sync recorded it): a revision of it can't go on. One
+ * under way (running or paused) is stopped with the PR's outcome; its ending tells the chat, and the
+ * ticket nothing more (revisionEndComment). One still waiting for the slot is dropped here: the item leaves
+ * the build queue, `revision_dropped` is recorded and the request forgotten, which is returned so the chat
+ * that asked can be told. Null when there was nothing waiting. Safe to repeat.
+ */
+export async function endRevisionOfPr(d: BuildDeps, itemId: string, prNumber: number, merged: boolean): Promise<RevisionRequest | null> {
+  const run = await latestRun(d.db, itemId);
+  const live = run !== null && LIVE_STATUSES.has(run.status);
+  if (run && live && run.kind === "revision" && run.prNumber === prNumber) {
+    await endRun(d, run, merged ? "pr_merged" : "pr_closed");
+    return null;
+  }
+  const request = await d.storage.get<RevisionRequest>(REVISION + itemId);
+  if (!request || request.prNumber !== prNumber || live) return null;
+  await d.db.batch([
+    { sql: "UPDATE items SET build_queued_at = NULL, updated_at = ? WHERE id = ? AND state != 'building'", params: [Date.now(), itemId] },
+    eventStatement(itemId, "revision_dropped", { prNumber, merged }),
+  ]);
+  await d.storage.delete(REVISION + itemId);
+  return request;
 }
 
 /**

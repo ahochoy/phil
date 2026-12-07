@@ -26,7 +26,8 @@ export type ChangeRow = {
   kind: ChangeKind;
   externalId: string;
   externalKey: string;
-  // The ticket's link when the change was proposed; null on rows from before it was kept.
+  // The ticket's link when the change was proposed, or for a PR kind (rerun_checks, revise_pr) the PR's;
+  // null on rows from before it was kept.
   url: string | null;
   title: string;
   field: string;

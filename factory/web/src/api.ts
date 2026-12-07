@@ -87,6 +87,8 @@ export type Run = {
   id: string;
   itemId: string;
   projectId: string;
+  /** A build of the ticket, or a revision of the PR one opened (asked for in the chat). */
+  kind: "build" | "revision";
   attempt: number;
   status: RunStatus;
   stage: RunStage;
@@ -131,7 +133,7 @@ export type QueueItem = Item & {
   syncState?: SyncState;
 };
 /** An earlier attempt, as the item detail lists it. */
-export type PastRun = Pick<Run, "id" | "attempt" | "status" | "outcome" | "spentUsd" | "startedAt" | "endedAt">;
+export type PastRun = Pick<Run, "id" | "attempt" | "kind" | "prNumber" | "status" | "outcome" | "spentUsd" | "startedAt" | "endedAt">;
 export type ItemDetailResponse = {
   item: Item;
   events: ItemEvent[];

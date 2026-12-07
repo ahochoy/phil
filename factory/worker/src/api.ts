@@ -285,7 +285,9 @@ async function route(request: Request, env: Env): Promise<Response> {
     ]);
     const run = attempts.at(-1) ?? null;
     const feed = run ? await listRunEvents(db, run.id, after, MAX_FEED_EVENTS) : [];
-    const runs = attempts.slice(0, -1).map(({ id, attempt, status, outcome, spentUsd, startedAt, endedAt }) => ({ id, attempt, status, outcome, spentUsd, startedAt, endedAt }));
+    const runs = attempts
+      .slice(0, -1)
+      .map(({ id, attempt, kind, prNumber, status, outcome, spentUsd, startedAt, endedAt }) => ({ id, attempt, kind, prNumber, status, outcome, spentUsd, startedAt, endedAt }));
     return json(200, { item: { ...item, needsAttention }, events, modelCalls, run, feed, runs, sync: { state: syncState, failed } });
   }
 
