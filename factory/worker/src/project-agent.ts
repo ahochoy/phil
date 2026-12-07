@@ -1242,9 +1242,11 @@ export class ProjectAgent extends DurableObject<Env> {
 
   // A dropped item leaves the build queue too; revived, it queues again when it is next found ready. The
   // ticket's status from before Phil started is forgotten: a revived item's next build records it afresh.
-  // Its forward status rows not yet delivered are set aside, as for a stop (builds.stopWork).
+  // Its forward status rows not yet delivered are set aside, as for a stop (builds.stopWork), and a revision
+  // left waiting is forgotten.
   private async drop(item: Item, reason: "closed" | "deleted" | "unlabeled"): Promise<void> {
     await setItem(this.db, item.id, { state: "dropped", pendingSince: null, buildQueuedAt: null, ticketStatusBefore: null });
+    await builds.forgetRevision(this.ctx.storage, item.id);
     await this.db.batch([supersedeForwardStatusesStatement(item.projectId, item.externalId)]);
     await appendEvent(this.db, item.id, "dropped", { reason });
   }

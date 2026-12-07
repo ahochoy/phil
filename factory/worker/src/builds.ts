@@ -53,7 +53,7 @@ import type { LedgerPort, Refusal } from "./budget/ledger";
 import { averageBuildCostUsd } from "./db/budget";
 import type { SqlDb } from "./db/sql";
 import { type NewUpdate, enqueueStatements, supersedeForwardStatusesStatement } from "./db/ticket-updates";
-import { retryUpdates, revisionQueuedUpdates, stopUpdates } from "./ticket-sync/events";
+import { retryUpdates, revisionQueuedUpdates, revisionStoppedUpdates, stopUpdates } from "./ticket-sync/events";
 import type { Note } from "./judge/judge";
 import { describeError } from "./model/client";
 import { LIVE_STATUSES, type RunReply, type RunStartInput, STOP_OUTCOMES, type StopReason } from "./run/contract";
@@ -312,6 +312,11 @@ export async function queueBuild(d: BuildDeps, item: Item): Promise<void> {
   await setItem(d.db, item.id, { buildQueuedAt: item.buildQueuedAt ?? d.now() });
 }
 
+/** Forgets the item's waiting revision, if any (its item was dropped). */
+export async function forgetRevision(storage: DurableObjectStorage, itemId: string): Promise<void> {
+  await storage.delete(REVISION + itemId);
+}
+
 /**
  * Queues a revision of the item's open PR, asked for in a chat. Only a pr_open item with no live run and
  * no revision already waiting; and only while GitHub says the PR is open (it also gives the PR's branch
@@ -329,8 +334,14 @@ export async function queueRevision(d: BuildDeps, projectId: string, itemId: str
   if (item.state === "merged") return refuse(409, merged);
   const runs = await listRuns(d.db, item.id);
   const latest = runs.at(-1);
-  const waiting = await d.storage.get<RevisionRequest>(REVISION + item.id);
-  if (item.state !== "pr_open" || (latest && LIVE_STATUSES.has(latest.status)) || waiting) return refuse(409, ALREADY_RUNNING);
+  const live = latest !== undefined && LIVE_STATUSES.has(latest.status);
+  let waiting = await d.storage.get<RevisionRequest>(REVISION + item.id);
+  // An entry with nothing queued or running is one a stop or a drop left behind: it doesn't block.
+  if (waiting && item.buildQueuedAt === null && !live) {
+    await d.storage.delete(REVISION + item.id);
+    waiting = undefined;
+  }
+  if (item.state !== "pr_open" || live || waiting) return refuse(409, ALREADY_RUNNING);
   let pr: Awaited<ReturnType<PrClient["getPullRequest"]>>;
   try {
     pr = await d.github().getPullRequest(project.repo, ask.prNumber);
@@ -571,12 +582,31 @@ export type StopWork = {
  * forgotten), leaves the triage and build queues, records `work_stopped`, sets aside the ticket's forward
  * status rows not yet delivered, and queues the ticket's updates (stopUpdates). A stop by the ticket records the status it moved to as Phil's own, so the move it made
  * isn't taken for another. The updates are then delivered.
+ *
+ * The user's Stop on a pr_open item whose revision still waits for the slot stops only the revision: the
+ * request goes, the item leaves the build queue and stays pr_open (a revision never strands an open PR),
+ * and the ticket hears "Revision stopped.", with no status or label change. Any other stop also forgets a
+ * waiting revision, so it can't block the next one.
  */
 export async function stopWork(d: BuildDeps, projectId: string, itemId: string, s: StopWork): Promise<BuildResult> {
   const item = await getItem(d.db, itemId);
   if (!item || item.projectId !== projectId) return refuse(404, "No such item");
   if (!WORKING_STATES.has(item.state)) return refuse(409, "Only an item Phil is working on can be stopped");
   const run = await latestRun(d.db, item.id);
+  const waitingRevision =
+    item.state === "pr_open" && !(run && LIVE_STATUSES.has(run.status)) && (await d.storage.get<RevisionRequest>(REVISION + item.id)) !== undefined;
+  if (waitingRevision && s.by === "user" && !s.ended) {
+    const now = d.now();
+    await d.db.batch([
+      { sql: "UPDATE items SET build_queued_at = NULL, updated_at = ? WHERE id = ?", params: [Date.now(), item.id] },
+      eventStatement(item.id, "revision_stopped", { by: s.by }),
+      ...enqueueStatements(item, revisionStoppedUpdates(item.id, s.stopId), now),
+    ]);
+    await d.storage.delete(REVISION + item.id);
+    await d.deliverTicketUpdates(projectId);
+    return ok();
+  }
+  if (waitingRevision) await d.storage.delete(REVISION + item.id);
   // A deleted ticket's run ends as for a closed one.
   const reason: StopReason = !s.ended ? "user" : s.ended.reason === "unlabeled" ? "unlabeled" : "closed";
   if (run && LIVE_STATUSES.has(run.status)) await endRun(d, run, reason);

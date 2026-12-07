@@ -88,6 +88,11 @@ export function revisionQueuedUpdates(itemId: string, revisionId: string, instru
   return [{ key: `item:${itemId}:revision:${revisionId}:comment`, kind: "comment", body: `Revising the pull request: ${ticketSafe(firstLine)}.` }];
 }
 
+/** A revision still waiting for the slot was stopped: one comment; the status and labels stay. Keyed by the stop. */
+export function revisionStoppedUpdates(itemId: string, stopId: string): NewUpdate[] {
+  return [{ key: `item:${itemId}:revision-stop:${stopId}:comment`, kind: "comment", body: "Revision stopped." }];
+}
+
 /**
  * The ticket ended Phil's work (closed, or the phil label removed): the building and PR labels go, then the
  * comment. Keyed by the webhook's delivery, so a redelivery adds nothing.

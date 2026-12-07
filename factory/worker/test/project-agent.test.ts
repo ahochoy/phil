@@ -1862,6 +1862,49 @@ describe("ProjectAgent: PR revisions", { timeout: 30_000 }, () => {
     expect(await t.runsOf(t.item.id)).toHaveLength(2);
   });
 
+  test("Stop on a waiting revision stops only the revision; the item stays pr_open and can be revised again", async () => {
+    const t = await revisionSetup();
+    const pid = t.project.id;
+    const busy = await t.existing("ready");
+    await t.stub.requestBuild(pid, busy.id);
+    expect(await t.apply()).toMatchObject({ status: "applied" });
+
+    expect(await t.stub.stopWork(pid, t.item.id, KEEP_STOP)).toEqual({ ok: true });
+    expect(await getItem(db, t.item.id)).toMatchObject({ state: "pr_open", buildQueuedAt: null });
+    expect(await t.entry()).toBeUndefined();
+    expect((await t.updates()).map((u) => [u.kind, JSON.parse(u.payload_json)])).toEqual([
+      ["comment", { body: "Revising the pull request: Fix the lint errors in checkout.ts." }],
+      ["comment", { body: "Revision stopped." }],
+    ]);
+    expect(await t.runsOf(t.item.id)).toHaveLength(1);
+
+    expect(await t.apply("Rename the helper")).toMatchObject({ status: "applied", error: null });
+    expect(await getItem(db, t.item.id)).toMatchObject({ state: "pr_open", buildQueuedAt: t.clock.t });
+    expect(await t.entry()).toMatchObject({ instruction: "Rename the helper" });
+  });
+
+  test("a waiting revision is forgotten when the ticket loses the phil label", async () => {
+    const t = await revisionSetup();
+    const busy = await t.existing("ready");
+    await t.stub.requestBuild(t.project.id, busy.id);
+    expect(await t.apply()).toMatchObject({ status: "applied" });
+
+    await t.send(t.event("unlabeled", t.item.externalId, { label: "phil" }));
+    expect(await getItem(db, t.item.id)).toMatchObject({ state: "dropped", buildQueuedAt: null });
+    expect(await t.entry()).toBeUndefined();
+  });
+
+  test("an entry left with nothing queued or running doesn't block a revision", async () => {
+    const t = await revisionSetup();
+    await runInDurableObject(t.stub, (_agent: ProjectAgent, state) =>
+      state.storage.put(`revision:${t.item.id}`, { prNumber: 7, headRef: "phil/hh-7", prUrl: "", instruction: "old", emptyCommit: false, chatId: "x", after: 1 }),
+    );
+    expect(await t.apply()).toMatchObject({ status: "applied", error: null });
+    const [, revision] = await t.runsOf(t.item.id);
+    expect(revision).toMatchObject({ kind: "revision", status: "running" });
+    expect(await t.entry()).toMatchObject({ instruction: INSTRUCTION });
+  });
+
   test("a merged PR isn't revised", async () => {
     const t = await revisionSetup();
     t.gh.pr.state = "closed";
