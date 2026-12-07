@@ -1,8 +1,9 @@
+import type { ComponentProps } from "react";
 import { Link } from "react-router";
 import { ProjectIcon, type IconName } from "../ui/ProjectIcon";
 import styles from "./Breadcrumbs.module.css";
 
-export type Crumb = { label: string; to?: string; icon?: IconName };
+export type Crumb = { label: string; to?: string; icon?: IconName; iconTone?: ComponentProps<typeof ProjectIcon>["tone"] };
 
 /** `Projects / ◆ Householder`. The last crumb is the current page; earlier ones link when they have a `to`. */
 export function Breadcrumbs({ crumbs }: { crumbs: Crumb[] }) {
@@ -13,7 +14,7 @@ export function Breadcrumbs({ crumbs }: { crumbs: Crumb[] }) {
           const last = index === crumbs.length - 1;
           const content = (
             <>
-              {crumb.icon ? <ProjectIcon name={crumb.icon} tone="default" /> : null}
+              {crumb.icon ? <ProjectIcon name={crumb.icon} tone={crumb.iconTone ?? "default"} /> : null}
               {crumb.label}
             </>
           );

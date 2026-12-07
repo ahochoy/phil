@@ -1,0 +1,66 @@
+/* Toolbar values from Board.dc.html. */
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+}
+
+.toggles {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--border-3);
+  border-radius: var(--radius-control);
+}
+
+.toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 9px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-4);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+/* A shown column's toggle is lit; a hidden one's is dimmed. */
+.toggle[aria-pressed="true"] {
+  background: var(--raised);
+  color: var(--text-1);
+}
+
+.toggle:focus-visible,
+.select:focus-visible {
+  outline: 2px solid var(--blue-lt);
+  outline-offset: 2px;
+}
+
+.shape {
+  display: flex;
+}
+
+.window {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-3);
+}
+
+.select {
+  padding: 8px 10px;
+  border: 1px solid var(--border-3);
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+  color: var(--text-1);
+  font: inherit;
+  font-size: 13px;
+}

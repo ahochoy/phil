@@ -1,0 +1,380 @@
+/* Card values from Board.dc.html. */
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-sizing: border-box;
+  padding: 14px;
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius-card);
+  background: var(--surface-2);
+}
+
+/* The item open in the sidebar. */
+.selected {
+  border-color: var(--blue);
+}
+
+.live {
+  gap: 10px;
+  border-color: var(--blue);
+}
+
+.needs {
+  gap: 10px;
+  border-color: var(--red);
+  background: var(--red-bg);
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.key {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-4);
+}
+
+.needs .key {
+  color: var(--red-lt);
+}
+
+.timer {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+/* A title that opens the item: a real button that reads as text. */
+.title {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-1);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+}
+
+.title:hover {
+  text-decoration: underline;
+}
+
+.title:focus-visible,
+.toggle:focus-visible,
+.prLink:focus-visible {
+  outline: 2px solid var(--blue-lt);
+  outline-offset: 2px;
+}
+
+.meta {
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.question {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--text-2);
+}
+
+.questions {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--text-2);
+}
+
+/* The In progress card's first click: key, timer and title in one button. */
+.toggle {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-1);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.toggleTitle {
+  font-size: 14px;
+  line-height: 1.35;
+}
+
+.agent {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+/* The agent's text mark; the border colour is the source's, between --border-4 and --text-5. */
+.agentMark {
+  padding: 1px 5px;
+  border: 1px solid #3a3d44;
+  border-radius: var(--radius-chip);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-2);
+}
+
+.liveLine {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--blue);
+}
+
+.blink {
+  animation: blink 1.6s ease-in-out infinite;
+}
+
+@keyframes blink {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.feed {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--border-2);
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-2);
+}
+
+.feedLine {
+  display: grid;
+  grid-template-columns: 38px minmax(0, 1fr);
+  gap: 8px;
+  padding: 7px 0;
+  animation: slide 0.6s ease-out both;
+}
+
+@keyframes slide {
+  0% {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .feedLine {
+    animation: none;
+  }
+}
+
+.feedTime {
+  font-family: var(--font-mono);
+  color: var(--text-4);
+}
+
+.feedNow {
+  color: var(--text-1);
+}
+
+.feedNow .feedTime {
+  color: var(--blue-lt);
+}
+
+.feedNowText {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* Small buttons inside cards; .card raises them over the shared Button's own padding. */
+.card .small {
+  padding: 5px 9px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.card .openFeed {
+  padding: 5px 10px;
+  border-color: var(--blue);
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.card .answer {
+  padding: 8px 10px;
+  border: none;
+  border-radius: 6px;
+  background: var(--red);
+  color: var(--bg);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* On the red card the outline is the source's dark red. */
+.card .onRed {
+  padding: 8px 10px;
+  border-color: #3a2420;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 400;
+  text-decoration: none;
+}
+
+.ticketLink {
+  display: inline-flex;
+  align-items: center;
+  padding: 8px 10px;
+  border: 1px solid #3a2420;
+  border-radius: 6px;
+  color: var(--text-1);
+  font-size: 12px;
+  text-decoration: none;
+}
+
+.ticketLink:hover {
+  background: var(--raised);
+  color: var(--text-1);
+}
+
+.ticketLink:focus-visible {
+  outline: 2px solid var(--blue-lt);
+  outline-offset: 2px;
+}
+
+.prLink {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--yellow);
+}
+
+.prLink:hover {
+  color: var(--yellow);
+}
+
+/* Done: dashed, quiet rows. */
+.doneRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px dashed var(--border-3);
+  border-radius: var(--radius-card);
+  font-size: 13px;
+  color: var(--text-3);
+}
+
+.doneRow .title {
+  font-size: 13px;
+  color: var(--text-3);
+}
+
+.doneNumber {
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+/* Next up rows. */
+.nextRow {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+  padding: 10px 12px;
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius-card);
+  background: var(--surface-2);
+}
+
+.first {
+  border-color: var(--blue);
+}
+
+.order {
+  padding-top: 1px;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--text-4);
+}
+
+.first .order {
+  color: var(--blue-lt);
+}
+
+.nextBody {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.nextRow .title {
+  font-size: 13px;
+}
+
+.nextMeta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-4);
+}
+
+/* Budget holds, ticket sync trouble and quiet runs. */
+.notes {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-3);
+}
+
+.warn {
+  color: var(--red-lt);
+}
+
+.error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--red-lt);
+}

@@ -5,7 +5,8 @@ import { ItemRedirect } from "./pages/ItemRedirect";
 import { NotFound } from "./pages/NotFound";
 import { NotificationSettings } from "./pages/NotificationSettings";
 import { ProjectForm } from "./pages/ProjectForm";
-import { ProjectPage } from "./pages/ProjectPage";
+import { ProjectBoardPage } from "./pages/ProjectBoardPage";
+import { ProjectLayout } from "./pages/ProjectLayout";
 import { Projects } from "./pages/Projects";
 import { AppShell } from "./shell/AppShell";
 
@@ -22,10 +23,13 @@ export function App() {
         <Route path="/" element={<Projects />} />
         <Route path="/projects" element={<Projects />} />
         <Route path="/projects/new" element={<ProjectForm />} />
-        <Route path="/projects/:id" element={<ProjectPage />} />
+        <Route path="/projects/:id" element={<ProjectLayout />}>
+          <Route index element={<ProjectBoardPage />} />
+          {/* History and Docs and links aren't rebuilt yet; as before, they show the project's items. */}
+          <Route path="history" element={<ProjectBoardPage />} />
+          <Route path="links" element={<ProjectBoardPage />} />
+        </Route>
         <Route path="/projects/:projectId/items/:id" element={<ItemDetail />} />
-        <Route path="/projects/:id/history" element={<ProjectPage />} />
-        <Route path="/projects/:id/links" element={<ProjectPage />} />
         <Route path="/projects/:id/settings" element={<ProjectForm />} />
         <Route path="/projects/:id/edit" element={<EditRedirect />} />
         <Route path="/history" element={<Projects />} />

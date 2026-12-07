@@ -4,7 +4,8 @@ import { MemoryRouter, useLocation, useParams } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { theme } from "./theme";
-import { item, stubFetch } from "./test/utils";
+import { item, project, spendResponse, stubFetch } from "./test/utils";
+import userEvent from "@testing-library/user-event";
 
 // The pages have their own tests; here each one only reports where it was rendered.
 function Probe({ name }: { name: string }) {
@@ -21,7 +22,7 @@ function Probe({ name }: { name: string }) {
 vi.mock("./pages/ItemDetail", () => ({ ItemDetail: () => <Probe name="Item page" /> }));
 vi.mock("./pages/ProjectForm", () => ({ ProjectForm: () => <Probe name="Project form" /> }));
 vi.mock("./pages/Projects", () => ({ Projects: () => <Probe name="Projects page" /> }));
-vi.mock("./pages/ProjectPage", () => ({ ProjectPage: () => <Probe name="Project page" /> }));
+vi.mock("./pages/ProjectBoardPage", () => ({ ProjectBoardPage: () => <Probe name="Board page" /> }));
 
 function renderApp(url: string) {
   return render(
@@ -48,6 +49,34 @@ describe("App routes", () => {
     const main = within(await screen.findByRole("main"));
     expect(await main.findByText("That item doesn't exist.")).toBeInTheDocument();
     expect(main.getByRole("link", { name: "Home" })).toHaveAttribute("href", "/");
+  });
+
+  it("a project's address shows its board inside the project layout, with breadcrumbs in place of the nav", async () => {
+    stubFetch({
+      "GET /api/projects": { body: { projects: [project] } },
+      "GET /api/projects/p1/items": { body: { items: [] } },
+      "GET /api/spend": { body: spendResponse() },
+    });
+    renderApp("/projects/p1");
+    expect(await screen.findByRole("heading", { name: "Board page" })).toBeInTheDocument();
+    expect(screen.getByTestId("params")).toHaveTextContent('"id":"p1"');
+    const crumbs = within(await screen.findByRole("navigation", { name: "Breadcrumb" }));
+    expect(crumbs.getByText("Acme app")).toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: "Main" })).not.toBeInTheDocument();
+  });
+
+  it("leaving the project puts the main nav back", async () => {
+    stubFetch({
+      "GET /api/projects": { body: { projects: [project] } },
+      "GET /api/projects/p1/items": { body: { items: [] } },
+      "GET /api/spend": { body: spendResponse() },
+    });
+    renderApp("/projects/p1");
+    await screen.findByRole("navigation", { name: "Breadcrumb" });
+    await userEvent.click(screen.getByRole("link", { name: "Projects" }));
+    expect(await screen.findByRole("heading", { name: "Projects page" })).toBeInTheDocument();
+    expect(screen.getByRole("navigation", { name: "Main" })).toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: "Breadcrumb" })).not.toBeInTheDocument();
   });
 
   it("the edit URL redirects to project settings", async () => {

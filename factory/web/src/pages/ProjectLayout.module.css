@@ -1,0 +1,138 @@
+/* Values from Board.dc.html. */
+.layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+
+/* The chat opens as a side panel beside the board; on narrow screens it goes below. */
+.withChat {
+  grid-template-columns: minmax(0, 1fr) 380px;
+}
+
+@media (max-width: 899px) {
+  .withChat {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  min-width: 0;
+}
+
+.bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.views {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.view {
+  padding: 8px 14px;
+  border-radius: var(--radius-control);
+  color: var(--text-2);
+  font-size: 14px;
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.view:hover {
+  color: var(--text-1);
+}
+
+.active {
+  background: var(--raised);
+  color: var(--text-1);
+}
+
+.links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.link {
+  padding: 8px 12px;
+  border: 1px solid var(--border-3);
+  border-radius: var(--radius-control);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  text-decoration: none;
+}
+
+.link:hover {
+  color: var(--text-1);
+}
+
+.view:focus-visible,
+.link:focus-visible {
+  outline: 2px solid var(--blue-lt);
+  outline-offset: 2px;
+}
+
+.chat {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-sizing: border-box;
+  padding: 16px;
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius-panel);
+  background: var(--surface-1);
+}
+
+.chatHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.chatTitle {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.loading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-3);
+}
+
+.message {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 14px;
+  color: var(--text-2);
+}
+
+.message p {
+  margin: 0;
+}
+
+.message a {
+  color: var(--text-2);
+}
+
+.error {
+  margin: 0;
+  font-size: 13px;
+  color: var(--red-lt);
+}
