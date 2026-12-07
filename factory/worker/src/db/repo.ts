@@ -1247,11 +1247,11 @@ export async function claimAttachments(
   return { ok, refused };
 }
 
-// Uploads nobody sent, created before `before` (a milliseconds timestamp), oldest first.
-export async function staleUnsentAttachments(db: SqlDb, before: number): Promise<Attachment[]> {
+// The project's uploads nobody sent, created before `before` (a milliseconds timestamp), oldest first.
+export async function staleUnsentAttachments(db: SqlDb, projectId: string, before: number): Promise<Attachment[]> {
   const rows = await db.all<AttachmentRow>(
-    "SELECT * FROM chat_attachments WHERE sent_at IS NULL AND created_at < ? ORDER BY created_at, rowid",
-    [before],
+    "SELECT * FROM chat_attachments WHERE project_id = ? AND sent_at IS NULL AND created_at < ? ORDER BY created_at, rowid",
+    [projectId, before],
   );
   return rows.map(attachmentFromRow);
 }

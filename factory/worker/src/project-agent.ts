@@ -675,11 +675,11 @@ export class ProjectAgent extends DurableObject<Env> {
 
   // Deletes chat uploads nobody sent within a day, paused or not (it spends nothing on the model). Never
   // throws: an upload that couldn't be deleted is found again by the next alarm.
-  private async sweepAttachments(): Promise<void> {
+  private async sweepAttachments(projectId: string): Promise<void> {
     try {
-      await sweepUnsentAttachments(this.env, this.db, this.now());
+      await sweepUnsentAttachments(this.env, this.db, projectId, this.now());
     } catch (err) {
-      console.error("attachments.sweep_failed", { error: errorMessage(err) });
+      console.error("attachments.sweep_failed", { projectId, error: errorMessage(err) });
     }
   }
 
@@ -1489,7 +1489,7 @@ export class ProjectAgent extends DurableObject<Env> {
     // check records is delivered in the same pass.
     await this.checkPrsIfDue(projectId);
     await this.deliverUpdates(projectId);
-    await this.sweepAttachments();
+    await this.sweepAttachments(projectId);
     const retryAt = await this.ctx.storage.get<number>("pumpRetryAt");
     if (retryAt !== undefined && retryAt <= this.now()) {
       // A pump that failed earlier: try it again (it sets the next retry, with backoff, or clears it).

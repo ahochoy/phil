@@ -372,18 +372,21 @@ test("claimAttachments claims unsent files of the project and refuses the rest",
   expect((await claimAttachments(db, project.id, chat.id, [], 4000))).toEqual({ ok: [], refused: [] });
 });
 
-test("staleUnsentAttachments returns only unsent files created before the cutoff", async () => {
+test("staleUnsentAttachments returns only the project's unsent files created before the cutoff", async () => {
   const project = await createProject(db, projectInput({ sourceRef: "acme/stale", repo: "acme/stale" }));
+  const other = await createProject(db, projectInput({ sourceRef: "acme/stale-other", repo: "acme/stale-other" }));
   const chat = await createChat(db, project.id);
   await insertAttachment(db, attachmentInput("stale-old", project.id, 100));
   await insertAttachment(db, attachmentInput("stale-new", project.id, 900));
   await insertAttachment(db, attachmentInput("stale-sent", project.id, 100));
+  await insertAttachment(db, attachmentInput("stale-other", other.id, 100));
   await claimAttachments(db, project.id, chat.id, ["stale-sent"], 150);
 
-  expect((await staleUnsentAttachments(db, 500)).map((a) => a.id)).toEqual(["stale-old"]);
+  expect((await staleUnsentAttachments(db, project.id, 500)).map((a) => a.id)).toEqual(["stale-old"]);
+  expect((await staleUnsentAttachments(db, other.id, 500)).map((a) => a.id)).toEqual(["stale-other"]);
   await deleteAttachment(db, "stale-old");
   expect(await getAttachment(db, "stale-old")).toBeNull();
-  expect(await staleUnsentAttachments(db, 500)).toEqual([]);
+  expect(await staleUnsentAttachments(db, project.id, 500)).toEqual([]);
 });
 
 test("createRun makes a build run unless told it is a revision of a PR", async () => {

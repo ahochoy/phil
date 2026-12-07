@@ -295,12 +295,13 @@ export async function turnWithAttachments(
 }
 
 /**
- * Deletes uploads nobody sent within a day, with their R2 objects. Returns how many were deleted. One that
- * can't be deleted stays (record and object) for the next sweep.
+ * Deletes the project's uploads nobody sent within a day, with their R2 objects (each ProjectAgent sweeps
+ * its own project's). Returns how many were deleted. One that can't be deleted stays (record and object)
+ * for the next sweep.
  */
-export async function sweepUnsentAttachments(env: Env, db: SqlDb, now: number): Promise<number> {
+export async function sweepUnsentAttachments(env: Env, db: SqlDb, projectId: string, now: number): Promise<number> {
   let deleted = 0;
-  for (const a of await staleUnsentAttachments(db, now - UNSENT_MAX_AGE_MS)) {
+  for (const a of await staleUnsentAttachments(db, projectId, now - UNSENT_MAX_AGE_MS)) {
     try {
       // The object first: with the record gone, nothing would find the object again.
       await env.ATTACHMENTS.delete(a.r2Key);

@@ -200,9 +200,6 @@ describe("storeAttachment", () => {
 
 describe("sweepUnsentAttachments", () => {
   test("deletes old unsent uploads and their R2 objects, and keeps sent ones", async () => {
-    // Other tests in this file leave unsent uploads from long ago; the sweep covers every project, so
-    // clear them first and the count below is this test's alone.
-    await sweepUnsentAttachments(env, db, Date.now());
     const now = Date.now();
     const sweepProject = await createProject(db, {
       name: "Sweep",
@@ -227,8 +224,15 @@ describe("sweepUnsentAttachments", () => {
     }
     await claimAttachments(db, sweepProject.id, chat.id, [ids[1]], old);
 
-    expect(await sweepUnsentAttachments(env, db, now)).toBe(1);
+    // Another project's stale upload is its own agent's to sweep: this project's sweep leaves it.
+    const otherId = crypto.randomUUID();
+    await env.ATTACHMENTS.put(`${project.id}/${otherId}`, "data");
+    await insertAttachment(db, { id: otherId, projectId: project.id, name: "other.txt", kind: "text", mime: "text/plain", size: 4, lines: 1, r2Key: `${project.id}/${otherId}`, createdAt: old });
 
+    expect(await sweepUnsentAttachments(env, db, sweepProject.id, now)).toBe(1);
+
+    expect(await getAttachment(db, otherId)).not.toBeNull();
+    expect(await env.ATTACHMENTS.get(`${project.id}/${otherId}`)).not.toBeNull();
     expect(await getAttachment(db, ids[0])).toBeNull();
     expect(await getAttachment(db, ids[1])).not.toBeNull();
     const left = await env.ATTACHMENTS.list({ prefix: `${sweepProject.id}/` });
