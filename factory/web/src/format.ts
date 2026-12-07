@@ -70,4 +70,26 @@ export function formatReset(ms: number, timezone: string): string {
   return `${part("weekday")} ${part("day")} ${part("month")} ${part("hour")}:${part("minute")} (${timezone})`;
 }
 export const formatTime = (ms: number) => new Date(ms).toLocaleString();
+
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+/**
+ * A short time in the past, in the browser's time: "now", "14m ago", "2h ago" (earlier today), "Yday",
+ * the weekday within the last week ("Mon"), then the date ("20 Nov").
+ */
+export function formatRelative(at: number, now: number): string {
+  const minutes = Math.floor((now - at) / 60_000);
+  if (minutes < 1) return "now";
+  if (minutes < 60) return `${minutes}m ago`;
+  const then = new Date(at);
+  const today = new Date(now);
+  today.setHours(0, 0, 0, 0);
+  const dayStart = new Date(at);
+  dayStart.setHours(0, 0, 0, 0);
+  const daysAgo = Math.round((today.getTime() - dayStart.getTime()) / 86_400_000);
+  if (daysAgo <= 0) return `${Math.floor(minutes / 60)}h ago`;
+  if (daysAgo === 1) return "Yday";
+  if (daysAgo < 7) return WEEKDAYS[then.getDay()];
+  return `${then.getDate()} ${MONTHS[then.getMonth()]}`;
+}
 export const formatPath = (path: string | null) => (path ? path.replace("_", " ") : "–");

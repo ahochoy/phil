@@ -83,8 +83,8 @@ describe("ItemView", () => {
 
     // The project chat is the middle pane; the Chat button and its side panel are not offered here.
     const chat = screen.getByRole("complementary", { name: "Project chat" });
-    expect(within(chat).getByText("Chat with Phil")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Chat" })).not.toBeInTheDocument();
+    expect(within(chat).getAllByRole("heading", { name: "# Acme app" })).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: /# Acme app/ })).not.toBeInTheDocument();
     expect(screen.getAllByRole("complementary", { name: "Project chat" })).toHaveLength(1);
   });
 

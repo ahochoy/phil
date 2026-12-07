@@ -25,22 +25,16 @@
   padding-right: 6px;
 }
 
+/* The chat panel scrolls its own messages, so the pane itself only clips. */
 .chat {
   display: flex;
   flex: 0 1 360px;
   flex-direction: column;
-  gap: 12px;
   min-width: 300px;
-  padding: 16px;
+  overflow: hidden;
   border: 1px solid var(--border-2);
   border-radius: var(--radius-panel);
   background: var(--surface-1);
-}
-
-.chatTitle {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 600;
 }
 
 /* The sidebar slides in from 24 px to the right (AgentSidebar.module.css); hide the overflow while it does. */

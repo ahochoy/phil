@@ -6,15 +6,9 @@
   align-items: start;
 }
 
-/* The chat opens as a side panel beside the board; on narrow screens it goes below. */
-.withChat {
-  grid-template-columns: minmax(0, 1fr) 380px;
-}
-
-@media (max-width: 899px) {
-  .withChat {
-    grid-template-columns: minmax(0, 1fr);
-  }
+/* Room below the page so the floating chat button never covers its last row. */
+.roomForChat {
+  padding-bottom: 72px;
 }
 
 .page {
@@ -95,29 +89,6 @@
 .link:focus-visible {
   outline: 2px solid var(--blue-lt);
   outline-offset: 2px;
-}
-
-.chat {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  box-sizing: border-box;
-  padding: 16px;
-  border: 1px solid var(--border-2);
-  border-radius: var(--radius-panel);
-  background: var(--surface-1);
-}
-
-.chatHeader {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.chatTitle {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 600;
 }
 
 .loading {

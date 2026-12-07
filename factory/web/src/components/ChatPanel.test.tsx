@@ -50,7 +50,7 @@ describe("ChatPanel", () => {
     expect(screen.getByTestId("assistant-message")).toHaveTextContent("Sure, which page?");
   });
 
-  it("message bubbles use theme-aware colours", async () => {
+  it("Phil's messages carry his avatar and no bubble; yours are bubbles", async () => {
     const socket = await connect();
     const user = userEvent.setup();
     await user.type(screen.getByLabelText("Message"), "add dark mode");
@@ -58,12 +58,23 @@ describe("ChatPanel", () => {
     receive(socket, { type: "reply", text: "Sure, which page?" });
 
     const userBubble = screen.getByTestId("user-message");
-    const assistantBubble = screen.getByTestId("assistant-message");
-    // The fixed -0 shades are near-white, so light text on them vanishes in dark mode.
-    expect(userBubble.getAttribute("style")).not.toMatch(/-0\)/);
-    expect(assistantBubble.getAttribute("style")).not.toMatch(/-0\)/);
-    expect(userBubble.getAttribute("style")).toContain("--mantine-color-blue-light");
-    expect(assistantBubble.getAttribute("style")).toContain("--mantine-color-gray-light");
+    const assistantMessage = screen.getByTestId("assistant-message");
+    expect(userBubble).toHaveAttribute("data-bubble");
+    expect(userBubble.querySelector("img")).toBeNull();
+    expect(assistantMessage).not.toHaveAttribute("data-bubble");
+    expect(assistantMessage.querySelector("img")).not.toBeNull();
+  });
+
+  it("shows the thinking wave while Phil works on a reply", async () => {
+    const socket = await connect();
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText("Message"), "add dark mode");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    expect(screen.getByTestId("chat-thinking")).toHaveTextContent("Thinking");
+    receive(socket, { type: "status", text: "Reading the backlog…" });
+    expect(screen.getByTestId("chat-thinking")).toHaveTextContent("Reading the backlog…");
+    receive(socket, { type: "reply", text: "Here it is." });
+    expect(screen.queryByTestId("chat-thinking")).not.toBeInTheDocument();
   });
 
   it("drops a half-streamed reply when an error arrives, and shows the error", async () => {

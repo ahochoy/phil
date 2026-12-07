@@ -30,8 +30,7 @@ export function ItemView() {
         />
       </div>
       <aside aria-label="Project chat" className={styles.chat}>
-        <h2 className={styles.chatTitle}># {project.name}</h2>
-        <ChatPanel projectId={project.id} />
+        <ChatPanel projectId={project.id} title={`# ${project.name}`} />
       </aside>
       <div className={styles.sidebar}>
         <AgentSidebar key={itemId} itemId={itemId} repo={project.repo} onChanged={reload} onClose={() => navigate(projectPath)} />

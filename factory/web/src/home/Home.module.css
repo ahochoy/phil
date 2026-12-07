@@ -1,0 +1,128 @@
+/* Values from Bauhaus.dc.html: chat on the left, active project cards on the right; stacked below 1000 px. */
+.home {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 24px;
+  align-items: start;
+}
+
+/* The chat stays in view beside the cards and scrolls its own messages. */
+.chat {
+  position: sticky;
+  top: 24px;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  height: calc(100vh - 132px);
+  height: calc(100dvh - 132px);
+  min-height: 480px;
+  overflow: hidden;
+  border: 1px solid var(--border-2);
+  border-radius: 18px;
+  background: var(--surface-1);
+}
+
+.projects {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+@media (max-width: 999px) {
+  .home {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .chat {
+    position: static;
+    height: 70vh;
+    height: 70dvh;
+    min-height: 420px;
+  }
+}
+
+.projectsHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.heading {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.headLinks {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.all,
+.add {
+  white-space: nowrap;
+}
+
+.all {
+  font-size: 13px;
+  color: var(--text-2);
+}
+
+.all:hover {
+  color: var(--text-1);
+}
+
+.add {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-3);
+  border-radius: var(--radius-control);
+  font-size: 13px;
+  color: var(--text-1);
+  text-decoration: none;
+}
+
+.add:hover {
+  background: var(--raised);
+}
+
+.all:focus-visible,
+.add:focus-visible {
+  outline: 2px solid var(--blue-lt);
+  outline-offset: 2px;
+}
+
+.empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  font-size: 14px;
+  color: var(--text-2);
+}
+
+.empty p {
+  margin: 0;
+}
+
+.loading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  padding: 16px;
+  font-size: 13px;
+  color: var(--text-3);
+}
+
+.error {
+  margin: 0;
+  font-size: 13px;
+  color: var(--red-lt);
+}

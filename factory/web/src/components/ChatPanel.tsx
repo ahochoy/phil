@@ -1,6 +1,11 @@
-import { Alert, Badge, Button, Card, Group, Paper, ScrollArea, Stack, Text, Textarea, Title } from "@mantine/core";
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { Textarea } from "@mantine/core";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { api, chatSocketUrl } from "../api";
+import avatar from "../assets/phil-avatar.png";
+import { Button } from "../ui/Button";
+import { Chip } from "../ui/Chip";
+import { DotWave } from "../ui/DotWave";
+import styles from "./ChatPanel.module.css";
 import { TicketLink } from "./TicketLink";
 
 type Message = { role: "user" | "assistant"; text: string };
@@ -23,12 +28,13 @@ type ChangeRow = {
   error: string | null;
 };
 type ChangesCard = { mode: "pending" | "done"; rows: ChangeRow[] };
-const changeBadgeColours: Record<ChangeRow["status"], string> = {
-  pending: "yellow",
-  applying: "blue",
-  applied: "green",
-  failed: "red",
-  cancelled: "gray",
+// The chip's word carries the status; the tone only supports it.
+const changeChipTone: Record<ChangeRow["status"], "needs" | "review" | "outline" | "neutral"> = {
+  pending: "review",
+  applying: "outline",
+  applied: "outline",
+  failed: "needs",
+  cancelled: "neutral",
 };
 
 // A done card with nothing on it has nothing to show.
@@ -40,12 +46,6 @@ type Status = "connecting" | "open" | "reconnecting";
 
 const BACKOFF_START_MS = 1000;
 const BACKOFF_MAX_MS = 30_000;
-// Mantine's light variant flips with the colour scheme, so the text stays readable on its bubble in
-// both light and dark mode. A fixed shade like blue.0 stays near-white and loses light text in dark mode.
-const bubbleColours = {
-  user: { bg: "var(--mantine-color-blue-light)", c: "var(--mantine-color-blue-light-color)" },
-  assistant: { bg: "var(--mantine-color-gray-light)", c: "var(--mantine-color-gray-light-color)" },
-};
 const storageKey = (projectId: string) => `phil.chat.${projectId}`;
 
 function readStored(projectId: string): string | null {
@@ -64,8 +64,13 @@ function writeStored(projectId: string, chatId: string | null) {
   }
 }
 
-/** The project's triage chat: streams Phil's reply, shows the confirm card, then the filed ticket's link. */
-export function ChatPanel({ projectId }: { projectId: string }) {
+/**
+ * The project's triage chat: streams Phil's reply, shows the confirm card, then the filed ticket's link.
+ * It fills its container: a header row, the messages (which scroll) and the composer. `title` heads the
+ * header row (a string becomes the `# project` heading; Home passes its channel tabs); `actions` sit at its
+ * end, after New chat.
+ */
+export function ChatPanel({ projectId, title, actions }: { projectId: string; title?: ReactNode; actions?: ReactNode }) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [streaming, setStreaming] = useState("");
   const [card, setCard] = useState<ConfirmCard | null>(null);
@@ -81,6 +86,7 @@ export function ChatPanel({ projectId }: { projectId: string }) {
   const [generation, setGeneration] = useState(0);
   const socketRef = useRef<WebSocket | null>(null);
   const chatIdRef = useRef<string | null>(null);
+  const logRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     let disposed = false;
@@ -215,7 +221,15 @@ export function ChatPanel({ projectId }: { projectId: string }) {
     socketRef.current?.send(JSON.stringify({ ...message, chatId: chatIdRef.current }));
   }, []);
 
+  // The newest line stays in view as the chat grows.
+  useEffect(() => {
+    const log = logRef.current;
+    if (log) log.scrollTop = log.scrollHeight;
+  }, [messages, streaming, toolStatus, busy, card, changes, filed, error]);
+
   const open = status === "open";
+  // The wave shows while Phil works: a tool's status line, or a sent message with no reply streaming yet.
+  const thinking = toolStatus !== "" || (busy && streaming === "");
 
   function submit(event: FormEvent) {
     event.preventDefault();
@@ -256,148 +270,140 @@ export function ChatPanel({ projectId }: { projectId: string }) {
   }
 
   return (
-    <Paper withBorder p="md">
-      <Stack>
-        <Group justify="space-between">
-          <Title order={3}>Chat with Phil</Title>
-          <Group gap="xs">
-            {status !== "open" && <Badge color="yellow">{status === "connecting" ? "Connecting…" : "Reconnecting…"}</Badge>}
-            <Button size="xs" variant="default" onClick={newChat}>
-              New chat
-            </Button>
-          </Group>
-        </Group>
-        <ScrollArea.Autosize mah={420}>
-          <Stack gap="xs">
-            {messages.map((m, i) => (
-              <Paper key={i} p="xs" {...bubbleColours[m.role === "user" ? "user" : "assistant"]} data-testid={`${m.role}-message`}>
-                <Text size="sm" style={{ whiteSpace: "pre-wrap" }}>
-                  {m.text}
-                </Text>
-              </Paper>
-            ))}
-            {streaming && (
-              <Paper p="xs" {...bubbleColours.assistant} data-testid="assistant-message">
-                <Text size="sm" style={{ whiteSpace: "pre-wrap" }}>
-                  {streaming}
-                </Text>
-              </Paper>
-            )}
-          </Stack>
-        </ScrollArea.Autosize>
-        {toolStatus && (
-          <Text size="sm" c="dimmed" data-testid="chat-status">
-            {toolStatus}
-          </Text>
+    <div className={styles.panel}>
+      <div className={styles.head}>
+        {typeof title === "string" ? <h2 className={styles.title}>{title}</h2> : title}
+        <span className={styles.headEnd}>
+          {status !== "open" && <Chip tone="outline">{status === "connecting" ? "Connecting…" : "Reconnecting…"}</Chip>}
+          <Button variant="ghost" onClick={newChat}>
+            New chat
+          </Button>
+          {actions}
+        </span>
+      </div>
+      <div ref={logRef} className={styles.log}>
+        {messages.map((m, i) => (m.role === "user" ? <Mine key={i} text={m.text} /> : <Phil key={i} text={m.text} />))}
+        {streaming && <Phil text={streaming} />}
+        {thinking && (
+          <div className={styles.thinking} data-testid="chat-thinking">
+            <DotWave variant="thinking" />
+            {toolStatus ? <span data-testid="chat-status">{toolStatus}</span> : <span>Thinking…</span>}
+          </div>
         )}
         {changes && (
-          <Card withBorder data-testid="changes-card">
-            <Stack gap="xs">
-              <Text fw={600}>{changes.mode === "pending" ? "Proposed changes" : "Changes"}</Text>
+          <div className={styles.card} data-testid="changes-card">
+            <p className={styles.cardTitle}>{changes.mode === "pending" ? "Proposed changes" : "Changes"}</p>
+            <ul className={styles.rows}>
               {changes.rows.map((row) => (
-                <Stack key={row.id} gap={2}>
-                  <Group gap="xs">
+                <li key={row.id} className={styles.changeRow}>
+                  <span className={styles.line}>
                     {/* A row without a url (an old one) shows the key as plain text. */}
                     <TicketLink url={row.url ?? ""} label={row.externalKey} />
-                    <Text fw={600}>{row.title}</Text>
-                    <Badge color={changeBadgeColours[row.status]}>{row.status}</Badge>
-                  </Group>
-                  <Group gap="xs">
-                    <Text size="sm">{row.field}</Text>
-                    <Text size="sm" c="dimmed">{`${row.from ?? "none"} → ${row.to}`}</Text>
-                  </Group>
-                  {row.status === "failed" && row.error && (
-                    <Text size="sm" c="red">
-                      {row.error}
-                    </Text>
-                  )}
-                </Stack>
+                    <span className={styles.strong}>{row.title}</span>
+                    <Chip tone={changeChipTone[row.status]}>{row.status}</Chip>
+                  </span>
+                  <span className={styles.line}>
+                    <span>{row.field}</span>
+                    <span className={styles.dim}>{`${row.from ?? "none"} → ${row.to}`}</span>
+                  </span>
+                  {row.status === "failed" && row.error && <span className={styles.rowError}>{row.error}</span>}
+                </li>
               ))}
-              {changes.mode === "pending" && (
-                <Group>
-                  <Button disabled={changesTapped || !open || busy} onClick={() => decide("apply")}>
-                    Apply
-                  </Button>
-                  <Button variant="default" disabled={changesTapped || !open || busy} onClick={() => decide("cancel")}>
-                    Cancel
-                  </Button>
-                </Group>
-              )}
-            </Stack>
-          </Card>
+            </ul>
+            {changes.mode === "pending" && (
+              <div className={styles.actions}>
+                <Button variant="primary" disabled={changesTapped || !open || busy} onClick={() => decide("apply")}>
+                  Apply
+                </Button>
+                <Button variant="outline" disabled={changesTapped || !open || busy} onClick={() => decide("cancel")}>
+                  Cancel
+                </Button>
+              </div>
+            )}
+          </div>
         )}
         {card && (
-          <Card withBorder data-testid="confirm-card">
-            <Stack gap="xs">
-              {card.match ? (
-                <>
-                  <Text fw={600}>Phil found a matching ticket</Text>
-                  <Group gap="xs">
-                    <TicketLink url={card.match.url} label={card.match.externalKey} />
-                    <Text fw={600}>{card.match.title}</Text>
-                  </Group>
-                  <Text size="sm" c="dimmed">
-                    by {card.match.author}
-                  </Text>
-                  <Text size="sm" style={{ whiteSpace: "pre-wrap" }}>
-                    {card.match.preview}
-                  </Text>
-                </>
-              ) : (
-                <Text fw={600}>No matching ticket found</Text>
-              )}
-              <Text size="sm" c="dimmed">
-                Agreed goal: {card.draft.title}
-              </Text>
-              <Group>
-                {card.match && (
-                  <Button disabled={tapped || !open} onClick={() => choose("use")}>
-                    Use this ticket
-                  </Button>
-                )}
-                <Button variant={card.match ? "default" : "filled"} disabled={tapped || !open} onClick={() => choose("file_new")}>
-                  File a new one
+          <div className={styles.card} data-testid="confirm-card">
+            {card.match ? (
+              <>
+                <p className={styles.cardTitle}>Phil found a matching ticket</p>
+                <span className={styles.line}>
+                  <TicketLink url={card.match.url} label={card.match.externalKey} />
+                  <span className={styles.strong}>{card.match.title}</span>
+                </span>
+                <span className={styles.dim}>by {card.match.author}</span>
+                <p className={styles.preview}>{card.match.preview}</p>
+              </>
+            ) : (
+              <p className={styles.cardTitle}>No matching ticket found</p>
+            )}
+            <span className={styles.dim}>Agreed goal: {card.draft.title}</span>
+            <div className={styles.actions}>
+              {card.match && (
+                <Button variant="primary" disabled={tapped || !open} onClick={() => choose("use")}>
+                  Use this ticket
                 </Button>
-              </Group>
-            </Stack>
-          </Card>
+              )}
+              <Button variant={card.match ? "outline" : "primary"} disabled={tapped || !open} onClick={() => choose("file_new")}>
+                File a new one
+              </Button>
+            </div>
+          </div>
         )}
         {filed && (
-          <Alert color="green" title="Queued">
-            <Text>
+          <div className={styles.filed}>
+            <p className={styles.cardTitle}>Queued</p>
+            <p className={styles.filedText}>
               Ticket <TicketLink url={filed.url} label={filed.externalKey} /> is with Phil.
-            </Text>
-          </Alert>
+            </p>
+          </div>
         )}
         {error && (
-          <Alert color="red" role="alert">
+          <p className={styles.error} role="alert">
             {error}
-          </Alert>
+          </p>
         )}
-        <form onSubmit={submit}>
-          <Stack gap="xs">
-            <Textarea
-              label="Message"
-              rows={2}
-              resize="vertical"
-              value={text}
-              disabled={!open}
-              onChange={(e) => setText(e.currentTarget.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  e.currentTarget.form?.requestSubmit();
-                }
-              }}
-            />
-            <Group justify="flex-end">
-              <Button type="submit" disabled={!open || busy || !text.trim()}>
-                Send
-              </Button>
-            </Group>
-          </Stack>
-        </form>
-      </Stack>
-    </Paper>
+      </div>
+      <form className={styles.composer} onSubmit={submit}>
+        <Textarea
+          unstyled
+          aria-label="Message"
+          placeholder="Ask Phil, or tell him what to start"
+          rows={1}
+          classNames={{ root: styles.inputRoot, input: styles.input }}
+          value={text}
+          disabled={!open}
+          onChange={(e) => setText(e.currentTarget.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              e.currentTarget.form?.requestSubmit();
+            }
+          }}
+        />
+        <Button type="submit" variant="primary" className={styles.send} disabled={!open || busy || !text.trim()}>
+          Send
+        </Button>
+      </form>
+    </div>
+  );
+}
+
+/** Phil's line: his avatar and the text, no bubble. */
+function Phil({ text }: { text: string }) {
+  return (
+    <div className={styles.phil} data-testid="assistant-message" data-motion="">
+      <img src={avatar} alt="" className={styles.avatar} />
+      <div className={styles.philText}>{text}</div>
+    </div>
+  );
+}
+
+/** The user's line: a bubble on the right. */
+function Mine({ text }: { text: string }) {
+  return (
+    <div className={styles.mine} data-testid="user-message" data-bubble="" data-motion="">
+      {text}
+    </div>
   );
 }

@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link, NavLink, Outlet, useMatch, useOutletContext, useParams } from "react-router";
 import { api, type Project, type QueueItem } from "../api";
-import { projectTone } from "../board/model";
-import { ChatPanel } from "../components/ChatPanel";
+import { boardColumn, projectTone } from "../board/model";
+import { FloatingChat } from "../components/FloatingChat";
 import { safeHref } from "../format";
 import { useHeaderCrumbs } from "../shell/headerCrumbs";
 import { usePolling } from "../usePolling";
-import { Button } from "../ui/Button";
 import { Chip } from "../ui/Chip";
 import { DotWave } from "../ui/DotWave";
 import styles from "./ProjectLayout.module.css";
@@ -54,10 +53,10 @@ const VIEWS = [
 ];
 
 /**
- * A project's frame: breadcrumbs in the header, the sub-nav, links to the repo and the ticket source, and a
- * Chat button that opens the project chat beside the page. The page itself renders in the outlet.
- * An open item has the chat as one of its panes, so there the button and side panel are left out, and the
- * layout fills the window so each pane can scroll on its own.
+ * A project's frame: breadcrumbs in the header, the sub-nav, links to the repo and the ticket source, and the
+ * floating chat button that opens the project chat as a panel. The page itself renders in the outlet.
+ * An open item has the chat as one of its panes, so there the floating chat is left out, and the layout
+ * fills the window so each pane can scroll on its own.
  */
 export function ProjectLayout() {
   const { id = "" } = useParams();
@@ -68,6 +67,10 @@ export function ProjectLayout() {
   const [items, setItems] = useState<QueueItem[] | null>(null);
   const [itemsError, setItemsError] = useState<string | null>(null);
   const [chatOpen, setChatOpen] = useState(false);
+  // The item view shows the chat as a pane, so the floating one closes rather than reopen on the way back.
+  useEffect(() => {
+    if (itemView) setChatOpen(false);
+  }, [itemView]);
 
   useEffect(() => {
     let live = true;
@@ -128,8 +131,7 @@ export function ProjectLayout() {
   const source = sourceLink(project, items ?? []);
   const context: ProjectContext | null = items ? { project, items, reload: () => void loadItems(), openChat: () => setChatOpen(true) } : null;
 
-  const showChat = chatOpen && !itemView;
-  const layoutClass = itemView ? `${styles.layout} ${styles.fill}` : showChat ? `${styles.layout} ${styles.withChat}` : styles.layout;
+  const layoutClass = itemView ? `${styles.layout} ${styles.fill}` : `${styles.layout} ${styles.roomForChat}`;
 
   return (
     // data-fill-window tells the app shell to stop at the window's height (AppShell.module.css).
@@ -160,26 +162,18 @@ export function ProjectLayout() {
                 {source.label}
               </a>
             )}
-            {!itemView && (
-              <Button variant="outline" aria-expanded={chatOpen} onClick={() => setChatOpen((open) => !open)}>
-                Chat
-              </Button>
-            )}
           </div>
         </div>
         {itemsError && <p className={styles.error}>{items ? `Couldn't refresh the items: ${itemsError}` : itemsError}</p>}
         {context ? <Outlet context={context} /> : !itemsError && <Loading text="Loading the board" />}
       </div>
-      {showChat && (
-        <aside aria-label="Project chat" className={styles.chat}>
-          <div className={styles.chatHeader}>
-            <h2 className={styles.chatTitle}># {project.name}</h2>
-            <Button variant="ghost" aria-label="Close chat" onClick={() => setChatOpen(false)}>
-              ×
-            </Button>
-          </div>
-          <ChatPanel projectId={project.id} />
-        </aside>
+      {!itemView && (
+        <FloatingChat
+          project={project}
+          waiting={(items ?? []).filter((item) => boardColumn(item) === "needs").length}
+          open={chatOpen}
+          onOpenChange={setChatOpen}
+        />
       )}
     </div>
   );

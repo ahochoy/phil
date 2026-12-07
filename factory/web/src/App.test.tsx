@@ -23,6 +23,7 @@ vi.mock("./pages/ProjectForm", () => ({ ProjectForm: () => <Probe name="Project 
 vi.mock("./pages/Projects", () => ({ Projects: () => <Probe name="Projects page" /> }));
 vi.mock("./pages/ProjectBoardPage", () => ({ ProjectBoardPage: () => <Probe name="Board page" /> }));
 vi.mock("./pages/ItemView", () => ({ ItemView: () => <Probe name="Item view" /> }));
+vi.mock("./home/Home", () => ({ Home: () => <Probe name="Home page" /> }));
 
 function renderApp(url: string) {
   return render(
@@ -83,6 +84,14 @@ describe("App routes", () => {
     expect(await screen.findByRole("heading", { name: "Projects page" })).toBeInTheDocument();
     expect(screen.getByRole("navigation", { name: "Main" })).toBeInTheDocument();
     expect(screen.queryByRole("navigation", { name: "Breadcrumb" })).not.toBeInTheDocument();
+  });
+
+  it("the root address is Home; the projects list keeps its own address", async () => {
+    stubFetch({ "GET /api/spend": { body: spendResponse() } });
+    renderApp("/");
+    expect(await screen.findByRole("heading", { name: "Home page" })).toBeInTheDocument();
+    const nav = within(screen.getByRole("navigation", { name: "Main" }));
+    expect(nav.getByRole("link", { name: "Home" })).toHaveAttribute("aria-current", "page");
   });
 
   it("the edit URL redirects to project settings", async () => {

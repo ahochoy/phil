@@ -1,5 +1,6 @@
 import { Navigate, Route, Routes, useParams } from "react-router";
 import { HistoryPage } from "./history/HistoryPage";
+import { Home } from "./home/Home";
 import { BudgetSettings } from "./pages/BudgetSettings";
 import { ItemRedirect } from "./pages/ItemRedirect";
 import { ItemView } from "./pages/ItemView";
@@ -26,7 +27,7 @@ export function App() {
   return (
     <AppShell>
       <Routes>
-        <Route path="/" element={<Projects />} />
+        <Route path="/" element={<Home />} />
         <Route path="/projects" element={<Projects />} />
         <Route path="/projects/new" element={<ProjectForm />} />
         <Route path="/projects/:id" element={<ProjectLayout />}>
