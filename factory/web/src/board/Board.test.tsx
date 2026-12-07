@@ -92,7 +92,7 @@ describe("Board", () => {
     expect(column("In review").getByRole("link", { name: "PR #48" })).toHaveAttribute("href", "https://github.com/acme/app/pull/48");
     expect(column("Done").getByText("Merged one")).toBeInTheDocument();
     expect(column("Done").getByText("#46")).toBeInTheDocument();
-    expect(column("Done").getByRole("link", { name: "See all in History" })).toHaveAttribute("href", "/history?project=p1");
+    expect(column("Done").getByRole("link", { name: "See all in History" })).toHaveAttribute("href", "/projects/p1/history");
     expect(screen.queryByText("Stopped one")).not.toBeInTheDocument();
   });
 

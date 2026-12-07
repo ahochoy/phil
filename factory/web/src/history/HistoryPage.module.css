@@ -1,0 +1,77 @@
+.list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius-card);
+  background: var(--surface-1);
+}
+
+.row {
+  display: grid;
+  grid-template-columns: 12px 80px minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 14px;
+  align-items: center;
+  padding: 12px 16px;
+  border-top: 1px solid var(--border-1);
+  font-size: 13px;
+}
+
+.row:first-child {
+  border-top: none;
+}
+
+/* Narrow screens: the outcome and date go under the title. */
+@media (max-width: 899px) {
+  .row {
+    grid-template-columns: 12px 80px minmax(0, 1fr);
+  }
+
+  .outcome,
+  .when {
+    grid-column: 3;
+  }
+}
+
+.mark {
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.key {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-4);
+}
+
+.title {
+  color: var(--text-1);
+  text-decoration: none;
+}
+
+.title:hover {
+  text-decoration: underline;
+}
+
+.title:focus-visible {
+  outline: 2px solid var(--blue-lt);
+  outline-offset: 2px;
+}
+
+.outcome {
+  color: var(--text-3);
+}
+
+.when {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-4);
+}
+
+.empty {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-3);
+}

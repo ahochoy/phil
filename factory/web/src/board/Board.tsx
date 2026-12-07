@@ -74,7 +74,7 @@ export function Board({ items, project, selectedItemId, onOpenItem, onChanged, o
         {placed.done.map((item) => (
           <DoneRow key={item.id} item={item} {...card} />
         ))}
-        <Link className={styles.history} to={`/history?project=${encodeURIComponent(project.id)}`}>
+        <Link className={styles.history} to={`/projects/${encodeURIComponent(project.id)}/history`}>
           See all in History
         </Link>
       </>

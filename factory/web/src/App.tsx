@@ -1,4 +1,5 @@
 import { Navigate, Route, Routes, useParams } from "react-router";
+import { HistoryPage } from "./history/HistoryPage";
 import { BudgetSettings } from "./pages/BudgetSettings";
 import { ItemDetail } from "./pages/ItemDetail";
 import { ItemRedirect } from "./pages/ItemRedirect";
@@ -15,6 +16,11 @@ function EditRedirect() {
   return <Navigate to={`/projects/${id}/settings`} replace />;
 }
 
+function ProjectHistory() {
+  const { id = "" } = useParams();
+  return <HistoryPage projectId={id} />;
+}
+
 // Where a screen isn't rebuilt yet, its route renders the page that covers it today.
 export function App() {
   return (
@@ -25,8 +31,8 @@ export function App() {
         <Route path="/projects/new" element={<ProjectForm />} />
         <Route path="/projects/:id" element={<ProjectLayout />}>
           <Route index element={<ProjectBoardPage />} />
-          {/* History and Docs and links aren't rebuilt yet; as before, they show the project's items. */}
-          <Route path="history" element={<ProjectBoardPage />} />
+          <Route path="history" element={<ProjectHistory />} />
+          {/* Docs and links isn't rebuilt yet; as before, it shows the project's items. */}
           <Route path="links" element={<ProjectBoardPage />} />
         </Route>
         <Route path="/projects/:projectId/items/:id" element={<ItemDetail />} />
