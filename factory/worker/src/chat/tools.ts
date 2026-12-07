@@ -23,7 +23,7 @@ import {
   type TicketFilters,
   UnsupportedError,
 } from "../tickets/types";
-import { readAttachmentText } from "./attachments";
+import { quotedName, readAttachmentText } from "./attachments";
 import { applyRows, type ChangeRow, closedRefusal, type PickUp, proposeChanges, type RerunChanges, type Revise, type ReviseChanges } from "./changes";
 
 /** Tickets a search or list returned in this chat: the change tools may target them. */
@@ -394,7 +394,8 @@ async function chatAttachmentLines(ctx: ToolContext, id: string): Promise<{ a: A
 
 function readLines(a: Attachment, lines: string[], fromLine = 1, toLine?: number): string {
   const total = lines.length;
-  if (fromLine > total) return `Error: ${a.name} has ${count(total)} lines; fromLine ${fromLine} is past the end.`;
+  // The name is the uploader's, so it is quoted as in the attachment's line: it can't end the quote or open a tag.
+  if (fromLine > total) return `Error: "${quotedName(a.name)}" has ${count(total)} lines; fromLine ${fromLine} is past the end.`;
   const to = Math.min(toLine ?? total, total);
   if (to < fromLine) return `Error: toLine ${to} is before fromLine ${fromLine}.`;
   const out: string[] = [];

@@ -680,7 +680,10 @@ describe("attachment tools", () => {
     expect(await run("read_attachment", { id: log.id, fromLine: 3, toLine: 4 })).toBe(
       `3: step 3: ${"ok ".repeat(10)}\n4: step 4: ${"ok ".repeat(10)}\n[lines 3–4 of 500; continue with fromLine 5]`,
     );
-    expect(await run("read_attachment", { id: log.id, fromLine: 501 })).toBe("Error: build.log has 500 lines; fromLine 501 is past the end.");
+    expect(await run("read_attachment", { id: log.id, fromLine: 501 })).toBe('Error: "build.log" has 500 lines; fromLine 501 is past the end.');
+    // The name is the uploader's: in the error it can't end the quote or open a tag.
+    const odd = await seedAttachment(db, project.id, ctx.chatId, 'a"<b>.log', "one\n");
+    expect(await run("read_attachment", { id: odd.id, fromLine: 2 })).toBe("Error: \"a'‹b›.log\" has 1 lines; fromLine 2 is past the end.");
   });
 
   test("the tools read only this chat's files", async () => {
