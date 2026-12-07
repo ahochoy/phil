@@ -77,6 +77,13 @@
   }
 }
 
+/* The spinner stands still; its "Uploading" label still says what is happening. */
+@media (prefers-reduced-motion: reduce) {
+  .spinner {
+    animation: none;
+  }
+}
+
 .thumbLink {
   display: inline-block;
   line-height: 0;
