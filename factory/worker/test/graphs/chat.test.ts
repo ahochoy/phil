@@ -1184,6 +1184,20 @@ describe("what the model sees of attachments", { timeout: 30_000 }, () => {
     expect(out.reply).toBeUndefined();
   });
 
+  test("an image the model finds too big gets its own reply, without telling the user to change model", async () => {
+    for (const fail of [
+      "400 Bad Request: messages.0.content.1.image.source.base64: image exceeds 5 MB maximum: 5308416 bytes > 5242880 bytes",
+      "ValidationException: image dimensions exceed max allowed size: 8000 pixels",
+    ]) {
+      const t = setup({ converse: [{ fail }] });
+      const chat = await createChat(db, project.id);
+      const shot = await seedAttachment(db, project.id, chat.id, "shot.png", PNG);
+
+      const { out } = await t.turn(chat.id, { text: "What's wrong here?", attachments: [shot] });
+      expect(out.error).toBe("That image is too big for this chat's model. Send a smaller one, or describe the image.");
+    }
+  });
+
   test("after a refused image the chat carries on: later turns don't send it again, and say it couldn't be read", async () => {
     const t = setup({ converse: [{ fail: "400 Bad Request: this model does not support image input" }, { text: "It's a checkout page." }, OPEN] });
     const chat = await createChat(db, project.id);

@@ -255,6 +255,11 @@ export const IMAGE_TURNS = 3;
 export const IMAGE_CHARS = 3200;
 
 const IMAGE_REFUSAL_TEXT = "This chat's model can't read images. Choose one that can in the project's settings, or describe the image.";
+const IMAGE_TOO_BIG_TEXT = "That image is too big for this chat's model. Send a smaller one, or describe the image.";
+
+// A provider error that says the model takes no image input at all, as opposed to one about a single
+// image (its size or dimensions).
+const IMAGE_CAPABILITY_ERROR = /\b(not|n't)\s+(support|supported|enabled|allowed)\b|unsupported|vision|multimodal|modalit/i;
 
 const earlierImageLine = (a: AttachmentRef) =>
   `[Image "${quotedName(a.name)}" was shown earlier and is no longer attached; ask the user to attach it again if you need it.]`;
@@ -461,10 +466,11 @@ function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { on
         await logFailure("converse", err);
         if (tools.turnChanges.length) out.changes = await changesCard(db, chatId, tools.turnChanges);
         // No capability table: a provider that refuses the images says so in its error, and only a
-        // prompt that held images can be refused for them.
+        // prompt that held images can be refused for them. Only an error that says the model reads no
+        // images sends the user to the settings; any other is about the image itself (its size).
         if (err instanceof FactoryBudgetUnavailableError) out.error = BUDGET_UNAVAILABLE_TEXT;
         else if (hasImages(prompt) && /image/i.test(errorMessage(err))) {
-          out.error = IMAGE_REFUSAL_TEXT;
+          out.error = IMAGE_CAPABILITY_ERROR.test(errorMessage(err)) ? IMAGE_REFUSAL_TEXT : IMAGE_TOO_BIG_TEXT;
           // The refused images are never sent again, so the next turn can go on without them.
           return { goal: null, failed: true, surfaced: tools.surfaced, prsSeen: prsSeen(), imagesRefused: refusedImages(state.messages, refused) };
         } else out.error = "I couldn't reply just now. Send that again and I'll pick it up.";

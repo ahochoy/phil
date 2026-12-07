@@ -14,7 +14,10 @@ import type { Env } from "../env";
 import { describeError } from "../model/client";
 
 export const TEXT_MAX_BYTES = 2 * 1024 * 1024;
-export const IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+// 3.75 MB, which is 5 MB once base64-encoded: the most one image may be on Bedrock, the strictest provider.
+export const IMAGE_MAX_BYTES = 3_932_160;
+// The widest or tallest image, in pixels, that providers accept.
+export const IMAGE_MAX_PIXELS = 8000;
 export const MAX_ATTACHMENTS = 5;
 // A text attachment up to this many characters goes into the prompt whole; a longer one is read in parts.
 export const INLINE_TEXT_CHARS = 4000;
@@ -40,6 +43,59 @@ function sniffImage(bytes: Uint8Array): ImageMime | null {
   if (startsWith(bytes, [0xff, 0xd8, 0xff])) return "image/jpeg";
   if (startsWith(bytes, ascii("GIF87a")) || startsWith(bytes, ascii("GIF89a"))) return "image/gif";
   if (startsWith(bytes, ascii("RIFF")) && startsWith(bytes, ascii("WEBP"), 8)) return "image/webp";
+  return null;
+}
+
+const be16 = (b: Uint8Array, at: number) => (b[at] << 8) | b[at + 1];
+const le16 = (b: Uint8Array, at: number) => b[at] | (b[at + 1] << 8);
+const le24 = (b: Uint8Array, at: number) => b[at] | (b[at + 1] << 8) | (b[at + 2] << 16);
+const be32 = (b: Uint8Array, at: number) => ((b[at] << 24) | (b[at + 1] << 16) | (b[at + 2] << 8) | b[at + 3]) >>> 0;
+
+// A JPEG's size is in its frame header (SOF0 to SOF15, except DHT, JPG and DAC), found by walking the
+// segments that come before it.
+function jpegDimensions(b: Uint8Array): { width: number; height: number } | null {
+  let at = 2;
+  while (at + 9 <= b.length) {
+    if (b[at] !== 0xff) return null;
+    const marker = b[at + 1];
+    // Fill bytes before a marker.
+    if (marker === 0xff) {
+      at++;
+      continue;
+    }
+    // Markers without a length.
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+      at += 2;
+      continue;
+    }
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      return { height: be16(b, at + 5), width: be16(b, at + 7) };
+    }
+    at += 2 + be16(b, at + 2);
+  }
+  return null;
+}
+
+/**
+ * An image's width and height in pixels, read from its header (PNG, JPEG, GIF or WebP), or null when the
+ * header is cut short or not one of those.
+ */
+export function imageDimensions(b: Uint8Array): { width: number; height: number } | null {
+  const mime = sniffImage(b);
+  if (mime === "image/png") {
+    if (b.length < 24 || !startsWith(b, ascii("IHDR"), 12)) return null;
+    return { width: be32(b, 16), height: be32(b, 20) };
+  }
+  if (mime === "image/gif") return b.length < 10 ? null : { width: le16(b, 6), height: le16(b, 8) };
+  if (mime === "image/jpeg") return jpegDimensions(b);
+  if (mime === "image/webp") {
+    if (startsWith(b, ascii("VP8X"), 12) && b.length >= 30) return { width: le24(b, 24) + 1, height: le24(b, 27) + 1 };
+    if (startsWith(b, ascii("VP8 "), 12) && b.length >= 30) return { width: le16(b, 26) & 0x3fff, height: le16(b, 28) & 0x3fff };
+    if (startsWith(b, ascii("VP8L"), 12) && b.length >= 25) {
+      const bits = (b[21] | (b[22] << 8) | (b[23] << 16) | (b[24] << 24)) >>> 0;
+      return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 };
+    }
+  }
   return null;
 }
 
@@ -132,6 +188,14 @@ export async function storeAttachment(
   const limit = sniffed.kind === "image" ? IMAGE_MAX_BYTES : TEXT_MAX_BYTES;
   if (bytes.length > limit) {
     return { status: 413, error: `${name} is ${megabytes(bytes.length)}; ${sniffed.kind === "image" ? "images" : "text files"} can be up to ${limitLabel(limit)}.` };
+  }
+  // An image whose header can't be read isn't refused here; the model's provider has the last word.
+  const size = sniffed.kind === "image" ? imageDimensions(bytes) : null;
+  if (size && (size.width > IMAGE_MAX_PIXELS || size.height > IMAGE_MAX_PIXELS)) {
+    return {
+      status: 413,
+      error: `${name} is ${size.width} × ${size.height} pixels; images can be up to ${IMAGE_MAX_PIXELS} pixels wide and ${IMAGE_MAX_PIXELS} pixels tall.`,
+    };
   }
 
   const id = crypto.randomUUID();
