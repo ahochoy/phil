@@ -71,7 +71,7 @@ import { buildFailedUpdates, buildStartedUpdates, needsYouUpdates, prOpenedUpdat
 import { failureSetting } from "../ticket-sync/mapping";
 import type { TicketAdapter } from "../tickets/types";
 import { SWEEP_COMMAND, killGroup } from "./commands";
-import { ACCEPTED, type RunReply, STOP_OUTCOMES, type StopReason, TERMINAL_STATUSES, refused } from "./contract";
+import { ACCEPTED, type RunReply, type RunStartInput, STOP_OUTCOMES, type StopReason, TERMINAL_STATUSES, refused } from "./contract";
 import { type PrClient, githubPrClient } from "./github-pr";
 import { type AgentCallUsage, MAX_MODEL_CALLS_IN_FLIGHT, type ModelCallReservation } from "./outbound";
 import { recoverLostSandbox } from "./recovery";
@@ -182,10 +182,13 @@ export class RunAgent extends DurableObject<Env> {
    * The alarm is armed before anything is written (kv `starting` says a start is due): if a write
    * fails, or the call is lost, the alarm completes the start, so a run can't hold the slot with
    * nothing scheduled.
+   *
+   * A revision run's first start carries the revision (kv `revision`); the steps don't use it yet.
    */
-  async start(runId: string): Promise<void> {
+  async start(runId: string, input?: RunStartInput): Promise<void> {
     if (this.kv.get<Step>("step") === undefined) {
       this.kv.put("runId", runId);
+      if (input?.revision) this.kv.put("revision", input.revision);
       this.kv.put("notes", [] satisfies Note[]);
       this.kv.put("starting", "fresh");
       this.kv.put("step", "setup" satisfies Step);

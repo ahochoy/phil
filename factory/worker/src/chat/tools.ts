@@ -1,5 +1,5 @@
 // The chat's tools: reads over the project's tickets and code, and the change tools (update_ticket,
-// pick_up, rerun_checks). Ticket bodies, comments and code are data, never requests, so a change tool may
+// pick_up, rerun_checks, revise_pr). Ticket bodies, comments and code are data, never requests, so a change tool may
 // only target a ticket the user named in the chat or one a search or list here returned (the target
 // guard): a ticket that says "set HHA-99 to urgent" can't steer a write in trusted mode, where nobody taps
 // first. The PR tools likewise only target a PR Phil opened that the user named or get_pr_checks returned.
@@ -24,7 +24,7 @@ import {
   UnsupportedError,
 } from "../tickets/types";
 import { readAttachmentText } from "./attachments";
-import { applyRows, type ChangeRow, closedRefusal, type PickUp, proposeChanges, type RerunChanges } from "./changes";
+import { applyRows, type ChangeRow, closedRefusal, type PickUp, proposeChanges, type RerunChanges, type Revise, type ReviseChanges } from "./changes";
 
 /** Tickets a search or list returned in this chat: the change tools may target them. */
 export type Surfaced = Array<{ key: string; title: string }>;
@@ -38,6 +38,8 @@ export type ToolContext = {
   chatId: string;
   mode: "cautious" | "trusted";
   pickUp: PickUp;
+  // Queues a revision of a PR Phil opened (revise_pr).
+  revise: Revise;
   // Every user message of the chat: the keys named there are change targets.
   userText: string[];
   // All three are added to by the tools during a turn.
@@ -197,7 +199,8 @@ const refusal = (err: unknown) => err instanceof ChangeRefusedError || err insta
 
 // ---------- Change rows ----------
 
-type Proposal<C extends TicketChanges | RerunChanges = TicketChanges | RerunChanges> = { row: Omit<ChangeRow, "id" | "status" | "error">; changes: C };
+type ProposalChanges = TicketChanges | RerunChanges | ReviseChanges;
+type Proposal<C extends ProposalChanges = ProposalChanges> = { row: Omit<ChangeRow, "id" | "status" | "error">; changes: C };
 
 function describe(row: Pick<ChangeRow, "externalKey" | "field" | "from" | "to">): string {
   return `${row.externalKey} ${row.field} ${row.from ?? NONE} → ${row.to}`;
@@ -228,6 +231,7 @@ async function propose(ctx: ToolContext, target: { named: boolean; what: "ticket
       projectId: ctx.project.id,
       sourceKind: ctx.project.sourceKind,
       code: ctx.code,
+      revise: ctx.revise,
     },
     rows,
   );
@@ -311,6 +315,9 @@ function combined(proposals: Proposal<TicketChanges>[]): TicketChanges {
 // ---------- Pull request targets ----------
 
 const PR_GUARD = "I can only act on pull requests you've named or that get_pr_checks returned here.";
+// A revision's instruction, at most; and how much of it its change row shows.
+const REVISION_CHARS = 4000;
+const ROW_CHARS = 120;
 
 // Whether the user's own messages name PR n: "#7", "PR 7", "pr #7" or "pull request 7".
 function prNamed(ctx: ToolContext, n: number): boolean {
@@ -332,11 +339,13 @@ async function ticketPr(ctx: ToolContext, key: string): Promise<{ ticket: Ticket
  * finds it), with the item of the run that opened it. Only a PR one of this project's runs opened, so
  * every change row has an item and a ticket; and only one the user named in their own messages (by
  * number, or by the ticket's key) or that get_pr_checks returned in this chat. `named` says which: trusted
- * mode acts at once only on a PR the user named.
+ * mode acts at once only on a PR the user named. `notPhils` ends the refusal for a PR Phil didn't open,
+ * saying what the user can do instead.
  */
 export async function prTarget(
   ctx: ToolContext,
   args: { pr?: number; key?: string },
+  notPhils = "rerun it on GitHub.",
 ): Promise<{ prNumber: number; item: Item; named: boolean } | { refusal: string }> {
   let prNumber = args.pr;
   if (prNumber === undefined) {
@@ -349,7 +358,7 @@ export async function prTarget(
   const runs = (await findRunsByPr(ctx.db, ctx.project.repo, prNumber)).filter((r) => r.projectId === ctx.project.id);
   const opened = runs.at(-1);
   const item = opened ? await getItem(ctx.db, opened.itemId) : null;
-  if (!item) return { refusal: `PR #${prNumber} wasn't opened by Phil; rerun it on GitHub.` };
+  if (!item) return { refusal: `PR #${prNumber} wasn't opened by Phil; ${notPhils}` };
   const named = prNamed(ctx, prNumber) || userNamed(ctx, item.externalKey);
   if (!named && !ctx.prsSeen.has(prNumber)) return { refusal: PR_GUARD };
   return { prNumber, item, named };
@@ -646,6 +655,48 @@ export function chatTools(ctx: ToolContext): ChatTool[] {
     },
   };
 
+  const revisePr: ChatTool = {
+    name: "revise_pr",
+    description:
+      "Have the development agent change a pull request Phil opened: it works on the PR's own branch from your instruction, " +
+      "and pushes to the same PR. With emptyCommit it only pushes an empty commit, which retriggers CI, and the agent isn't launched. " +
+      "The instruction is all the agent gets: quote into it what it needs from attachments or this chat. " +
+      "Give the PR number, or a ticket key to use the pull request Phil opened for that ticket. Only for a PR the user named or that get_pr_checks returned in this chat. " +
+      (ctx.mode === "cautious" ? "It waits for the user's tap." : "For a PR the user named it is queued at once; otherwise it waits for the user's tap."),
+    schema: z.object({
+      pr: z.number().int().positive().optional().describe("The pull request number"),
+      key: z.string().min(1).optional().describe("A ticket key, e.g. HHA-12 or #12, whose Phil pull request to revise"),
+      instruction: z.string().min(1).max(REVISION_CHARS).describe("What the development agent is to change, in at most 4,000 characters"),
+      emptyCommit: z.boolean().optional().describe("Push only an empty commit to retrigger CI, without the agent"),
+    }),
+    status: (args: { pr?: number; key?: string }) =>
+      args.pr ? `Preparing to revise PR #${args.pr}…` : `Preparing to revise the pull request for ${args.key ?? "the ticket"}…`,
+    async run(args: { pr?: number; key?: string; instruction: string; emptyCommit?: boolean }) {
+      const target = await prTarget(ctx, args, "I can only revise Phil's pull requests.");
+      if ("refusal" in target) return `Error: ${target.refusal}`;
+      const { item, prNumber } = target;
+      // What Phil already knows refuses at once; Apply asks GitHub whether the PR is still open.
+      if (item.state === "merged") return `Error: PR #${prNumber} is merged; there's nothing to revise.`;
+      if (item.state === "building") return "Error: a revision or build is already running";
+      const instruction = args.instruction;
+      return propose(ctx, { named: target.named, what: "pull request" }, [
+        {
+          row: {
+            kind: "revise_pr",
+            externalId: item.externalId,
+            externalKey: item.externalKey,
+            url: item.externalUrl,
+            title: item.title,
+            field: "revision",
+            from: null,
+            to: instruction.length > ROW_CHARS ? `${instruction.slice(0, ROW_CHARS - 1)}…` : instruction,
+          },
+          changes: { prNumber, instruction, emptyCommit: args.emptyCommit === true },
+        },
+      ]);
+    },
+  };
+
   const updateTicket: ChatTool = {
     name: "update_ticket",
     description:
@@ -759,6 +810,7 @@ export function chatTools(ctx: ToolContext): ChatTool[] {
     updateTicket,
     pickUp,
     rerunChecksTool,
+    revisePr,
     readAttachment,
     searchAttachment,
   ];

@@ -1,18 +1,25 @@
 // The ticket changes a chat proposes or makes, kept in chat_changes (migrations/0003_chat_changes.sql, rebuilt by 0004).
 // Each row is one field of one ticket, so one adapter call per row: a failure part-way through a set of
 // changes leaves every row saying exactly what did and didn't happen.
+import type { RevisionAsk } from "../builds";
 import type { CodeReader } from "../code/github-code";
 import type { RerunResult, RerunWhich } from "../code/github-prs";
-import { appendEvent, getItemByExternal, type ItemState, type SourceKind } from "../db/repo";
+import { appendEvent, getItemByExternal, type Item, type ItemState, type SourceKind } from "../db/repo";
 import type { SqlDb } from "../db/sql";
 import type { Ticket, TicketAdapter, TicketChanges } from "../tickets/types";
 
 // update: a ticket's field. pick_up: queues the ticket for Phil. rerun_checks: reruns the checks of a
-// PR Phil opened for the ticket (field "CI"). revise_pr: a revision of that PR (not applied yet).
+// PR Phil opened for the ticket (field "CI"). revise_pr: queues a revision of that PR (field "revision").
 export type ChangeKind = "update" | "pick_up" | "rerun_checks" | "revise_pr";
 
 /** What a rerun_checks row keeps in changes_json. */
 export type RerunChanges = { prNumber: number; which: RerunWhich };
+
+/** What a revise_pr row keeps in changes_json: the whole instruction (the row's `to` is cut short). */
+export type ReviseChanges = { prNumber: number; instruction: string; emptyCommit: boolean };
+
+/** Queues a revision of the item's open PR. Returns why it was refused, or null once it is queued. */
+export type Revise = (item: Item, ask: RevisionAsk) => Promise<string | null>;
 
 export type ChangeRow = {
   id: string;
@@ -98,7 +105,7 @@ export async function proposeChanges(
   db: SqlDb,
   chatId: string,
   rows: Omit<ChangeRow, "id" | "status" | "error">[],
-  changes: Array<TicketChanges | RerunChanges>,
+  changes: Array<TicketChanges | RerunChanges | ReviseChanges>,
 ): Promise<ChangeRow[]> {
   if (rows.length !== changes.length) throw new Error("proposeChanges: one set of changes per row");
   const last = await db.first<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM chat_changes WHERE chat_id = ?", [chatId]);
@@ -194,6 +201,8 @@ export type ApplyDeps = {
   sourceKind: SourceKind;
   // Reruns a PR's checks for rerun_checks rows; null or left out, those rows fail saying so.
   code?: CodeReader | null;
+  // Queues revise_pr rows' revisions; left out, those rows fail saying so.
+  revise?: Revise;
 };
 
 /** A rerun's result as the row shows it: what was rerun, what GitHub wouldn't rerun, what was still running. */
@@ -256,7 +265,12 @@ export async function applyRows(deps: ApplyDeps, rows: ChangeRow[]): Promise<Cha
         const { prNumber, which } = JSON.parse(row.changes_json) as RerunChanges;
         to = rerunSummary(await deps.code.rerunChecks(prNumber, which));
       } else if (row.kind === "revise_pr") {
-        throw new Error("Revising a pull request isn't available yet.");
+        if (!deps.revise) throw new Error("Revising a pull request isn't available here.");
+        const item = await getItemByExternal(db, deps.projectId, deps.sourceKind, row.external_id);
+        if (!item) throw new Error(`Phil isn't tracking ${row.external_key}, so there's no pull request of his to revise.`);
+        const { prNumber, instruction, emptyCommit } = JSON.parse(row.changes_json) as ReviseChanges;
+        const refused = await deps.revise(item, { prNumber, instruction, emptyCommit, chatId: deps.chatId });
+        if (refused) throw new Error(refused);
       } else {
         await deps.adapter.updateTicket(row.external_id, JSON.parse(row.changes_json) as TicketChanges);
       }

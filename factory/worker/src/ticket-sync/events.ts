@@ -79,6 +79,16 @@ export function retryUpdates(itemId: string, retryId: string): NewUpdate[] {
 }
 
 /**
+ * A revision of the item's open PR was queued from a chat: one comment with the instruction's first line.
+ * The status and labels stay as they are. `revisionId` is one per queued revision.
+ */
+export function revisionQueuedUpdates(itemId: string, revisionId: string, instruction: string): NewUpdate[] {
+  // The sentence ends with its own full stop, so the line's is dropped.
+  const firstLine = (instruction.trim().split("\n")[0] ?? "").trim().replace(/\.+$/, "");
+  return [{ key: `item:${itemId}:revision:${revisionId}:comment`, kind: "comment", body: `Revising the pull request: ${ticketSafe(firstLine)}.` }];
+}
+
+/**
  * The ticket ended Phil's work (closed, or the phil label removed): the building and PR labels go, then the
  * comment. Keyed by the webhook's delivery, so a redelivery adds nothing.
  */

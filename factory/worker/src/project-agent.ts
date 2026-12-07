@@ -1110,6 +1110,11 @@ export class ProjectAgent extends DurableObject<Env> {
         ledger: this.hooks.ledger,
         handOff: (item, created, goal) => this.handOffFromChat(item, created, goal, paused),
         pickUp: (ticket) => this.pickUpFromChat(project, adapter, ticket, paused),
+        // Already on the serial chain (a chat turn): the build call runs here, not through onBuilds.
+        revise: async (item, ask) => {
+          const result = await builds.queueRevision(this.builds(), project.id, item.id, ask);
+          return result.ok ? null : result.error;
+        },
       };
       // The files are claimed before the turn: one that isn't this project's (or is another chat's) stops
       // the message, and no turn runs.

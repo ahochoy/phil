@@ -188,6 +188,9 @@ function setup(opts: { converse?: Scripted[]; match?: Scripted[]; judge?: ChatDe
       pickedUp.push(t.externalKey);
       return { started: true, state: "checking" };
     },
+    revise: async () => {
+      throw new Error("not used");
+    },
     // No code reading in these tests.
     code: null,
   };

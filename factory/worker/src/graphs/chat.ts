@@ -36,6 +36,7 @@ import {
   type ChangeRow,
   type ChangesCard,
   type PickUp,
+  type Revise,
   applyRows,
   cancelRows,
   changesCard,
@@ -91,6 +92,9 @@ export type ChatDeps = {
   handOff?: (item: Item, created: boolean, goal: { title: string; body: string }) => Promise<string | null | void>;
   // Queues an existing ticket for Phil (the pick_up tool). The ProjectAgent passes its own lifecycle.
   pickUp: PickUp;
+  // Queues a revision of a PR Phil opened (the revise_pr tool): a refusal, or null once queued. The
+  // ProjectAgent passes its build queue.
+  revise: Revise;
   // Reads the project's code. Left undefined, the chat reads the project's repo through the GitHub
   // App; null means no code reading (the tools say the app isn't installed).
   code?: CodeReader | null;
@@ -380,6 +384,7 @@ function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { on
         chatId,
         mode,
         pickUp: deps.pickUp,
+        revise: deps.revise,
         // Only the user's own messages: a key named there is a change target the user asked for, and
         // trusted mode applies changes to it without a tap. Phil's replies (which may repeat text from
         // tickets or code) never count.
@@ -608,7 +613,16 @@ async function changesTurn(deps: ChatDeps, chatId: string, action: "apply" | "ca
   }
   const shown = (await pendingChanges(db, chatId)).filter((r) => ids.includes(r.id));
   const rows = await applyRows(
-    { db, adapter: deps.adapter, pickUp: deps.pickUp, chatId, projectId: project.id, sourceKind: project.sourceKind, code: chatCode(deps) },
+    {
+      db,
+      adapter: deps.adapter,
+      pickUp: deps.pickUp,
+      revise: deps.revise,
+      chatId,
+      projectId: project.id,
+      sourceKind: project.sourceKind,
+      code: chatCode(deps),
+    },
     shown,
   );
   // A failed row keeps the card open, with its error, so Apply can retry it; so does a row not on the
@@ -690,7 +704,7 @@ export async function chatHistory(deps: Pick<ChatDeps, "env" | "db" | "project">
   const unused = async () => {
     throw new Error("chatHistory runs no node");
   };
-  const graph = buildGraph({ ...deps, adapter: {} as TicketAdapter, pickUp: unused, code: null }, chatId, {}, {
+  const graph = buildGraph({ ...deps, adapter: {} as TicketAdapter, pickUp: unused, revise: unused, code: null }, chatId, {}, {
     onToken: () => undefined,
     onStatus: () => undefined,
   });

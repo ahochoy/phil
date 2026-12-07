@@ -893,7 +893,7 @@ function runFromRow(row: RunRow): Run {
 }
 
 // A new run is "queued" with no start time; the run agent sets "running" when it starts. A revision
-// run starts with the number and link of the PR it changes; a build gets its PR later.
+// run starts with the number, link and state of the PR it changes; a build gets its PR later.
 export async function createRun(
   db: SqlDb,
   item: Pick<Item, "id" | "projectId">,
@@ -904,13 +904,25 @@ export async function createRun(
     kind?: RunKind;
     prNumber?: number | null;
     prUrl?: string | null;
+    prState?: PrState | null;
   },
 ): Promise<Run> {
   const id = crypto.randomUUID();
   await db.run(
-    `INSERT INTO runs (id, item_id, project_id, kind, attempt, status, stage, branch, pr_number, pr_url, budget_usd)
-     VALUES (?, ?, ?, ?, ?, 'queued', 'setup', ?, ?, ?, ?)`,
-    [id, item.id, item.projectId, input.kind ?? "build", input.attempt, input.branch, input.prNumber ?? null, input.prUrl ?? null, input.budgetUsd],
+    `INSERT INTO runs (id, item_id, project_id, kind, attempt, status, stage, branch, pr_number, pr_url, pr_state, budget_usd)
+     VALUES (?, ?, ?, ?, ?, 'queued', 'setup', ?, ?, ?, ?, ?)`,
+    [
+      id,
+      item.id,
+      item.projectId,
+      input.kind ?? "build",
+      input.attempt,
+      input.branch,
+      input.prNumber ?? null,
+      input.prUrl ?? null,
+      input.prState ?? null,
+      input.budgetUsd,
+    ],
   );
   return (await getRun(db, id)) as Run;
 }
@@ -1022,10 +1034,12 @@ export async function openPrRuns(db: SqlDb, projectId: string): Promise<Run[]> {
   return rows.map(runFromRow);
 }
 
-// The oldest ready item the user queued to build, by when it was queued.
+// The item queued longest for the build slot, by when it was queued: a ready item queued to build, or a
+// pr_open item with a revision waiting (the ProjectAgent keeps the revision itself; see builds.ts).
 export async function nextQueuedItem(db: SqlDb, projectId: string): Promise<Item | null> {
   const row = await db.first<ItemRow>(
-    "SELECT * FROM items WHERE project_id = ? AND state = 'ready' AND build_queued_at IS NOT NULL ORDER BY build_queued_at, id LIMIT 1",
+    `SELECT * FROM items WHERE project_id = ? AND state IN ('ready', 'pr_open') AND build_queued_at IS NOT NULL
+     ORDER BY build_queued_at, id LIMIT 1`,
     [projectId],
   );
   return row ? itemFromRow(row) : null;

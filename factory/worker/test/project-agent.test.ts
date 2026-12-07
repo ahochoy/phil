@@ -4,11 +4,13 @@ import { beforeAll, describe, expect, test, vi } from "vitest";
 import { otherComment, retryComment, statusComment, untrackedComment } from "../src/comments";
 import * as builds from "../src/builds";
 import type { RunAgentStub } from "../src/builds";
+import { type ChangeRow, proposeChanges } from "../src/chat/changes";
 import {
   type Item,
   type Project,
   type Run,
   appendEvent,
+  createChat,
   createProject,
   createRun,
   getItem,
@@ -31,6 +33,7 @@ import type { Env } from "../src/env";
 import { JudgeError, type MentionIntent, type Readiness, type Triage } from "../src/judge/judge";
 import { COALESCE_MS, type ProjectAgent, adapterFor } from "../src/project-agent";
 import { SWEEP_COMMAND } from "../src/run/commands";
+import type { RunStartInput } from "../src/run/contract";
 import type { PrClient } from "../src/run/github-pr";
 import { RunAgent } from "../src/run/run-agent";
 import type { PlanningOptions, PrEvent, Ticket, TicketAdapter, TicketEvent } from "../src/tickets/types";
@@ -184,8 +187,10 @@ function fakeRunAgents() {
     const record = (call: string, ...args: unknown[]) => calls.push({ runId, call, args });
     const run = async () => (await getRun(db, runId)) as Run;
     return {
-      async start(id: string) {
-        record("start", id);
+      async start(id: string, input?: RunStartInput) {
+        // A revision's start carries the revision; a build's carries nothing.
+        if (input) record("start", id, input);
+        else record("start", id);
         unreachable("start");
         await updateRun(db, id, { status: "running", startedAt: (await run()).startedAt ?? Date.now() });
         await setItem(db, (await run()).itemId, { state: "building" });
@@ -237,9 +242,9 @@ function fakeRunAgents() {
   return { calls, faults, stub, of };
 }
 
-// GitHub as far as a retry asks it: the state of a pull request.
+// GitHub as far as a retry or a revision asks it: the state of a pull request, its branch and its link.
 function fakeGithub() {
-  const pr = { state: "open" as "open" | "closed", merged: false };
+  const pr = { state: "open" as "open" | "closed", merged: false, headRef: "phil/hh-7", url: "https://github.com/acme/shop/pull/7" };
   const github: PrClient = {
     async branchExists() {
       throw new Error("not used");
@@ -1753,6 +1758,119 @@ describe("ProjectAgent: the build slot", { timeout: 30_000 }, () => {
     expect(t.runs.of("stop")).toEqual([{ runId: run.id, call: "stop", args: ["dropped"] }]);
     expect(await getRun(db, unstarted.id)).toMatchObject({ status: "stopped", outcome: "The item was dropped" });
     expect((await t.item(never.externalId))?.state).toBe("dropped");
+  });
+});
+
+describe("ProjectAgent: PR revisions", { timeout: 30_000 }, () => {
+  const INSTRUCTION = "Fix the lint errors in checkout.ts.\nKeep the tickbox where it is.";
+
+  // An item whose first attempt opened PR #7 (branch phil/hh-7), a chat, and an Apply over the chat socket
+  // for a revise_pr row proposed in that chat.
+  async function revisionSetup() {
+    const t = await setup();
+    const item = await t.existing("pr_open");
+    const opened = await createRun(db, item, { attempt: 1, budgetUsd: 5, branch: "phil/hh-7" });
+    await updateRun(db, opened.id, { status: "pr_open", prNumber: 7, prUrl: t.gh.pr.url, prState: "open", branchPushed: true });
+    const chat = await createChat(db, t.project.id);
+    const res = await t.stub.fetch(`https://agent.test/chat?projectId=${t.project.id}`, { headers: { Upgrade: "websocket" } });
+    const ws = res.webSocket as WebSocket;
+    ws.accept();
+    const received: { type: string; rows?: ChangeRow[] }[] = [];
+    ws.addEventListener("message", (e) => received.push(JSON.parse(e.data as string)));
+    // Proposes a revision of PR #7 and applies it; the row as Apply left it.
+    const apply = async (instruction = INSTRUCTION): Promise<ChangeRow> => {
+      const [row] = await proposeChanges(
+        db,
+        chat.id,
+        [{ kind: "revise_pr", externalId: item.externalId, externalKey: item.externalKey, url: item.externalUrl, title: item.title, field: "revision", from: null, to: instruction.slice(0, 120) }],
+        [{ prNumber: 7, instruction, emptyCommit: false }],
+      );
+      const before = received.filter((m) => m.type === "changes").length;
+      ws.send(JSON.stringify({ type: "changes", chatId: chat.id, action: "apply", ids: [row.id] }));
+      for (let i = 0; i < 500; i++) {
+        const cards = received.filter((m) => m.type === "changes");
+        if (cards.length > before) return (cards.at(-1)?.rows ?? []).find((r) => r.id === row.id) as ChangeRow;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      throw new Error(`timed out waiting for the changes card; got ${JSON.stringify(received)}`);
+    };
+    const entry = () => runInDurableObject(t.stub, (_agent: ProjectAgent, state) => state.storage.get(`revision:${item.id}`));
+    const updates = () =>
+      db.all<{ kind: string; payload_json: string }>("SELECT kind, payload_json FROM ticket_updates WHERE item_id = ? ORDER BY seq", [item.id]);
+    return { ...t, item, chat, apply, entry, updates };
+  }
+
+  test("a revision waits for the slot at pr_open, tells the ticket, then runs on the PR's branch", async () => {
+    const t = await revisionSetup();
+    const pid = t.project.id;
+    // Another item's build holds the slot.
+    const busy = await t.existing("ready");
+    await t.stub.requestBuild(pid, busy.id);
+
+    expect(await t.apply()).toMatchObject({ kind: "revise_pr", status: "applied", error: null });
+    expect(await getItem(db, t.item.id)).toMatchObject({ state: "pr_open", buildQueuedAt: t.clock.t });
+    expect(await t.entry()).toEqual({
+      prNumber: 7,
+      headRef: "phil/hh-7",
+      prUrl: "https://github.com/acme/shop/pull/7",
+      instruction: INSTRUCTION,
+      emptyCommit: false,
+      chatId: t.chat.id,
+      after: 1,
+    });
+    // Only the comment: no status, and no label.
+    expect((await t.updates()).map((u) => [u.kind, JSON.parse(u.payload_json)])).toEqual([
+      ["comment", { body: "Revising the pull request: Fix the lint errors in checkout.ts." }],
+    ]);
+
+    // A mention while it waits is handled as for any open PR: the item doesn't go back to triage.
+    t.script.intents.push("recheck");
+    await t.send(t.mention(t.item.externalId, "@phil recheck"));
+    expect(await getItem(db, t.item.id)).toMatchObject({ state: "pr_open", buildQueuedAt: t.clock.t });
+
+    // The slot frees: the revision runs on the PR's own branch, with its number and link.
+    const [busyRun] = await t.runsOf(busy.id);
+    await updateRun(db, busyRun.id, { status: "pr_open" });
+    await t.stub.runFinished(pid);
+    const [, revision] = await t.runsOf(t.item.id);
+    expect(revision).toMatchObject({
+      kind: "revision",
+      attempt: 2,
+      branch: "phil/hh-7",
+      prNumber: 7,
+      prUrl: "https://github.com/acme/shop/pull/7",
+      prState: "open",
+      status: "running",
+    });
+    expect(await getItem(db, t.item.id)).toMatchObject({ state: "building", buildQueuedAt: null });
+    expect(t.runs.of("start").at(-1)).toEqual({
+      runId: revision.id,
+      call: "start",
+      args: [revision.id, { revision: { instruction: INSTRUCTION, emptyCommit: false } }],
+    });
+    // Kept until the run ends.
+    expect(await t.entry()).toMatchObject({ prNumber: 7 });
+  });
+
+  test("with the slot free the revision starts at once, and a second one is refused", async () => {
+    const t = await revisionSetup();
+    expect(await t.apply()).toMatchObject({ status: "applied" });
+    const [, revision] = await t.runsOf(t.item.id);
+    expect(revision).toMatchObject({ kind: "revision", branch: "phil/hh-7", prNumber: 7, status: "running" });
+
+    expect(await t.apply("Also rename the helper")).toMatchObject({ status: "failed", error: "a revision or build is already running" });
+    expect(await t.runsOf(t.item.id)).toHaveLength(2);
+  });
+
+  test("a merged PR isn't revised", async () => {
+    const t = await revisionSetup();
+    t.gh.pr.state = "closed";
+    t.gh.pr.merged = true;
+    expect(await t.apply()).toMatchObject({ status: "failed", error: "PR #7 is merged; there's nothing to revise." });
+    expect(await getItem(db, t.item.id)).toMatchObject({ state: "pr_open", buildQueuedAt: null });
+    expect(await t.entry()).toBeUndefined();
+    expect(await t.updates()).toEqual([]);
+    expect(await t.runsOf(t.item.id)).toHaveLength(1);
   });
 });
 

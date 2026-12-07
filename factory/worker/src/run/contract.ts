@@ -25,6 +25,13 @@ export const STOP_OUTCOMES: Record<StopReason, string> = {
 };
 
 /**
+ * What a run is started with beyond its id. A revision run (kind `revision`) gets what the chat asked
+ * for: the instruction for the development agent, and whether to push only an empty commit (to retrigger
+ * CI) instead of launching the agent. A build gets nothing.
+ */
+export type RunStartInput = { revision?: { instruction: string; emptyCommit: boolean } };
+
+/**
  * How a request to a run went. A refusal ("This run isn't waiting for an answer") is the user's to
  * read; anything the agent throws instead is a fault (unreachable, a bug).
  */

@@ -10,8 +10,12 @@ export interface PrClient {
     repo: string,
     p: { head: string; base: string; title: string; body: string; draft: boolean },
   ): Promise<{ number: number; url: string }>;
-  // closedAt: when it closed (or merged), in milliseconds; null while open. Optional for fakes.
-  getPullRequest(repo: string, n: number): Promise<{ state: "open" | "closed"; merged: boolean; closedAt?: number | null }>;
+  // closedAt: when it closed (or merged), in milliseconds; null while open. headRef: the PR's branch;
+  // url: its page. All three optional for fakes.
+  getPullRequest(
+    repo: string,
+    n: number,
+  ): Promise<{ state: "open" | "closed"; merged: boolean; closedAt?: number | null; headRef?: string; url?: string }>;
   defaultBranch(repo: string): Promise<string>;
 }
 
@@ -47,9 +51,17 @@ export function githubPrClient(env: Env, fetchImpl: typeof fetch = fetch): PrCli
         state: "open" | "closed";
         merged: boolean;
         closed_at?: string | null;
+        head?: { ref?: string };
+        html_url?: string;
       };
       const closedAt = pr.closed_at ? Date.parse(pr.closed_at) : NaN;
-      return { state: pr.state, merged: pr.merged === true, closedAt: Number.isNaN(closedAt) ? null : closedAt };
+      return {
+        state: pr.state,
+        merged: pr.merged === true,
+        closedAt: Number.isNaN(closedAt) ? null : closedAt,
+        ...(pr.head?.ref ? { headRef: pr.head.ref } : {}),
+        ...(pr.html_url ? { url: pr.html_url } : {}),
+      };
     },
     async defaultBranch(repo) {
       const { api, expectOk } = client(repo);

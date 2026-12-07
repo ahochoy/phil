@@ -53,16 +53,17 @@ import type { LedgerPort, Refusal } from "./budget/ledger";
 import { averageBuildCostUsd } from "./db/budget";
 import type { SqlDb } from "./db/sql";
 import { type NewUpdate, enqueueStatements, supersedeForwardStatusesStatement } from "./db/ticket-updates";
-import { retryUpdates, stopUpdates } from "./ticket-sync/events";
+import { retryUpdates, revisionQueuedUpdates, stopUpdates } from "./ticket-sync/events";
 import type { Note } from "./judge/judge";
 import { describeError } from "./model/client";
-import { LIVE_STATUSES, type RunReply, STOP_OUTCOMES, type StopReason } from "./run/contract";
+import { LIVE_STATUSES, type RunReply, type RunStartInput, STOP_OUTCOMES, type StopReason } from "./run/contract";
 import type { PrClient } from "./run/github-pr";
 import { branchFor } from "./run/steps";
 
 /** What the project asks of a run's agent (the RunAgent's RPCs). Refusals come back as replies. */
 export interface RunAgentStub {
-  start(runId: string): Promise<void>;
+  // A revision run is started with its revision; a build with nothing more.
+  start(runId: string, input?: RunStartInput): Promise<void>;
   answer(text: string): Promise<RunReply>;
   nudge(text: string, from: Note["from"]): Promise<RunReply>;
   stop(reason: StopReason): Promise<void>;
@@ -101,6 +102,27 @@ const MAX_NEW_RUNS_PER_PUMP = 3;
 
 const RETRY_NOTE = "retryNote:";
 const PENDING_STOP = "pendingStop:";
+const REVISION = "revision:";
+
+/**
+ * A revision of an open PR asked for in a chat, kept at `revision:<itemId>` from the time it is queued
+ * until its run ends: the PR (its number, branch and link), what the development agent is to do (or only
+ * an empty commit to retrigger CI), the chat that asked, and the attempt it follows.
+ */
+export type RevisionRequest = {
+  prNumber: number;
+  headRef: string;
+  prUrl: string;
+  instruction: string;
+  emptyCommit: boolean;
+  chatId: string;
+  after: number;
+};
+
+/** What the chat asks for; queueRevision finds the rest (the branch, the link, the attempt) itself. */
+export type RevisionAsk = Pick<RevisionRequest, "prNumber" | "instruction" | "emptyCommit" | "chatId">;
+
+const ALREADY_RUNNING = "a revision or build is already running";
 
 function ok(): BuildResult {
   return { ok: true };
@@ -154,6 +176,11 @@ async function fillSlot(d: BuildDeps, project: Project): Promise<boolean> {
   for (let i = 0; i < MAX_NEW_RUNS_PER_PUMP; i++) {
     const item = await nextQueuedItem(d.db, project.id);
     if (!item) return false;
+    // A pr_open item waits for the slot only with a revision; one queued without (its entry lost) leaves the queue.
+    if (item.state === "pr_open" && !(await d.storage.get<RevisionRequest>(REVISION + item.id))) {
+      await setItem(d.db, item.id, { buildQueuedAt: null });
+      continue;
+    }
     const room = await budgetRoom(d, project.id, item.id);
     if (room !== "fits") return room === "failed";
     const started = await startRun(d, await newRun(d, project, item));
@@ -235,10 +262,13 @@ async function resumeFactoryBudgetPauses(d: BuildDeps, projectId: string): Promi
 
 // "started" once the project has a run building; "failed" if the agent couldn't be reached (the run
 // stays queued for the next pump); "idle" if the agent answered but the run isn't running (one that
-// ended already).
+// ended already). A revision run is started with its revision, while the item keeps it.
 async function startRun(d: BuildDeps, run: Run): Promise<"started" | "failed" | "idle"> {
   try {
-    await d.runAgent(run.id).start(run.id);
+    const revision = run.kind === "revision" ? await d.storage.get<RevisionRequest>(REVISION + run.itemId) : undefined;
+    const agent = d.runAgent(run.id);
+    if (revision) await agent.start(run.id, { revision: { instruction: revision.instruction, emptyCommit: revision.emptyCommit } });
+    else await agent.start(run.id);
   } catch (err) {
     logFailure("build.start_failed", { runId: run.id }, err);
     return (await activeRun(d.db, run.projectId)) ? "started" : "failed";
@@ -247,10 +277,28 @@ async function startRun(d: BuildDeps, run: Run): Promise<"started" | "failed" | 
 }
 
 // The item's next attempt. Its branch is phil/<key>, or phil/<key>-<attempt> once an earlier attempt
-// pushed (the RunAgent adds a further suffix if GitHub already has the branch).
+// pushed (the RunAgent adds a further suffix if GitHub already has the branch). A pr_open item's attempt
+// is its waiting revision instead: a run of kind revision on the PR's own branch, never suffixed, with
+// the PR's number and link. Its entry stays until the run ends. Attempts are numbered across both kinds.
 async function newRun(d: BuildDeps, project: Project, item: Item): Promise<Run> {
   const earlier = await listRuns(d.db, item.id);
   const attempt = (earlier.at(-1)?.attempt ?? 0) + 1;
+  const revision = item.state === "pr_open" ? await d.storage.get<RevisionRequest>(REVISION + item.id) : undefined;
+  if (revision) {
+    const run = await createRun(d.db, item, {
+      attempt,
+      budgetUsd: buildBudget(project),
+      branch: revision.headRef,
+      kind: "revision",
+      prNumber: revision.prNumber,
+      prUrl: revision.prUrl,
+      // The PR was open when the revision was queued; ticket sync records a merge or close after that.
+      prState: "open",
+    });
+    await setItem(d.db, item.id, { state: "building", buildQueuedAt: null });
+    await appendEvent(d.db, item.id, "revision_started", { runId: run.id, attempt, prNumber: revision.prNumber });
+    return run;
+  }
   const pushed = earlier.some((r) => r.branchPushed || r.prNumber !== null);
   const base = branchFor(item.externalKey);
   const run = await createRun(d.db, item, { attempt, budgetUsd: buildBudget(project), branch: pushed ? `${base}-${attempt}` : base });
@@ -262,6 +310,50 @@ async function newRun(d: BuildDeps, project: Project, item: Item): Promise<Run> 
 /** Queues an item that just became ready (it keeps its place if it was queued already). */
 export async function queueBuild(d: BuildDeps, item: Item): Promise<void> {
   await setItem(d.db, item.id, { buildQueuedAt: item.buildQueuedAt ?? d.now() });
+}
+
+/**
+ * Queues a revision of the item's open PR, asked for in a chat. Only a pr_open item with no live run and
+ * no revision already waiting; and only while GitHub says the PR is open (it also gives the PR's branch
+ * and link). The item stays pr_open, so a mention or a ticket edit behaves as for any open PR, and waits
+ * for the slot with `build_queued_at` set. In one batch the queue place and the ticket's comment are
+ * recorded; the request is kept at `revision:<itemId>` for newRun. The comment is delivered and the slot
+ * filled at once.
+ */
+export async function queueRevision(d: BuildDeps, projectId: string, itemId: string, ask: RevisionAsk): Promise<BuildResult> {
+  const item = await getItem(d.db, itemId);
+  if (!item || item.projectId !== projectId) return refuse(404, "No such item");
+  const project = await getProject(d.db, projectId);
+  if (!project) return refuse(404, "No such project");
+  const merged = `PR #${ask.prNumber} is merged; there's nothing to revise.`;
+  if (item.state === "merged") return refuse(409, merged);
+  const runs = await listRuns(d.db, item.id);
+  const latest = runs.at(-1);
+  const waiting = await d.storage.get<RevisionRequest>(REVISION + item.id);
+  if (item.state !== "pr_open" || (latest && LIVE_STATUSES.has(latest.status)) || waiting) return refuse(409, ALREADY_RUNNING);
+  let pr: Awaited<ReturnType<PrClient["getPullRequest"]>>;
+  try {
+    pr = await d.github().getPullRequest(project.repo, ask.prNumber);
+  } catch (err) {
+    logFailure("build.pr_lookup_failed", { itemId: item.id, prNumber: ask.prNumber }, err);
+    return refuse(502, "Phil couldn't check the pull request on GitHub. Try again.");
+  }
+  if (pr.merged) return refuse(409, merged);
+  if (pr.state !== "open") return refuse(409, `PR #${ask.prNumber} is closed; there's nothing to revise.`);
+  // The run that opened the PR, for what a fake GitHub (or an older answer) leaves out.
+  const opened = runs.filter((r) => r.prNumber === ask.prNumber).at(-1);
+  const headRef = pr.headRef ?? opened?.branch ?? null;
+  if (!headRef) return refuse(502, "Phil couldn't check the pull request on GitHub. Try again.");
+  const request: RevisionRequest = { ...ask, headRef, prUrl: pr.url ?? opened?.prUrl ?? "", after: latest?.attempt ?? 0 };
+  const now = d.now();
+  await d.db.batch([
+    { sql: "UPDATE items SET build_queued_at = ?, updated_at = ? WHERE id = ?", params: [now, Date.now(), item.id] },
+    ...enqueueStatements(item, revisionQueuedUpdates(item.id, crypto.randomUUID(), ask.instruction), now),
+  ]);
+  await d.storage.put(REVISION + item.id, request);
+  await d.deliverTicketUpdates(projectId);
+  await pumpQuietly(d, projectId);
+  return ok();
 }
 
 // A retry's note, for the item's next attempt: the first run with an attempt above `after`.

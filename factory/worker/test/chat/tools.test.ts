@@ -1,10 +1,11 @@
 import { applyD1Migrations, type D1Migration } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { beforeAll, describe, expect, test } from "vitest";
-import { changesThisChat, pendingChanges, type PickUp } from "../../src/chat/changes";
+import type { RevisionAsk } from "../../src/builds";
+import { changesThisChat, pendingChanges, type PickUp, type Revise } from "../../src/chat/changes";
 import { chatTools, namedKeys, type ToolContext } from "../../src/chat/tools";
 import { NotInstalledError, type CodeReader } from "../../src/code/github-code";
-import { createChat, createProject, createRun, listEvents, type Project, updateRun, upsertItem } from "../../src/db/repo";
+import { createChat, createProject, createRun, listEvents, type Project, setItem, updateRun, upsertItem } from "../../src/db/repo";
 import { d1Sql } from "../../src/db/sql";
 import type { Env } from "../../src/env";
 import type { ChatTool } from "../../src/model/tool-loop";
@@ -31,13 +32,21 @@ beforeAll(async () => {
   });
 });
 
-function setup(opts: { mode?: "cautious" | "trusted"; userText?: string[]; code?: CodeReader | null; tickets?: Ticket[] } = {}) {
+function setup(
+  opts: { mode?: "cautious" | "trusted"; userText?: string[]; code?: CodeReader | null; tickets?: Ticket[]; reviseRefusal?: string } = {},
+) {
   const adapter = new FakeTicketAdapter();
   adapter.tickets = opts.tickets ?? [linearTicket(1), linearTicket(2), linearTicket(99)];
   const pickedUp: Ticket[] = [];
   const pickUp: PickUp = async (ticket) => {
     pickedUp.push(ticket);
     return { started: true, state: "triaging" };
+  };
+  // The revisions queued, as [item id, what was asked].
+  const revised: Array<[string, RevisionAsk]> = [];
+  const revise: Revise = async (item, ask) => {
+    revised.push([item.id, ask]);
+    return opts.reviseRefusal ?? null;
   };
   const ctx: ToolContext = {
     env: env as unknown as Env,
@@ -48,6 +57,7 @@ function setup(opts: { mode?: "cautious" | "trusted"; userText?: string[]; code?
     chatId: crypto.randomUUID(),
     mode: opts.mode ?? "cautious",
     pickUp,
+    revise,
     userText: opts.userText ?? [],
     surfaced: [],
     prsSeen: new Set(),
@@ -59,7 +69,7 @@ function setup(opts: { mode?: "cautious" | "trusted"; userText?: string[]; code?
     // As the tool loop does: arguments are checked against the schema before the tool runs.
     return tool.run(tool.schema.parse(args));
   };
-  return { adapter, ctx, tools, run, pickedUp };
+  return { adapter, ctx, tools, run, pickedUp, revised };
 }
 
 const GUARD = "Error: I can only change tickets you've named or that came up in a search or list here.";
@@ -117,6 +127,7 @@ describe("chat tools", () => {
       "update_ticket",
       "pick_up",
       "rerun_checks",
+      "revise_pr",
       "read_attachment",
       "search_attachment",
     ]);
@@ -560,6 +571,66 @@ describe("rerun_checks", () => {
       "Error: I can only act on pull requests you've named or that get_pr_checks returned here.",
     );
     expect(reruns).toEqual([]);
+    expect(await changesThisChat(db, ctx.chatId)).toEqual([]);
+  });
+});
+
+describe("revise_pr", () => {
+  // Longer than the 120 characters a row shows.
+  const LONG = `Fix the lint errors in checkout.ts. ${"Keep the gift-wrap tickbox where it is. ".repeat(4)}`.trim();
+
+  test("in cautious mode proposes a revision row with the instruction cut to 120 characters, and queues nothing", async () => {
+    const { ticket } = await philsPr(61, 80);
+    const { run, ctx, revised } = setup({ userText: ["please fix the lint on PR #80"], tickets: [ticket] });
+    const cut = `${LONG.slice(0, 119)}…`;
+    expect(await run("revise_pr", { pr: 80, instruction: LONG })).toBe(`Proposed; waiting for the user's tap: HHA-61 revision none → ${cut}`);
+    expect(revised).toEqual([]);
+    const pending = await pendingChanges(db, ctx.chatId);
+    expect(pending.map((r) => [r.kind, r.externalKey, r.url, r.title, r.field, r.from, r.to, r.status])).toEqual([
+      ["revise_pr", "HHA-61", ticket.url, ticket.title, "revision", null, cut, "pending"],
+    ]);
+    expect(pending[0].to).toHaveLength(120);
+    const stored = await db.first<{ changes_json: string }>("SELECT changes_json FROM chat_changes WHERE id = ?", [pending[0].id]);
+    expect(JSON.parse(stored!.changes_json)).toEqual({ prNumber: 80, instruction: LONG, emptyCommit: false });
+  });
+
+  test("an instruction over 4,000 characters is refused by the schema", async () => {
+    const { ticket } = await philsPr(62, 81);
+    const { run } = setup({ userText: ["revise PR #81"], tickets: [ticket] });
+    expect(() => run("revise_pr", { pr: 81, instruction: "x".repeat(4001) })).toThrow();
+    expect(await run("revise_pr", { pr: 81, instruction: "x".repeat(4000) })).toMatch(/^Proposed/);
+  });
+
+  test("in trusted mode, a PR the user named is queued at once, with the empty-commit choice and the chat", async () => {
+    const { ticket, item } = await philsPr(63, 82);
+    const { run, ctx, revised } = setup({ mode: "trusted", userText: ["retrigger CI on PR #82"], tickets: [ticket] });
+    expect(await run("revise_pr", { pr: 82, instruction: "Retrigger CI", emptyCommit: true })).toBe("Applied: HHA-63 revision none → Retrigger CI");
+    expect(revised).toEqual([[item.id, { prNumber: 82, instruction: "Retrigger CI", emptyCommit: true, chatId: ctx.chatId }]]);
+    expect(ctx.turnChanges.map((r) => [r.kind, r.status])).toEqual([["revise_pr", "applied"]]);
+  });
+
+  test("a refusal from the queue fails the row with it", async () => {
+    const { ticket } = await philsPr(64, 83);
+    const { run } = setup({ mode: "trusted", userText: ["revise PR #83"], tickets: [ticket], reviseRefusal: "a revision or build is already running" });
+    expect(await run("revise_pr", { pr: 83, instruction: "Rename the helper" })).toBe(
+      "Failed: HHA-64 revision none → Rename the helper: a revision or build is already running",
+    );
+  });
+
+  test("refuses a PR no run of this project opened", async () => {
+    const { run, ctx } = setup({ mode: "trusted", userText: ["revise PR #98"] });
+    expect(await run("revise_pr", { pr: 98, instruction: "Fix it" })).toBe("Error: PR #98 wasn't opened by Phil; I can only revise Phil's pull requests.");
+    expect(await changesThisChat(db, ctx.chatId)).toEqual([]);
+  });
+
+  test("refuses an item that is building, and a merged one, before proposing", async () => {
+    const building = await philsPr(65, 84);
+    await setItem(db, building.item.id, { state: "building" });
+    const merged = await philsPr(66, 85);
+    await setItem(db, merged.item.id, { state: "merged" });
+    const { run, ctx } = setup({ userText: ["revise PR #84 and PR #85"], tickets: [building.ticket, merged.ticket] });
+    expect(await run("revise_pr", { pr: 84, instruction: "Fix it" })).toBe("Error: a revision or build is already running");
+    expect(await run("revise_pr", { pr: 85, instruction: "Fix it" })).toBe("Error: PR #85 is merged; there's nothing to revise.");
     expect(await changesThisChat(db, ctx.chatId)).toEqual([]);
   });
 });

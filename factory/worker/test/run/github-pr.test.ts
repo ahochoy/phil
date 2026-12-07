@@ -153,7 +153,9 @@ describe("githubPrClient", () => {
       if (c.url.pathname === "/repos/o/r/git/ref/heads/phil/taken") return { ref: "refs/heads/phil/taken" };
       if (c.url.pathname === "/repos/o/r") return { default_branch: "trunk" };
       if (c.url.pathname === "/repos/o/r/pulls/7") return { state: "closed", merged: false, closed_at: "2026-12-01T10:00:00Z" };
-      if (c.url.pathname === "/repos/o/r/pulls/8") return { state: "open", merged: false, closed_at: null };
+      if (c.url.pathname === "/repos/o/r/pulls/8") {
+        return { state: "open", merged: false, closed_at: null, head: { ref: "phil/hha-8" }, html_url: "https://github.com/o/r/pull/8" };
+      }
       return undefined;
     });
     const client = githubPrClient(await fakeEnv(), impl);
@@ -162,7 +164,13 @@ describe("githubPrClient", () => {
     expect(await client.branchExists("o/r", "phil/free")).toBe(false);
     expect(await client.defaultBranch("o/r")).toBe("trunk");
     expect(await client.getPullRequest("o/r", 7)).toEqual({ state: "closed", merged: false, closedAt: Date.parse("2026-12-01T10:00:00Z") });
-    expect(await client.getPullRequest("o/r", 8)).toEqual({ state: "open", merged: false, closedAt: null });
+    expect(await client.getPullRequest("o/r", 8)).toStrictEqual({
+      state: "open",
+      merged: false,
+      closedAt: null,
+      headRef: "phil/hha-8",
+      url: "https://github.com/o/r/pull/8",
+    });
     expect(calls.some((c) => c.url.pathname === "/repos/o/r/git/ref/heads/phil/free")).toBe(true);
   });
 
