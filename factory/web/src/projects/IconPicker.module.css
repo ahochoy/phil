@@ -1,0 +1,33 @@
+/* Values from AddProject.dc.html. */
+.icons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  border: 1px solid var(--border-3);
+  border-radius: var(--radius-card);
+  background: var(--surface-1);
+  cursor: pointer;
+}
+
+.icon:hover {
+  background: var(--raised);
+}
+
+.icon[aria-pressed="true"] {
+  border-color: var(--text-1);
+  background: var(--raised-2);
+}
+
+.icon:focus-visible {
+  outline: 2px solid var(--blue-lt);
+  outline-offset: 2px;
+}

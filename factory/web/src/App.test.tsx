@@ -19,11 +19,23 @@ function Probe({ name }: { name: string }) {
     </div>
   );
 }
-vi.mock("./pages/ProjectForm", () => ({ ProjectForm: () => <Probe name="Project form" /> }));
-vi.mock("./projects/ProjectsPage", () => ({ ProjectsPage: () => <Probe name="Projects page" /> }));
+vi.mock("./projects/ProjectSettingsPage", () => ({ ProjectSettingsPage: () => <Probe name="Project settings" /> }));
+vi.mock("./projects/ProjectLinksPage", () => ({ ProjectLinksPage: () => <Probe name="Docs and links page" /> }));
+vi.mock("./projects/ProjectsPage", () => ({
+  ProjectsPage: ({ adding }: { adding?: boolean }) => <Probe name={adding ? "Projects page with Add project open" : "Projects page"} />,
+}));
 vi.mock("./pages/ProjectBoardPage", () => ({ ProjectBoardPage: () => <Probe name="Board page" /> }));
 vi.mock("./pages/ItemView", () => ({ ItemView: () => <Probe name="Item view" /> }));
 vi.mock("./home/Home", () => ({ Home: () => <Probe name="Home page" /> }));
+
+/** What a project's layout loads around the page it frames. */
+function stubProjectScreens() {
+  return stubFetch({
+    "GET /api/projects": { body: { projects: [project] } },
+    "GET /api/projects/p1/items": { body: { items: [] } },
+    "GET /api/spend": { body: spendResponse() },
+  });
+}
 
 function renderApp(url: string) {
   return render(
@@ -95,9 +107,35 @@ describe("App routes", () => {
   });
 
   it("the edit URL redirects to project settings", async () => {
+    stubProjectScreens();
     renderApp("/projects/p1/edit");
-    expect(await screen.findByRole("heading", { name: "Project form" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Project settings" })).toBeInTheDocument();
     expect(screen.getByTestId("path")).toHaveTextContent("/projects/p1/settings");
+  });
+
+  it("project settings sit inside the project layout, under its sub-nav", async () => {
+    stubProjectScreens();
+    renderApp("/projects/p1/settings");
+    expect(await screen.findByRole("heading", { name: "Project settings" })).toBeInTheDocument();
+    const views = within(screen.getByRole("navigation", { name: "Project views" }));
+    expect(views.getByRole("link", { name: "Settings" })).toHaveAttribute("aria-current", "page");
+    expect(within(await screen.findByRole("navigation", { name: "Breadcrumb" })).getByText("Acme app")).toBeInTheDocument();
+  });
+
+  it("the Docs and links tab shows the project's links page", async () => {
+    stubProjectScreens();
+    renderApp("/projects/p1/links");
+    expect(await screen.findByRole("heading", { name: "Docs and links page" })).toBeInTheDocument();
+    const views = within(screen.getByRole("navigation", { name: "Project views" }));
+    expect(views.getByRole("link", { name: "Docs and links" })).toHaveAttribute("aria-current", "page");
+  });
+
+  it("/projects/new shows the projects list with Add project open", async () => {
+    stubFetch({ "GET /api/spend": { body: spendResponse() } });
+    renderApp("/projects/new");
+    expect(await screen.findByRole("heading", { name: "Projects page with Add project open" })).toBeInTheDocument();
+    const nav = within(screen.getByRole("navigation", { name: "Main" }));
+    expect(nav.getByRole("link", { name: "Projects" })).toHaveAttribute("aria-current", "page");
   });
 
   it("the header marks the current section", async () => {

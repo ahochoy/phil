@@ -1,0 +1,209 @@
+/* The card-and-row style of Settings.dc.html. */
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  max-width: 980px;
+}
+
+.intro {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+}
+
+.title {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 600;
+}
+
+.lead {
+  margin: 0;
+  font-size: 14px;
+  color: var(--text-3);
+}
+
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.card {
+  overflow: hidden;
+  border: 1px solid var(--border-2);
+  border-radius: 14px;
+  background: var(--surface-1);
+}
+
+.cardHead {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 16px 18px;
+}
+
+.cardTitle {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.cardDescription {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-3);
+}
+
+.row {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 18px;
+  border-top: 1px solid var(--border-1);
+}
+
+.pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.triple {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.models {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+}
+
+.legend {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  margin-bottom: 8px;
+  padding: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.legendHint {
+  font-weight: 400;
+  color: var(--text-4);
+}
+
+.groupLabel {
+  margin-bottom: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.failure {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 48px;
+}
+
+.choices {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.registries {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 22px;
+}
+
+.help {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-3);
+}
+
+.warning {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-4);
+  border-radius: var(--radius-control);
+  font-size: 13px;
+  color: var(--yellow);
+}
+
+.saveBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  padding: 14px 18px;
+  border: 1px solid var(--border-2);
+  border-radius: 14px;
+  background: var(--surface-modal);
+}
+
+.saveBar > p {
+  flex: 1 1 260px;
+}
+
+.saved {
+  font-size: 13px;
+  color: var(--text-2);
+}
+
+.save {
+  padding: 11px 18px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.archiveRow {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.archiveRow button {
+  min-width: 96px;
+  padding: 9px 14px;
+}
+
+@media (max-width: 899px) {
+  .models,
+  .triple {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 599px) {
+  .pair,
+  .triple,
+  .models {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .title {
+    font-size: 20px;
+  }
+}

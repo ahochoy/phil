@@ -1,0 +1,68 @@
+/* Values from AddProject.dc.html. */
+.links {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.row {
+  display: grid;
+  grid-template-columns: 140px minmax(0, 1fr) 36px;
+  gap: 8px;
+  align-items: center;
+}
+
+.remove {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+
+.remove:hover {
+  background: var(--raised);
+  color: var(--text-1);
+}
+
+.add {
+  align-self: flex-start;
+  padding: 6px 0;
+  border: none;
+  background: transparent;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.add:hover {
+  color: var(--text-1);
+}
+
+.remove:focus-visible,
+.add:focus-visible {
+  outline: 2px solid var(--blue-lt);
+  outline-offset: 2px;
+}
+
+@media (max-width: 599px) {
+  .row {
+    grid-template-columns: minmax(0, 1fr) 36px;
+  }
+
+  .row > :nth-child(2) {
+    grid-column: 1;
+  }
+
+  .row > :nth-child(3) {
+    grid-row: 1 / span 2;
+    grid-column: 2;
+  }
+}

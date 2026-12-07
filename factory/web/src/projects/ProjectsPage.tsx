@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Link, useSearchParams } from "react-router";
+import { Link, useNavigate, useSearchParams } from "react-router";
 import { api, type Project, type QueueItem } from "../api";
 import { isActiveProject } from "../board/model";
 import { usePolling } from "../usePolling";
 import { DotWave } from "../ui/DotWave";
+import { AddProjectModal } from "./AddProjectModal";
 import styles from "./ProjectsPage.module.css";
 import { ProjectRow } from "./ProjectRow";
 
@@ -17,11 +18,29 @@ const matches = (project: Project, query: string) =>
   `${project.name}\n${project.description}`.toLowerCase().includes(query.trim().toLowerCase());
 
 /**
+ * The projects list; at /projects/new (`adding`) the Add project modal is open over it. Closing the modal goes
+ * back to /projects, and creating a project goes to its board.
+ */
+export function ProjectsPage({ adding = false }: { adding?: boolean }) {
+  const navigate = useNavigate();
+  return (
+    <>
+      <ProjectsList />
+      <AddProjectModal
+        opened={adding}
+        onClose={() => navigate("/projects")}
+        onCreated={(project) => navigate(`/projects/${encodeURIComponent(project.id)}`)}
+      />
+    </>
+  );
+}
+
+/**
  * The projects table, with an Active and an Archived tab (`?archived=1`). Each shown project's items and the
  * month's spend are polled every 10 seconds. A project whose items fail to load keeps its row, and a failed
  * spend request only turns the spend column into a dash.
  */
-export function ProjectsPage() {
+function ProjectsList() {
   const [params] = useSearchParams();
   const archivedTab = params.get("archived") === "1";
   const [projects, setProjects] = useState<Project[] | null>(null);

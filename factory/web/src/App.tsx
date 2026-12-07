@@ -6,9 +6,10 @@ import { ItemRedirect } from "./pages/ItemRedirect";
 import { ItemView } from "./pages/ItemView";
 import { NotFound } from "./pages/NotFound";
 import { NotificationSettings } from "./pages/NotificationSettings";
-import { ProjectForm } from "./pages/ProjectForm";
 import { ProjectBoardPage } from "./pages/ProjectBoardPage";
 import { ProjectLayout } from "./pages/ProjectLayout";
+import { ProjectLinksPage } from "./projects/ProjectLinksPage";
+import { ProjectSettingsPage } from "./projects/ProjectSettingsPage";
 import { ProjectsPage } from "./projects/ProjectsPage";
 import { AppShell } from "./shell/AppShell";
 
@@ -29,16 +30,15 @@ export function App() {
       <Routes>
         <Route path="/" element={<Home />} />
         <Route path="/projects" element={<ProjectsPage />} />
-        <Route path="/projects/new" element={<ProjectForm />} />
+        <Route path="/projects/new" element={<ProjectsPage adding />} />
         <Route path="/projects/:id" element={<ProjectLayout />}>
           <Route index element={<ProjectBoardPage />} />
           <Route path="history" element={<ProjectHistory />} />
-          {/* Docs and links isn't rebuilt yet; as before, it shows the project's items. */}
-          <Route path="links" element={<ProjectBoardPage />} />
+          <Route path="links" element={<ProjectLinksPage />} />
+          <Route path="settings" element={<ProjectSettingsPage />} />
           {/* The board as stacked lanes, the project chat and the item's agent sidebar. */}
           <Route path="items/:itemId" element={<ItemView />} />
         </Route>
-        <Route path="/projects/:id/settings" element={<ProjectForm />} />
         <Route path="/projects/:id/edit" element={<EditRedirect />} />
         <Route path="/history" element={<ProjectsPage />} />
         <Route path="/settings/budget" element={<BudgetSettings />} />

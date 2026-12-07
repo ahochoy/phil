@@ -1,7 +1,10 @@
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { MantineProvider } from "@mantine/core";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 import type { Project, QueueItem } from "../api";
+import { theme } from "../theme";
 import { item, project, renderRoute, runSummary, spendResponse, stubFetch } from "../test/utils";
 import { ProjectsPage } from "./ProjectsPage";
 
@@ -37,6 +40,25 @@ const oldCli: Project = {
 
 function queued(over: Parameters<typeof item>[0], run: QueueItem["run"] = null): QueueItem {
   return { ...item(over), run, syncState: "in_sync" };
+}
+
+function Where() {
+  return <p data-testid="where">{useLocation().pathname}</p>;
+}
+
+/** /projects/new with the modal open; where it leads to only reports its address. */
+function renderAddRoutes() {
+  return render(
+    <MantineProvider theme={theme} forceColorScheme="dark">
+      <MemoryRouter initialEntries={["/projects/new"]}>
+        <Routes>
+          <Route path="/projects/new" element={<ProjectsPage adding />} />
+          <Route path="/projects" element={<Where />} />
+          <Route path="/projects/:id" element={<Where />} />
+        </Routes>
+      </MemoryRouter>
+    </MantineProvider>,
+  );
 }
 
 function stubProjects(projects: Project[], items: Record<string, QueueItem[]> = {}, spendFails = false) {
@@ -193,6 +215,28 @@ describe("ProjectsPage", () => {
     const row = await screen.findByRole("link", { name: /Householder/ });
     await waitFor(() => expect(within(row).getByText("—")).toBeInTheDocument());
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("/projects/new opens Add project over the list; closing it goes back to /projects", async () => {
+    stubProjects([householder]);
+    renderAddRoutes();
+    const dialog = await screen.findByRole("dialog", { name: "Add project" });
+    expect(await screen.findByRole("link", { name: /Householder/ })).toBeInTheDocument();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(await screen.findByTestId("where")).toHaveTextContent("/projects");
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add project" })).not.toBeInTheDocument());
+  });
+
+  it("creating a project goes to its board", async () => {
+    const fetchMock = stubProjects([householder]);
+    const routes = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) =>
+      init?.method === "POST" ? new Response(JSON.stringify({ project: { ...mediaplex, id: "p9" } }), { status: 201 }) : routes(input, init),
+    );
+    renderAddRoutes();
+    const dialog = await screen.findByRole("dialog", { name: "Add project" });
+    await userEvent.click(within(dialog).getByRole("button", { name: "Create project" }));
+    expect(await screen.findByTestId("where")).toHaveTextContent("/projects/p9");
   });
 
   it("a project whose items fail to load still shows its row", async () => {

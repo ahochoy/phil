@@ -12,8 +12,12 @@ import styles from "./ProjectLayout.module.css";
 
 const POLL_MS = 10_000;
 
-/** What a project's screens share: the project, its items (polled every 10 seconds) and a way to reload them. */
-export type ProjectContext = { project: Project; items: QueueItem[]; reload(): void; openChat(): void };
+/**
+ * What a project's screens share: the project, its items (polled every 10 seconds) and a way to reload them.
+ * A screen that saves the project hands the server's copy to `replaceProject`, so the frame (breadcrumbs,
+ * Paused and Archived chips, repo links) shows it at once.
+ */
+export type ProjectContext = { project: Project; items: QueueItem[]; reload(): void; openChat(): void; replaceProject(project: Project): void };
 
 export function useProjectContext(): ProjectContext {
   return useOutletContext<ProjectContext>();
@@ -129,7 +133,9 @@ export function ProjectLayout() {
 
   const repo = repoLink(project);
   const source = sourceLink(project, items ?? []);
-  const context: ProjectContext | null = items ? { project, items, reload: () => void loadItems(), openChat: () => setChatOpen(true) } : null;
+  const context: ProjectContext | null = items
+    ? { project, items, reload: () => void loadItems(), openChat: () => setChatOpen(true), replaceProject: setProject }
+    : null;
 
   const layoutClass = itemView ? `${styles.layout} ${styles.fill}` : `${styles.layout} ${styles.roomForChat}`;
 
