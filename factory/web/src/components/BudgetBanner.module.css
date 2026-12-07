@@ -1,0 +1,37 @@
+/* A red strip under the header: the factory won't start new work until the limit resets or is raised. */
+.banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 36px;
+  border-top: 1px solid var(--red);
+  border-bottom: 1px solid var(--red);
+  background: var(--red-bg);
+  color: var(--red-lt);
+  font-size: 13px;
+}
+
+/* A solid triangle, the same shape as the board's Needs you marker, so the strip isn't colour alone. */
+.mark {
+  flex: none;
+  width: 0;
+  height: 0;
+  border-right: 5px solid transparent;
+  border-bottom: 9px solid var(--red);
+  border-left: 5px solid transparent;
+}
+
+.text {
+  margin: 0;
+}
+
+.text a {
+  color: var(--text-1);
+  text-decoration: underline;
+}
+
+@media (max-width: 699px) {
+  .banner {
+    padding: 10px 16px;
+  }
+}

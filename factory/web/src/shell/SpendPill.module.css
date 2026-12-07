@@ -1,0 +1,53 @@
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  box-sizing: border-box;
+  padding: 0 12px;
+  border: 1px solid var(--border-3);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-1);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.pill:hover,
+.pill[aria-expanded="true"] {
+  background: var(--raised);
+  border-color: var(--border-4);
+}
+
+.pill:focus-visible {
+  outline: 2px solid var(--blue-lt);
+  outline-offset: 2px;
+}
+
+.icon {
+  color: var(--blue-lt);
+}
+
+/* On a narrow screen the pill is the amount alone. */
+@media (max-width: 699px) {
+  .icon {
+    display: none;
+  }
+
+  .pill {
+    padding: 0 10px;
+  }
+}
+
+.dropdown {
+  box-sizing: border-box;
+  max-width: calc(100vw - 16px);
+  padding: 14px;
+  border: 1px solid var(--border-3);
+  border-radius: var(--radius-panel);
+  background: var(--popover);
+  color: var(--text-1);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.6);
+}

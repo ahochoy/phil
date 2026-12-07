@@ -5,6 +5,8 @@ import styles from "./AppShell.module.css";
 import type { Crumb } from "./Breadcrumbs";
 import { Header } from "./Header";
 import { SetCrumbsContext } from "./headerCrumbs";
+import { ProjectSearch } from "./ProjectSearch";
+import { SpendPill } from "./SpendPill";
 
 /** The dot grid, the header, the budget banner and the page. Every route renders inside it. */
 export function AppShell({ children }: { children: ReactNode }) {
@@ -13,7 +15,15 @@ export function AppShell({ children }: { children: ReactNode }) {
   return (
     <div className={styles.shell}>
       <DotGrid />
-      <Header crumbs={crumbs} />
+      <Header
+        crumbs={crumbs}
+        headerRight={
+          <>
+            <SpendPill />
+            <ProjectSearch />
+          </>
+        }
+      />
       <BudgetBanner />
       <SetCrumbsContext.Provider value={setCrumbs}>
         <main className={styles.main}>{children}</main>

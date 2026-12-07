@@ -1,9 +1,9 @@
-import { Alert, Anchor } from "@mantine/core";
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router";
 import { api, type Refusal } from "../api";
 import { formatUsd } from "../format";
 import { usePolling } from "../usePolling";
+import styles from "./BudgetBanner.module.css";
 
 const POLL_MS = 60_000;
 
@@ -12,7 +12,7 @@ const WORDS = {
   month: { this: "This month's", resumes: "the 1st 00:00" },
 } as const;
 
-/** A thin bar across every page while a factory budget limit is reached. Quiet when the budget can't be read. */
+/** A strip under the header while a factory budget limit is reached. Quiet when the budget can't be read. */
 export function BudgetBanner() {
   const [reached, setReached] = useState<Refusal | null>(null);
 
@@ -32,12 +32,12 @@ export function BudgetBanner() {
   if (!reached) return null;
   const words = WORDS[reached.limit];
   return (
-    <Alert color="orange" role="status" radius={0} py="xs">
-      {`${words.this} budget (${formatUsd(reached.limitUsd)}) is reached. Work resumes ${words.resumes}, or raise the limit in `}
-      <Anchor component={Link} to="/settings/budget">
-        Settings
-      </Anchor>
-      .
-    </Alert>
+    <div role="status" className={styles.banner}>
+      <span aria-hidden="true" className={styles.mark} />
+      <p className={styles.text}>
+        {`${words.this} budget (${formatUsd(reached.limitUsd)}) is reached. Work resumes ${words.resumes}, or raise the limit in `}
+        <Link to="/settings/budget">Settings</Link>.
+      </p>
+    </div>
   );
 }

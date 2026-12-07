@@ -1,0 +1,136 @@
+.search {
+  position: relative;
+}
+
+.field {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 260px;
+  height: 36px;
+  box-sizing: border-box;
+  padding: 0 12px;
+  border: 1px solid var(--border-3);
+  border-radius: var(--radius-control);
+  color: var(--text-3);
+}
+
+.field:focus-within {
+  border-color: var(--blue-lt);
+  color: var(--text-1);
+}
+
+.input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text-1);
+  font: inherit;
+  font-size: 13px;
+}
+
+.input::placeholder {
+  color: var(--text-4);
+}
+
+.toggle {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 1px solid var(--border-3);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.toggle:hover {
+  color: var(--text-1);
+  border-color: var(--border-4);
+}
+
+.toggle:focus-visible {
+  outline: 2px solid var(--blue-lt);
+  outline-offset: 2px;
+}
+
+.list {
+  position: absolute;
+  z-index: 300;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  min-width: 220px;
+  margin: 0;
+  padding: 6px;
+  list-style: none;
+  border: 1px solid var(--border-3);
+  border-radius: var(--radius-card);
+  background: var(--popover);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.6);
+}
+
+.option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  color: var(--text-2);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.optionActive {
+  background: var(--raised-2);
+  color: var(--text-1);
+}
+
+.name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.none {
+  position: absolute;
+  z-index: 300;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-3);
+  border-radius: var(--radius-card);
+  background: var(--popover);
+  color: var(--text-3);
+  font-size: 13px;
+}
+
+/* Below 700 px the search is an icon button; pressing it shows the input. */
+@media (max-width: 699px) {
+  .toggle {
+    display: flex;
+  }
+
+  .toggleHidden {
+    display: none;
+  }
+
+  .field {
+    display: none;
+  }
+
+  .fieldExpanded {
+    display: flex;
+    /* The window less the header's padding, the pill, the gear and the gaps, so the gear stays on screen. */
+    width: min(260px, calc(100vw - 200px));
+  }
+}
