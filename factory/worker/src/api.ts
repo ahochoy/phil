@@ -341,6 +341,13 @@ function uploadName(request: Request): string {
 async function uploadAttachment(request: Request, env: Env, projectId: string): Promise<Response> {
   const result = await storeAttachment(env, d1Sql(env.DB), projectId, uploadName(request), request.body, Date.now());
   if ("error" in result) return errorResponse(result.status, result.error);
+  // The project's alarm must come due in time to delete the file if nobody sends it. The upload is
+  // stored either way, so a failure here is logged, not the user's error.
+  try {
+    await env.PROJECT_AGENT.getByName(projectId).armAttachmentSweep(projectId);
+  } catch (err) {
+    console.error("api.attachment_sweep_arm_failed", { projectId, error: describeError(err) });
+  }
   return json(201, result);
 }
 

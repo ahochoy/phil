@@ -24,6 +24,7 @@ import {
   updateRun,
   upsertItem,
 } from "../src/db/repo";
+import { getAttachment, insertAttachment } from "../src/db/repo";
 import { type SqlDb, d1Sql } from "../src/db/sql";
 import { enqueueTicketUpdates, markDelivered, markFailed, syncStateOf } from "../src/db/ticket-updates";
 import type { Env } from "../src/env";
@@ -818,8 +819,60 @@ describe("ProjectAgent", { timeout: 30_000 }, () => {
   });
 });
 
+describe("ProjectAgent: unsent chat uploads", { timeout: 30_000 }, () => {
+  const HOUR = 3_600_000;
+  const upload = async (t: Awaited<ReturnType<typeof setup>>) => {
+    const id = crypto.randomUUID();
+    const r2Key = `${t.project.id}/${id}`;
+    await env.ATTACHMENTS.put(r2Key, "data");
+    await insertAttachment(db, { id, projectId: t.project.id, name: "a.txt", kind: "text", mime: "text/plain", size: 4, lines: 1, r2Key, createdAt: t.clock.t });
+    return { id, r2Key };
+  };
+
+  test("an upload arms the alarm for 25 hours out, and the alarm then deletes the file and its record", async () => {
+    const t = await setup();
+    const { id, r2Key } = await upload(t);
+    expect(await t.alarmAt()).toBeNull();
+
+    await t.stub.armAttachmentSweep(t.project.id);
+    expect(await t.alarmAt()).toBe(t.clock.t + 25 * HOUR);
+
+    // Not yet a day old: the alarm early would keep it. At 25 hours it is stale.
+    t.advance(25 * HOUR);
+    await t.alarm();
+    expect(await getAttachment(db, id)).toBeNull();
+    expect(await env.ATTACHMENTS.get(r2Key)).toBeNull();
+    // Nothing is left to wake for.
+    expect(await t.alarmAt()).toBeNull();
+  });
+
+  test("an alarm that is already due earlier is kept, not pushed out", async () => {
+    const t = await setup();
+    await t.send(t.event("labeled", "301", { label: "phil" }));
+    const earlier = await t.alarmAt();
+    expect(earlier).toBe(t.clock.t + COALESCE_MS);
+
+    await upload(t);
+    await t.stub.armAttachmentSweep(t.project.id);
+    expect(await t.alarmAt()).toBe(earlier);
+
+    // That alarm fires, and the sweep's own time is armed again, since the file is not stale yet.
+    t.advance(COALESCE_MS);
+    await t.alarm();
+    expect(await t.alarmAt()).toBe(t.clock.t - COALESCE_MS + 25 * HOUR);
+  });
+
+  test("a file that has been sent is left alone, and arms nothing", async () => {
+    const t = await setup();
+    const { id } = await upload(t);
+    await db.run("UPDATE chat_attachments SET sent_at = ? WHERE id = ?", [t.clock.t, id]);
+    await t.stub.armAttachmentSweep(t.project.id);
+    expect(await t.alarmAt()).toBeNull();
+  });
+});
+
 const MINUTE = 60_000;
-const stranger = { id: "drive-by", isBot: false, isPhil: false, trusted: false };
+const stranger ={ id: "drive-by", isBot: false, isPhil: false, trusted: false };
 
 describe("ProjectAgent: trusted actors", { timeout: 30_000 }, () => {
   test("an untrusted comment or edit doesn't wake a waiting item", async () => {

@@ -58,7 +58,7 @@ import { z } from "zod";
 import { BUDGET_UNAVAILABLE_TEXT, FactoryBudgetError, FactoryBudgetUnavailableError, ledgerFor } from "./budget/hold";
 import type { LedgerPort } from "./budget/ledger";
 import * as builds from "./builds";
-import { sweepUnsentAttachments } from "./chat/attachments";
+import { SWEEP_ALARM_DELAY_MS, sweepUnsentAttachments } from "./chat/attachments";
 import { type ChangesCard, closedRefusal } from "./chat/changes";
 import { otherComment, retryComment, statusComment, untrackedComment } from "./comments";
 import {
@@ -521,6 +521,30 @@ export class ProjectAgent extends DurableObject<Env> {
     const next = this.now() + PR_CHECK_MS;
     await storage.put(PR_CHECK_AT, next);
     return next;
+  }
+
+  /**
+   * The poke after a chat upload is stored: arms the alarm so the sweep finds the file once it has gone
+   * unsent for a day, even in a project with nothing else to wake it. An earlier alarm is kept.
+   */
+  armAttachmentSweep(projectId: string): Promise<void> {
+    return this.serial(async () => {
+      await this.ctx.storage.put("projectId", projectId);
+      await this.scheduleNext(projectId);
+    });
+  }
+
+  // When the project's oldest unsent upload is due for the sweep; one already overdue (its delete failed)
+  // a little later, so a failing store can't spin the alarm.
+  private async nextAttachmentSweepAt(projectId: string): Promise<number | null> {
+    const row = await this.db.first<{ oldest: number | null }>(
+      "SELECT MIN(created_at) AS oldest FROM chat_attachments WHERE project_id = ? AND sent_at IS NULL",
+      [projectId],
+    );
+    if (row?.oldest == null) return null;
+    const at = row.oldest + SWEEP_ALARM_DELAY_MS;
+    const now = this.now();
+    return at > now ? at : now + PUMP_RETRY_MS;
   }
 
   // Deletes chat uploads nobody sent within a day, paused or not (it spends nothing on the model). Never
@@ -1227,6 +1251,9 @@ export class ProjectAgent extends DurableObject<Env> {
     // And the PR safety check.
     const prCheck = await this.prCheckAt(projectId);
     if (prCheck !== null && (next === undefined || prCheck < next)) next = prCheck;
+    // And the sweep of uploads nobody sent.
+    const sweep = await this.nextAttachmentSweepAt(projectId);
+    if (sweep !== null && (next === undefined || sweep < next)) next = sweep;
     if (next === undefined) await this.ctx.storage.deleteAlarm();
     else await this.ctx.storage.setAlarm(next);
   }
@@ -1323,6 +1350,8 @@ export class ProjectAgent extends DurableObject<Env> {
       if (delivery !== null && (at === undefined || delivery < at)) at = delivery;
       const prCheck = project ? await this.prCheckAt(projectId) : null;
       if (prCheck !== null && (at === undefined || prCheck < at)) at = prCheck;
+      const sweep = project ? await this.nextAttachmentSweepAt(projectId) : null;
+      if (sweep !== null && (at === undefined || sweep < at)) at = sweep;
       if (at !== undefined) await this.ctx.storage.setAlarm(at);
       return;
     }

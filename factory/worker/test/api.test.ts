@@ -1009,6 +1009,22 @@ describe("chat attachments", () => {
     expect(await (await env.ATTACHMENTS.get(`${project.id}/${attachment.id}`))?.text()).toBe("0123456789");
   });
 
+  test("an upload arms the project's alarm so an unsent file is swept", async () => {
+    const project = await seedProject();
+    const stub = env.PROJECT_AGENT.getByName(project.id);
+    const alarmAt = () => runInDurableObject(stub, (_agent: ProjectAgent, state) => state.storage.getAlarm());
+    expect(await alarmAt()).toBeNull();
+    const before = Date.now();
+    expect((await upload(project.id, "hello", "a.txt")).status).toBe(201);
+    const at = await alarmAt();
+    expect(at).toBeGreaterThanOrEqual(before + 25 * 3_600_000);
+    expect(at).toBeLessThan(Date.now() + 25 * 3_600_000 + 1);
+    // A refused upload arms nothing.
+    const other = await seedProject();
+    expect((await upload(other.id, new Uint8Array([0, 1, 2]), "x.bin")).status).toBe(415);
+    expect(await runInDurableObject(env.PROJECT_AGENT.getByName(other.id), (_a: ProjectAgent, s) => s.storage.getAlarm())).toBeNull();
+  });
+
   test("an image is judged by its bytes, whatever the name or Content-Type", async () => {
     const project = await seedProject();
     const res = await upload(project.id, PNG, "picture.txt", { headers: { "Content-Type": "text/plain" } });

@@ -22,6 +22,8 @@ const NAME_MAX_CHARS = 200;
 const DEFAULT_NAME = "attachment";
 // An upload nobody sent is deleted after this long.
 const UNSENT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+// The project's alarm is armed this long after an upload, an hour past the limit so the sweep finds it stale.
+export const SWEEP_ALARM_DELAY_MS = UNSENT_MAX_AGE_MS + 60 * 60 * 1000;
 
 type ImageMime = "image/png" | "image/jpeg" | "image/gif" | "image/webp";
 export type Sniffed = { kind: "image"; mime: ImageMime } | { kind: "text"; text: string; lines: number };
