@@ -1,0 +1,65 @@
+/*
+ * Values from Agent.dc.html: lanes | chat (360 px) | sidebar (about 500 px). The view fills the window below
+ * the project's bar (ProjectLayout's .fill) and each pane scrolls on its own, so the sidebar's button row
+ * stays pinned to the bottom of its pane (SidebarActions.module.css) and the page itself never scrolls.
+ */
+.view {
+  display: flex;
+  flex: 1;
+  gap: 16px;
+  min-height: 0;
+}
+
+.lanes,
+.chat,
+.sidebar {
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.lanes {
+  flex: 1 1 280px;
+  min-width: 240px;
+  padding-right: 6px;
+}
+
+.chat {
+  display: flex;
+  flex: 0 1 360px;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 300px;
+  padding: 16px;
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius-panel);
+  background: var(--surface-1);
+}
+
+.chatTitle {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+/* The sidebar slides in from 24 px to the right (AgentSidebar.module.css); hide the overflow while it does. */
+.sidebar {
+  flex: 0 1 500px;
+  min-width: 420px;
+  overflow-x: hidden;
+  border-radius: var(--radius-panel);
+}
+
+/* Narrow screens: the sidebar takes the full width; its close button goes back to the board. */
+@media (max-width: 1099px) {
+  .lanes,
+  .chat {
+    display: none;
+  }
+
+  .sidebar {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+}

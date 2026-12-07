@@ -24,6 +24,19 @@
   min-width: 0;
 }
 
+/* An open item: the layout takes the rest of the window and the item view the rest of the page. */
+.fill {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.fill > .page {
+  flex: 1;
+  min-height: 0;
+}
+
 .bar {
   display: flex;
   flex-wrap: wrap;

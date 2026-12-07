@@ -11,3 +11,19 @@
   box-sizing: border-box;
   padding: 24px 36px;
 }
+
+/*
+ * A page that marks itself data-fill-window (an open item) stops at the window's height instead of growing
+ * with its content, so its panes can scroll on their own while the header stays in place.
+ */
+.shell:has([data-fill-window]) {
+  height: 100vh;
+  height: 100dvh;
+  min-height: 0;
+}
+
+.shell:has([data-fill-window]) .main {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}

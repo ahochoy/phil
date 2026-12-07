@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Link, NavLink, Outlet, useOutletContext, useParams } from "react-router";
+import { Link, NavLink, Outlet, useMatch, useOutletContext, useParams } from "react-router";
 import { api, type Project, type QueueItem } from "../api";
 import { projectTone } from "../board/model";
 import { ChatPanel } from "../components/ChatPanel";
@@ -56,9 +56,12 @@ const VIEWS = [
 /**
  * A project's frame: breadcrumbs in the header, the sub-nav, links to the repo and the ticket source, and a
  * Chat button that opens the project chat beside the page. The page itself renders in the outlet.
+ * An open item has the chat as one of its panes, so there the button and side panel are left out, and the
+ * layout fills the window so each pane can scroll on its own.
  */
 export function ProjectLayout() {
   const { id = "" } = useParams();
+  const itemView = useMatch("/projects/:id/items/:itemId") !== null;
   const [project, setProject] = useState<Project | null>(null);
   const [projectError, setProjectError] = useState<string | null>(null);
   const [missing, setMissing] = useState(false);
@@ -125,8 +128,12 @@ export function ProjectLayout() {
   const source = sourceLink(project, items ?? []);
   const context: ProjectContext | null = items ? { project, items, reload: () => void loadItems(), openChat: () => setChatOpen(true) } : null;
 
+  const showChat = chatOpen && !itemView;
+  const layoutClass = itemView ? `${styles.layout} ${styles.fill}` : showChat ? `${styles.layout} ${styles.withChat}` : styles.layout;
+
   return (
-    <div className={chatOpen ? `${styles.layout} ${styles.withChat}` : styles.layout}>
+    // data-fill-window tells the app shell to stop at the window's height (AppShell.module.css).
+    <div className={layoutClass} data-fill-window={itemView ? "" : undefined}>
       <div className={styles.page}>
         <div className={styles.bar}>
           <nav aria-label="Project views" className={styles.views}>
@@ -153,15 +160,17 @@ export function ProjectLayout() {
                 {source.label}
               </a>
             )}
-            <Button variant="outline" aria-expanded={chatOpen} onClick={() => setChatOpen((open) => !open)}>
-              Chat
-            </Button>
+            {!itemView && (
+              <Button variant="outline" aria-expanded={chatOpen} onClick={() => setChatOpen((open) => !open)}>
+                Chat
+              </Button>
+            )}
           </div>
         </div>
         {itemsError && <p className={styles.error}>{items ? `Couldn't refresh the items: ${itemsError}` : itemsError}</p>}
         {context ? <Outlet context={context} /> : !itemsError && <Loading text="Loading the board" />}
       </div>
-      {chatOpen && (
+      {showChat && (
         <aside aria-label="Project chat" className={styles.chat}>
           <div className={styles.chatHeader}>
             <h2 className={styles.chatTitle}># {project.name}</h2>
