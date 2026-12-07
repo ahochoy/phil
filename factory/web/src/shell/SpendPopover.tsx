@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
 import { Link } from "react-router";
-import { api, type LimitStatus, type Project, type SpendResponse } from "../api";
+import type { LimitStatus, SpendResponse } from "../api";
 import { formatUsd } from "../format";
 import { ProjectIcon } from "../ui/ProjectIcon";
+import { useProjects } from "../useProjects";
 import styles from "./SpendPopover.module.css";
 
 const percentOf = (spent: number, limit: number) => Math.min(100, (spent / limit) * 100);
@@ -25,17 +25,8 @@ function WeekRow({ week }: { week: LimitStatus }) {
  * spend API has no data for them.
  */
 export function SpendPopover({ spend, failed, thresholds, onNavigate }: { spend: SpendResponse | null; failed: boolean; thresholds: number[]; onNavigate: () => void }) {
-  const [projects, setProjects] = useState<Project[]>([]);
-  useEffect(() => {
-    let live = true;
-    api
-      .listProjects()
-      .then((list) => live && setProjects(list))
-      .catch(() => undefined); // Rows then show the name the ledger recorded, and no icon.
-    return () => {
-      live = false;
-    };
-  }, []);
+  // Loaded each time the popover opens. If that fails, rows show the name the ledger recorded, and no icon.
+  const { projects } = useProjects();
 
   if (!spend) {
     return <p className={styles.message}>{failed ? "Couldn't read the spend just now. It will try again shortly." : "Loading spend…"}</p>;

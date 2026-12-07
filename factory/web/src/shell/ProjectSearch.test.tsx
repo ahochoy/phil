@@ -1,29 +1,26 @@
 import { MantineProvider } from "@mantine/core";
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { describe, expect, it } from "vitest";
+import type { Project } from "../api";
 import { theme } from "../theme";
-import { project, stubFetch } from "../test/utils";
+import { project, stubFetch, type Stub } from "../test/utils";
 import { ProjectSearch } from "./ProjectSearch";
 
 function Where() {
   return <p data-testid="where">{useLocation().pathname}</p>;
 }
 
-function renderSearch() {
-  stubFetch({
-    "GET /api/projects": {
-      body: {
-        projects: [
-          { ...project, id: "p1", name: "Householder" },
-          { ...project, id: "p2", name: "Mediaplex", status: "paused" },
-          { ...project, id: "p3", name: "Hoarder archive", archivedAt: 1 },
-        ],
-      },
-    },
-  });
-  return render(
+const PROJECTS: Project[] = [
+  { ...project, id: "p1", name: "Householder" },
+  { ...project, id: "p2", name: "Mediaplex", status: "paused" },
+  { ...project, id: "p3", name: "Hoarder archive", archivedAt: 1 },
+];
+
+function renderSearch(route: Stub | (() => Stub) = { body: { projects: PROJECTS } }) {
+  const fetch = stubFetch({ "GET /api/projects": route });
+  render(
     <MantineProvider theme={theme} forceColorScheme="dark" env="test">
       <MemoryRouter initialEntries={["/"]}>
         <ProjectSearch />
@@ -33,9 +30,45 @@ function renderSearch() {
       </MemoryRouter>
     </MantineProvider>,
   );
+  return fetch;
 }
 
 describe("ProjectSearch", () => {
+  it("each focus reloads the projects: one created or archived since shows up or goes", async () => {
+    let projects = PROJECTS;
+    const fetch = renderSearch(() => ({ body: { projects } }));
+    const user = userEvent.setup();
+    const box = await screen.findByRole("combobox", { name: "Search projects" });
+    await user.type(box, "ho");
+    expect((await screen.findAllByRole("option")).map((o) => o.textContent)).toEqual(["Householder"]);
+    await user.keyboard("{Escape}");
+    await user.tab();
+
+    // Meanwhile Householder is archived and Hollyhock is added.
+    projects = [{ ...PROJECTS[0], archivedAt: 2 }, PROJECTS[1], { ...project, id: "p4", name: "Hollyhock" }];
+    await user.click(box);
+    await user.keyboard("ho");
+    await waitFor(() => expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["Hollyhock"]));
+    // Typing doesn't fetch again: one load on mount, then one per focus.
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("a failed first load is tried again on the next focus", async () => {
+    let fail = true;
+    renderSearch(() => (fail ? { status: 500, body: { error: "down" } } : { body: { projects: PROJECTS } }));
+    const user = userEvent.setup();
+    const box = await screen.findByRole("combobox", { name: "Search projects" });
+    await user.type(box, "ho");
+    expect(await screen.findByText("No active project matches")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await user.tab();
+
+    fail = false;
+    await user.click(box);
+    await user.keyboard("ho");
+    expect((await screen.findAllByRole("option")).map((o) => o.textContent)).toEqual(["Householder"]);
+  });
+
   it("search finds active projects only and opens the board", async () => {
     renderSearch();
     const user = userEvent.setup();

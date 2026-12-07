@@ -1,8 +1,9 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { useNavigate } from "react-router";
-import { api, type Project } from "../api";
+import type { Project } from "../api";
 import { isActiveProject } from "../board/model";
 import { ProjectIcon } from "../ui/ProjectIcon";
+import { useProjects } from "../useProjects";
 import styles from "./ProjectSearch.module.css";
 
 const MAX_OPTIONS = 8;
@@ -28,23 +29,15 @@ export function ProjectSearch() {
   const toggleRef = useRef<HTMLButtonElement>(null);
   // Set when Escape closes the narrow-screen field, so focus goes back to the button that opened it.
   const refocusToggle = useRef(false);
-  const [projects, setProjects] = useState<Project[]>([]);
+  // Loaded again each time the input gains focus (not per keystroke), so the list matches the projects as
+  // they are now. A failed load only means search finds nothing until the next focus.
+  const { projects: all, reload } = useProjects();
+  const projects = all.filter(isActiveProject);
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
   // Only matters on a narrow screen, where the input is hidden until the icon button is pressed.
   const [expanded, setExpanded] = useState(false);
-
-  useEffect(() => {
-    let live = true;
-    api
-      .listProjects()
-      .then((list) => live && setProjects(list.filter(isActiveProject)))
-      .catch(() => undefined); // Search then finds nothing; the rest of the page doesn't depend on it.
-    return () => {
-      live = false;
-    };
-  }, []);
 
   useEffect(() => {
     if (expanded) inputRef.current?.focus();
@@ -119,7 +112,10 @@ export function ProjectSearch() {
             setOpen(true);
             setActive(0);
           }}
-          onFocus={() => setOpen(true)}
+          onFocus={() => {
+            setOpen(true);
+            reload();
+          }}
           onBlur={() => {
             setOpen(false);
             setExpanded(false);
