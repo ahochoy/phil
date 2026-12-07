@@ -230,6 +230,15 @@ describe("rerunChecks", () => {
     expect((err as Error).message).toContain('"Actions: read and write"');
   });
 
+  test("a 403 for another reason fails with GitHub's own message, not a missing permission", async () => {
+    const message = "Unable to re-run this workflow run because it was created over a month ago. @octocat";
+    const { impl } = makeFetch(routes({ [`${API}/actions/runs/11/rerun-failed-jobs`]: () => json({ message }, 403) }));
+    const err = await rerunChecks(await fakeEnv(), "acme/widgets", 7, "failed", impl).catch((e: unknown) => e);
+    expect(err).not.toBeInstanceOf(GithubPermissionError);
+    // GitHub's text is made safe like other GitHub text shown to people: no @mention.
+    expect((err as Error).message).toBe("GitHub refused: Unable to re-run this workflow run because it was created over a month ago. @​octocat");
+  });
+
   test("throws a permission error naming Checks: read and write when a rerequest is refused", async () => {
     const { impl } = makeFetch(routes({ [`${API}/check-suites/22/rerequest`]: () => json({ message: "Resource not accessible by integration" }, 403) }));
     const err = await rerunChecks(await fakeEnv(), "acme/widgets", 7, "failed", impl).catch((e: unknown) => e);

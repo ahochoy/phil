@@ -4,6 +4,7 @@
 // part is reported in the text, naming the permission, and the other parts still show. Also the
 // rerun_checks change's GitHub calls (rerunChecks), which need Actions and Checks write.
 import type { Env } from "../env";
+import { ticketSafe } from "../ticket-sync/events";
 import { githubRepoApi } from "../tickets/github";
 
 /** Failed checks given annotations and a log tail; the rest are listed by name only. */
@@ -52,6 +53,19 @@ export class GithubPermissionError extends Error {
 function permissionError(permission: string, access: "read" | "read and write"): GithubPermissionError {
   const text = lacks(permission, access);
   return new GithubPermissionError(text[0].toUpperCase() + text.slice(1));
+}
+
+// GitHub's message when the app's installation lacks a permission. Any other 401 or 403 (a workflow run too
+// old to rerun, say) is not about a permission.
+const NOT_ACCESSIBLE = "Resource not accessible by integration";
+
+// The error for a refused call: the permission to add when GitHub says the app lacks one, or else GitHub's
+// own message, made safe as other GitHub text shown to people is.
+async function refusalError(response: Response, permission: string, access: "read" | "read and write"): Promise<Error> {
+  const body = (await response.json().catch(() => null)) as { message?: unknown } | null;
+  const message = typeof body?.message === "string" ? body.message : "";
+  if (message.includes(NOT_ACCESSIBLE)) return permissionError(permission, access);
+  return new Error(`GitHub refused: ${ticketSafe(message || `status ${response.status}`)}`);
 }
 
 // Log lines start with an ISO timestamp, and carry ANSI colour codes; both are noise to the model.
@@ -186,7 +200,7 @@ const PR_EVENTS = new Set(["pull_request", "pull_request_target"]);
 async function getPull(api: ReturnType<typeof githubRepoApi>, repo: string, prNumber: number): Promise<Pull> {
   const response = await api.api(`/repos/${repo}/pulls/${prNumber}`);
   if (response.status === 404) throw new Error(`No pull request #${prNumber} in ${repo}.`);
-  if (refused(response.status)) throw permissionError("Pull requests", "read");
+  if (refused(response.status)) throw await refusalError(response, "Pull requests", "read");
   return (await (await api.expectOk(response, "get pull request")).json()) as Pull;
 }
 
@@ -222,7 +236,7 @@ export async function failedChecks(env: Env, repo: string, prNumber: number, fet
  * check suites by asking GitHub to rerequest them. Only the PR's own runs and suites (prsRun, prsSuite):
  * a run a push to the branch started is left alone. Nothing still running is touched. A suite GitHub
  * won't rerequest for this app (422) is listed as skipped. A merged or closed PR is refused, and a
- * missing permission throws GithubPermissionError naming it.
+ * missing permission throws GithubPermissionError naming it; any other refusal throws GitHub's message.
  */
 export async function rerunChecks(env: Env, repo: string, prNumber: number, which: RerunWhich, fetchImpl: typeof fetch = fetch): Promise<RerunResult> {
   const gh = githubRepoApi(env, repo, fetchImpl);
@@ -234,7 +248,7 @@ export async function rerunChecks(env: Env, repo: string, prNumber: number, whic
   const wanted = (status: string, conclusion: string | null) => status === "completed" && (which === "all" || (conclusion !== null && FAILED.has(conclusion)));
 
   const runsResponse = await api(`/repos/${repo}/actions/runs?head_sha=${sha}&per_page=100`);
-  if (refused(runsResponse.status)) throw permissionError("Actions", "read and write");
+  if (refused(runsResponse.status)) throw await refusalError(runsResponse, "Actions", "read and write");
   const { workflow_runs: runs } = (await (await expectOk(runsResponse, "list workflow runs")).json()) as { workflow_runs: WorkflowRun[] };
   for (const run of runs) {
     if (!prsRun(run, pr)) continue;
@@ -246,13 +260,13 @@ export async function rerunChecks(env: Env, repo: string, prNumber: number, whic
     if (!wanted(run.status, run.conclusion)) continue;
     const path = which === "all" ? "rerun" : "rerun-failed-jobs";
     const response = await api(`/repos/${repo}/actions/runs/${run.id}/${path}`, { method: "POST" });
-    if (refused(response.status)) throw permissionError("Actions", "read and write");
+    if (refused(response.status)) throw await refusalError(response, "Actions", "read and write");
     await expectOk(response, "rerun workflow run");
     result.rerun.push(name);
   }
 
   const suitesResponse = await api(`/repos/${repo}/commits/${sha}/check-suites?per_page=100`);
-  if (refused(suitesResponse.status)) throw permissionError("Checks", "read and write");
+  if (refused(suitesResponse.status)) throw await refusalError(suitesResponse, "Checks", "read and write");
   const { check_suites: suites } = (await (await expectOk(suitesResponse, "list check suites")).json()) as { check_suites: CheckSuite[] };
   for (const suite of suites) {
     // Actions' suites were rerun above; a suite with no check runs is one an app never ran on this commit.
@@ -264,7 +278,7 @@ export async function rerunChecks(env: Env, repo: string, prNumber: number, whic
     }
     if (!wanted(suite.status, suite.conclusion)) continue;
     const response = await api(`/repos/${repo}/check-suites/${suite.id}/rerequest`, { method: "POST" });
-    if (refused(response.status)) throw permissionError("Checks", "read and write");
+    if (refused(response.status)) throw await refusalError(response, "Checks", "read and write");
     if (response.status === 422) {
       result.skipped.push(name);
       continue;
