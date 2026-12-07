@@ -2,22 +2,18 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import type { BudgetSettings as Budget } from "../api";
-import { renderRoute, spendResponse, stubFetch } from "../test/utils";
+import { enter, renderRoute, spendResponse, stubFetch } from "../test/utils";
 import { BudgetSettings } from "./BudgetSettings";
 
 const budget: Budget = { weekLimitUsd: 5, monthLimitUsd: 25, thresholds: [40, 60, 80, 90], timezone: "UTC" };
 
 describe("BudgetSettings", () => {
-  it("budget screen loads settings and spend, saves, and shows a 400 error", async () => {
-    let saved: Budget = budget;
-    let refuse = false;
-    const fetchMock = stubFetch({
-      "GET /api/settings/budget": () => ({ body: { budget: saved } }),
+  it("budget screen loads the settings and the spend", async () => {
+    stubFetch({
+      "GET /api/settings/budget": { body: { budget } },
       "GET /api/spend": { body: spendResponse() },
-      "PUT /api/settings/budget": () => (refuse ? { status: 400, body: { error: "weekLimitUsd: must be at most 10000" } } : { body: { budget: saved } }),
     });
     renderRoute(<BudgetSettings />, "/settings/budget");
-    const user = userEvent.setup();
 
     // Spend against each limit, with the reset time in the setting's timezone.
     const weekLine = (await screen.findByText("This week")).closest("p")!;
@@ -40,13 +36,27 @@ describe("BudgetSettings", () => {
     expect(screen.getByLabelText("Alert at (%)")).toHaveValue("40, 60, 80, 90");
     // (Mantine's Select holds the value in a visible and a hidden input.)
     expect(screen.getAllByDisplayValue("UTC").length).toBeGreaterThan(0);
+  });
 
-    // Save sends the edited values.
+  // Typing re-renders the whole page on every key, so the edit is a test of its own rather than a tail on the
+  // one above: on a busy machine the two together came close to the 5 s test limit.
+  it("Save sends the edited values, then shows the server's 400 under the form", async () => {
+    let saved: Budget = budget;
+    let refuse = false;
+    const fetchMock = stubFetch({
+      "GET /api/settings/budget": () => ({ body: { budget: saved } }),
+      "GET /api/spend": { body: spendResponse() },
+      "PUT /api/settings/budget": () => (refuse ? { status: 400, body: { error: "weekLimitUsd: must be at most 10000" } } : { body: { budget: saved } }),
+    });
+    renderRoute(<BudgetSettings />, "/settings/budget");
+    const user = userEvent.setup();
+
+    const weekly = await screen.findByLabelText("Weekly limit (USD)");
     saved = { ...budget, weekLimitUsd: 7.5, thresholds: [50, 90] };
-    await user.clear(screen.getByLabelText("Weekly limit (USD)"));
-    await user.type(screen.getByLabelText("Weekly limit (USD)"), "7.5");
+    await user.clear(weekly);
+    await enter(user, screen.getByLabelText("Weekly limit (USD)"), "7.5");
     await user.clear(screen.getByLabelText("Alert at (%)"));
-    await user.type(screen.getByLabelText("Alert at (%)"), "50, 90");
+    await enter(user, screen.getByLabelText("Alert at (%)"), "50, 90");
     await user.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(true));
     const put = fetchMock.mock.calls.find(([, init]) => init?.method === "PUT")!;
@@ -80,7 +90,7 @@ describe("BudgetSettings", () => {
     renderRoute(<BudgetSettings />, "/settings/budget");
     const user = userEvent.setup();
     await user.clear(await screen.findByLabelText("Alert at (%)"));
-    await user.type(screen.getByLabelText("Alert at (%)"), "40, abc");
+    await enter(user, screen.getByLabelText("Alert at (%)"), "40, abc");
     await user.click(screen.getByRole("button", { name: "Save" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Alert at: whole percentages separated by commas");
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(false);

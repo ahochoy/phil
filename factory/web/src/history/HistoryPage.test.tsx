@@ -23,7 +23,7 @@ function Where() {
 
 function renderGlobal(url = "/history") {
   return render(
-    <MantineProvider theme={theme} forceColorScheme="dark">
+    <MantineProvider theme={theme} forceColorScheme="dark" env="test">
       <MemoryRouter initialEntries={[url]}>
         <Where />
         <Routes>
@@ -82,7 +82,7 @@ describe("HistoryPage", () => {
       },
     });
     render(
-      <MantineProvider theme={theme} forceColorScheme="dark">
+      <MantineProvider theme={theme} forceColorScheme="dark" env="test">
         <MemoryRouter initialEntries={["/projects/p1/history"]}>
           <Routes>
             <Route path="/projects/:id" element={<ProjectLayout />}>

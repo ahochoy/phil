@@ -57,7 +57,7 @@ function Where() {
 /** /projects/new with the modal open, reached from /before; where it leads to only reports its address. */
 function renderAddRoutes() {
   return render(
-    <MantineProvider theme={theme} forceColorScheme="dark">
+    <MantineProvider theme={theme} forceColorScheme="dark" env="test">
       <MemoryRouter initialEntries={["/before", "/projects/new"]} initialIndex={1}>
         <Routes>
           <Route path="/before" element={<Where />} />

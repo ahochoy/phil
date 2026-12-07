@@ -1,14 +1,18 @@
 import { MantineProvider } from "@mantine/core";
 import { render } from "@testing-library/react";
+import type { UserEvent } from "@testing-library/user-event";
 import type { ReactElement } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { vi } from "vitest";
 import { theme } from "../theme";
 import type { Item, ModelCall, Project, Run, RunEvent, RunSummary, SpendResponse } from "../api";
 
+// Every test renders Mantine with env="test": no transitions (which run on real timers and slow a loaded
+// run down) and no floating "reference hidden" check (jsdom's elements have no size, so Mantine would hide
+// every popover). Test files with their own provider pass the same prop.
 export function renderRoute(element: ReactElement, path: string, url = path) {
   return render(
-    <MantineProvider theme={theme} forceColorScheme="dark">
+    <MantineProvider theme={theme} forceColorScheme="dark" env="test">
       <MemoryRouter initialEntries={[url]}>
         <Routes>
           <Route path={path} element={element} />
@@ -16,6 +20,16 @@ export function renderRoute(element: ReactElement, path: string, url = path) {
       </MemoryRouter>
     </MantineProvider>,
   );
+}
+
+/**
+ * Puts text into a field the way a paste does: one input event instead of one per character. Typing re-renders
+ * the whole form on every key, which on a busy machine pushed the long form tests past the 5 s limit; use
+ * `user.type` only where the keys themselves are what's under test.
+ */
+export async function enter(user: UserEvent, field: HTMLElement, text: string) {
+  await user.click(field);
+  await user.paste(text);
 }
 
 export type Stub = { status?: number; body: unknown };

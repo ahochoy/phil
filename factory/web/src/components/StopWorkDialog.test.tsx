@@ -18,7 +18,7 @@ function open() {
   const onClose = vi.fn();
   const onStopped = vi.fn();
   render(
-    <MantineProvider>
+    <MantineProvider env="test">
       <StopWorkDialog itemId="i1" itemKey="ENG-1" opened onClose={onClose} onStopped={onStopped} />
     </MantineProvider>,
   );

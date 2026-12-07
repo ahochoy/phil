@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { Project, TicketStatus, TicketSyncSettings } from "../api";
 import type { ProjectContext } from "../pages/ProjectLayout";
 import { theme } from "../theme";
-import { project, stubFetch } from "../test/utils";
+import { enter, project, stubFetch } from "../test/utils";
 import { ProjectSettingsPage } from "./ProjectSettingsPage";
 
 const statuses: TicketStatus[] = [
@@ -30,7 +30,7 @@ function renderSettings(current: Project = project) {
   const replaceProject = vi.fn();
   const context: ProjectContext = { project: current, items: [], reload: vi.fn(), openChat: vi.fn(), replaceProject };
   render(
-    <MantineProvider theme={theme} forceColorScheme="dark">
+    <MantineProvider theme={theme} forceColorScheme="dark" env="test">
       <MemoryRouter initialEntries={["/projects/p1/settings"]}>
         <Routes>
           <Route element={<Outlet context={context} />}>
@@ -140,7 +140,7 @@ describe("ProjectSettingsPage", () => {
     expect(screen.getByLabelText("Keep as is")).toBeDisabled();
 
     await user.clear(screen.getByLabelText("Name"));
-    await user.type(screen.getByLabelText("Name"), "Renamed");
+    await enter(user, screen.getByLabelText("Name"), "Renamed");
     await save();
     const body = await patched(fetchMock);
     expect(body.name).toBe("Renamed");
@@ -215,9 +215,9 @@ describe("ProjectSettingsPage", () => {
     expect(screen.getByLabelText("Model for readiness")).toHaveValue("model-x");
 
     await user.clear(screen.getByLabelText("Name"));
-    await user.type(screen.getByLabelText("Name"), "Renamed");
+    await enter(user, screen.getByLabelText("Name"), "Renamed");
     await user.selectOptions(screen.getByLabelText("Status"), "paused");
-    await user.type(screen.getByLabelText("Model for triage"), "model-y");
+    await enter(user, screen.getByLabelText("Model for triage"), "model-y");
     await save();
 
     expect(await patched(fetchMock)).toMatchObject({
@@ -237,14 +237,14 @@ describe("ProjectSettingsPage", () => {
     const user = userEvent.setup();
     expect(await screen.findByLabelText("Link name 1")).toHaveValue("Docs");
     await user.click(screen.getByRole("button", { name: "wave" }));
-    await user.type(screen.getByLabelText("Description"), "Chores and bills.");
+    await enter(user, screen.getByLabelText("Description"), "Chores and bills.");
     await user.clear(screen.getByLabelText("Instructions for Phil"));
-    await user.type(screen.getByLabelText("Instructions for Phil"), "Use pnpm.");
+    await enter(user, screen.getByLabelText("Instructions for Phil"), "Use pnpm.");
     await user.type(screen.getByLabelText("Spec"), " more");
     await user.type(screen.getByLabelText("Policy"), " more");
     await user.click(screen.getByRole("button", { name: "Add a link" }));
-    await user.type(screen.getByLabelText("Link name 2"), "Figma");
-    await user.type(screen.getByLabelText("Link URL 2"), "https://figma.com/x");
+    await enter(user, screen.getByLabelText("Link name 2"), "Figma");
+    await enter(user, screen.getByLabelText("Link URL 2"), "https://figma.com/x");
     await save();
     expect(await patched(fetchMock)).toMatchObject({
       icon: "wave",
@@ -264,8 +264,8 @@ describe("ProjectSettingsPage", () => {
     renderSettings();
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: "Add a link" }));
-    await user.type(screen.getByLabelText("Link name 1"), "Trick");
-    await user.type(screen.getByLabelText("Link URL 1"), "javascript:alert(1)");
+    await enter(user, screen.getByLabelText("Link name 1"), "Trick");
+    await enter(user, screen.getByLabelText("Link URL 1"), "javascript:alert(1)");
     await save();
     expect(await screen.findByRole("alert")).toHaveTextContent("A link must start with http:// or https://.");
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PATCH")).toBe(false);

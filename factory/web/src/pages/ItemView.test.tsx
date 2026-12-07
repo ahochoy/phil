@@ -16,7 +16,7 @@ function Where() {
 
 function renderAt(url: string) {
   return render(
-    <MantineProvider theme={theme} forceColorScheme="dark">
+    <MantineProvider theme={theme} forceColorScheme="dark" env="test">
       <MemoryRouter initialEntries={[url]}>
         <Routes>
           <Route path="/projects/:id" element={<ProjectLayout />}>

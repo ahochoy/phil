@@ -30,7 +30,7 @@ async function renderBoard(routes: Routes, { shell = false } = {}) {
     </Routes>
   );
   render(
-    <MantineProvider theme={theme} forceColorScheme="dark">
+    <MantineProvider theme={theme} forceColorScheme="dark" env="test">
       <MemoryRouter initialEntries={["/projects/p1"]}>{shell ? <AppShell>{tree}</AppShell> : tree}</MemoryRouter>
     </MantineProvider>,
   );
@@ -384,7 +384,7 @@ describe("Project layout", () => {
   it("says so when the project doesn't exist", async () => {
     stubFetch({ "GET /api/projects": { body: { projects: [] } }, ...itemsRoute([]) });
     render(
-      <MantineProvider theme={theme} forceColorScheme="dark">
+      <MantineProvider theme={theme} forceColorScheme="dark" env="test">
         <MemoryRouter initialEntries={["/projects/p1"]}>
           <Routes>
             <Route path="/projects/:id" element={<ProjectLayout />}>

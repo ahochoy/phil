@@ -4,14 +4,14 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 import { theme } from "../theme";
-import { project, stubFetch } from "../test/utils";
+import { enter, project, stubFetch } from "../test/utils";
 import { AddProjectModal } from "./AddProjectModal";
 
 function renderModal() {
   const onClose = vi.fn();
   const onCreated = vi.fn();
   render(
-    <MantineProvider theme={theme} forceColorScheme="dark">
+    <MantineProvider theme={theme} forceColorScheme="dark" env="test">
       <MemoryRouter>
         <AddProjectModal opened onClose={onClose} onCreated={onCreated} />
       </MemoryRouter>
@@ -70,9 +70,9 @@ describe("AddProjectModal", () => {
     });
     renderModal();
     const user = userEvent.setup();
-    await user.type(await screen.findByLabelText("Name"), "Acme");
-    await user.type(screen.getByLabelText("Repository issues"), "acme/app");
-    await user.type(screen.getByLabelText("Repository"), "acme/app");
+    await enter(user, await screen.findByLabelText("Name"), "Acme");
+    await enter(user, screen.getByLabelText("Repository issues"), "acme/app");
+    await enter(user, screen.getByLabelText("Repository"), "acme/app");
     await user.click(screen.getByRole("button", { name: "Create project" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent("another project already covers this source");
@@ -106,10 +106,10 @@ describe("AddProjectModal", () => {
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: "Linear" }));
     expect(screen.queryByLabelText("Repository issues")).not.toBeInTheDocument();
-    await user.type(screen.getByLabelText("Name"), "Acme");
-    await user.type(screen.getByLabelText("Repository"), "acme/app");
-    await user.type(screen.getByLabelText("Team or project"), project.sourceRef);
-    await user.type(screen.getByLabelText("Parent team"), project.sourceParentRef!);
+    await enter(user, screen.getByLabelText("Name"), "Acme");
+    await enter(user, screen.getByLabelText("Repository"), "acme/app");
+    await enter(user, screen.getByLabelText("Team or project"), project.sourceRef);
+    await enter(user, screen.getByLabelText("Parent team"), project.sourceParentRef!);
     await user.click(screen.getByRole("button", { name: "Create project" }));
     await waitFor(() => expect(onCreated).toHaveBeenCalledWith(expect.objectContaining({ id: "p9" })));
     expect(posted(fetchMock)).toMatchObject({ sourceKind: "linear", sourceRef: project.sourceRef, sourceParentRef: project.sourceParentRef });
@@ -119,18 +119,18 @@ describe("AddProjectModal", () => {
     const fetchMock = stubFetch({ "POST /api/projects": { body: { project: { ...project, id: "p9" } } } });
     const { onCreated } = renderModal();
     const user = userEvent.setup();
-    await user.type(await screen.findByLabelText("Name"), "Phil Console");
-    await user.type(screen.getByLabelText("Repository"), "acme/console");
-    await user.type(screen.getByLabelText("Repository issues"), "acme/console");
-    await user.type(screen.getByLabelText("Description"), "The web interface.");
+    await enter(user, await screen.findByLabelText("Name"), "Phil Console");
+    await enter(user, screen.getByLabelText("Repository"), "acme/console");
+    await enter(user, screen.getByLabelText("Repository issues"), "acme/console");
+    await enter(user, screen.getByLabelText("Description"), "The web interface.");
     await user.click(screen.getByRole("button", { name: "star" }));
-    await user.type(screen.getByLabelText("Instructions for Phil"), "Run npm test first.");
+    await enter(user, screen.getByLabelText("Instructions for Phil"), "Run npm test first.");
     await user.click(screen.getByRole("button", { name: "Add a link" }));
-    await user.type(screen.getByLabelText("Link name 1"), "Website");
-    await user.type(screen.getByLabelText("Link URL 1"), "https://philagent.dev");
+    await enter(user, screen.getByLabelText("Link name 1"), "Website");
+    await enter(user, screen.getByLabelText("Link URL 1"), "https://philagent.dev");
     await user.click(screen.getByRole("button", { name: "Add a link" }));
     await user.click(screen.getByRole("button", { name: "Add a link" }));
-    await user.type(screen.getByLabelText("Link name 3"), "Spare");
+    await enter(user, screen.getByLabelText("Link name 3"), "Spare");
     await user.click(screen.getByRole("button", { name: "Remove link 3" }));
     await user.click(screen.getByRole("button", { name: "Create project" }));
 
@@ -151,8 +151,8 @@ describe("AddProjectModal", () => {
     renderModal();
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: "Add a link" }));
-    await user.type(screen.getByLabelText("Link name 1"), "Trick");
-    await user.type(screen.getByLabelText("Link URL 1"), "javascript:alert(1)");
+    await enter(user, screen.getByLabelText("Link name 1"), "Trick");
+    await enter(user, screen.getByLabelText("Link URL 1"), "javascript:alert(1)");
     await user.click(screen.getByRole("button", { name: "Create project" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("A link must start with http:// or https://.");
     expect(screen.getByLabelText("Link URL 1")).toHaveAttribute("aria-invalid", "true");
@@ -164,7 +164,7 @@ describe("AddProjectModal", () => {
     renderModal();
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: "Add a link" }));
-    await user.type(screen.getByLabelText("Link URL 1"), "https://example.com");
+    await enter(user, screen.getByLabelText("Link URL 1"), "https://example.com");
     await user.click(screen.getByRole("button", { name: "Create project" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Give each link a name.");
     expect(fetchMock).not.toHaveBeenCalled();

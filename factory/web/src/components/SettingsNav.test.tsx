@@ -7,7 +7,7 @@ import { SettingsNav } from "./SettingsNav";
 
 function renderNav(current: "budget" | "notifications") {
   render(
-    <MantineProvider theme={theme} forceColorScheme="dark">
+    <MantineProvider theme={theme} forceColorScheme="dark" env="test">
       <MemoryRouter>
         <SettingsNav current={current} />
       </MemoryRouter>
