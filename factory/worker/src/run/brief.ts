@@ -19,12 +19,16 @@ const RULES =
  * edit or comment on it) in a block delimited by a fresh nonce, as data about the work, never
  * instructions.
  */
-export function piPrompt(plan: Plan, notes: Note[], feedback: string | null): string {
+export function piPrompt(plan: Plan, notes: Note[], feedback: string | null, revision = false): string {
   const n = nonce();
   const fromTicket = notes.filter((note) => note.from === "ticket");
   const parts: string[] = [];
   if (feedback === null) {
-    parts.push("You are working on a ticket for Phil, a software factory. Make the change in this repository.");
+    parts.push(
+      revision
+        ? "You are revising an open pull request for Phil, a software factory. The repository is on the pull request's branch; make this change on top of it."
+        : "You are working on a ticket for Phil, a software factory. Make the change in this repository.",
+    );
     parts.push(`Task: ${plan.task}`);
     parts.push(`Acceptance criteria:\n${plan.acceptanceCriteria.map((c) => `- ${c}`).join("\n")}`);
     if (plan.checkCommand) parts.push(`Check: \`${plan.checkCommand}\` must exit 0 when you are done. Run it yourself before finishing.`);
@@ -43,6 +47,24 @@ export function piPrompt(plan: Plan, notes: Note[], feedback: string | null): st
   }
   parts.push(RULES);
   return parts.join("\n\n");
+}
+
+/** What the plan of the build that opened a PR kept: its goal, and its install and check commands. */
+export type PriorPlan = { task: string; installCommand: string | null; checkCommand: string | null };
+
+/**
+ * A revision's plan, in place of Phil's planning: the task is the instruction (the user's, from the
+ * chat), done when the instruction is and the pull request's goal (`goal`) still holds. The install and
+ * check commands are the ones the build that opened the PR used, if it kept a plan.
+ */
+export function revisionPlan(instruction: string, goal: string, prior: PriorPlan | null): Plan {
+  return {
+    task: instruction,
+    acceptanceCriteria: ["The instruction is done.", `The pull request's goal still holds: ${goal}`],
+    installCommand: prior?.installCommand ?? null,
+    checkCommand: prior?.checkCommand ?? null,
+    question: null,
+  };
 }
 
 export const piPaths = (round: number) => ({

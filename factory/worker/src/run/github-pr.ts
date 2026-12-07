@@ -1,5 +1,6 @@
 // What a build run needs from GitHub beyond git itself: whether a branch exists, the repo's default
-// branch, and opening (and later reading) the pull request. Plus the PR's description.
+// branch, opening (and later reading) the pull request, and a revision's comment on it. Plus the PR's
+// description.
 import type { Env } from "../env";
 import type { Plan } from "../judge/judge";
 import { githubRepoApi } from "../tickets/github";
@@ -17,6 +18,8 @@ export interface PrClient {
     n: number,
   ): Promise<{ state: "open" | "closed"; merged: boolean; closedAt?: number | null; headRef?: string; url?: string }>;
   defaultBranch(repo: string): Promise<string>;
+  // A comment on pull request `n` (as on any issue).
+  commentOnPullRequest(repo: string, n: number, body: string): Promise<void>;
 }
 
 /** The PR client over the GitHub App's installation token for each repo. */
@@ -67,6 +70,10 @@ export function githubPrClient(env: Env, fetchImpl: typeof fetch = fetch): PrCli
       const { api, expectOk } = client(repo);
       const info = (await (await expectOk(await api(`/repos/${repo}`), "repo lookup")).json()) as { default_branch: string };
       return info.default_branch;
+    },
+    async commentOnPullRequest(repo, n, body) {
+      const { api, expectOk } = client(repo);
+      await expectOk(await api(`/repos/${repo}/issues/${n}/comments`, { method: "POST", body: { body } }), "pull request comment");
     },
   };
 }

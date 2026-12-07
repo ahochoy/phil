@@ -23,6 +23,8 @@ import { modelFor } from "../../src/model/client";
 import { AS_AGENT, BASE_GIT, ISOLATED_GIT, SWEEP_COMMAND, inOwnGroup } from "../../src/run/commands";
 import type { NotifyEvent } from "../../src/notify/notifier";
 import type { PrClient } from "../../src/run/github-pr";
+import type { PriorPlan } from "../../src/run/brief";
+import type { RevisionEnded } from "../../src/run/contract";
 import type { RunAgent } from "../../src/run/run-agent";
 import type { Ticket } from "../../src/tickets/types";
 import allErrors from "../fixtures/pi/all-errors.jsonl?raw";
@@ -38,6 +40,8 @@ const FUTURE = Date.now() + 365 * 24 * 3600_000;
 const BASE = "b".repeat(40);
 const TREE = "a".repeat(40);
 const COMMIT = "c".repeat(40);
+// The cloned commit's own tree (an empty commit's).
+const BASE_TREE = "e".repeat(40);
 const PI_PGID = 4242;
 
 beforeAll(async () => {
@@ -90,7 +94,15 @@ type Opts = {
   title?: string;
   // A database fault thrown once during start(); start's error is then in `startError`.
   startFault?: Fault;
+  // A revision of the item's open PR #7 (branch phil/hh-7) instead of a build.
+  revision?: { instruction?: string; emptyCommit?: boolean };
+  // The plan the item's build that opened PR #7 kept (planCheck); null when it kept none.
+  priorPlan?: PriorPlan | null;
 };
+
+const INSTRUCTION = "Fix the lint errors in checkout.ts.\nKeep the tickbox where it is.";
+const HEAD_REF = "phil/hh-7";
+const PR_URL = "https://github.com/o/r/pull/7";
 
 type Fault = (sql: string, params: unknown[]) => boolean;
 
@@ -126,9 +138,14 @@ async function setup(opts: Opts = {}) {
     externalUrl: ticket.url,
     title: ticket.title,
   });
-  await setItem(db, item.id, { state: "ready", path: opts.path ?? "quick" });
+  await setItem(db, item.id, { state: opts.revision ? "pr_open" : "ready", path: opts.path ?? "quick" });
   await appendEvent(db, item.id, "checked", { ready: true, questions: [], missing: [], summary: "Gift wrap at checkout." });
-  const run = await createRun(db, item, { attempt: 1, budgetUsd: 5, branch: null });
+  // A revision follows the build that opened PR #7 (attempt 1).
+  const opened = opts.revision ? await createRun(db, item, { attempt: 1, budgetUsd: 5, branch: HEAD_REF }) : null;
+  if (opened) await updateRun(db, opened.id, { status: "pr_open", prNumber: 7, prUrl: PR_URL, prState: "open", branchPushed: true });
+  const run = opts.revision
+    ? await createRun(db, item, { attempt: 2, budgetUsd: 5, branch: HEAD_REF, kind: "revision", prNumber: 7, prUrl: PR_URL, prState: "open" })
+    : await createRun(db, item, { attempt: 1, budgetUsd: 5, branch: null });
 
   const adapter = new CommentingAdapter();
   adapter.tickets = [ticket];
@@ -172,6 +189,7 @@ async function setup(opts: Opts = {}) {
     prompts: [] as string[],
     pushBranch: [] as (string | null)[],
     pushSha: [] as (string | null)[],
+    pushFrom: [] as (string | null)[],
   };
   let agentRef: RunAgent | null = null;
   const kv = () => (agentRef as unknown as { ctx: DurableObjectState }).ctx.storage.kv;
@@ -186,6 +204,7 @@ async function setup(opts: Opts = {}) {
   sandbox
     .script("rm -rf /workspace/repo /workspace/base.git", {})
     .script(`${BASE_GIT} rev-parse HEAD`, { stdout: `${BASE}\n` })
+    .script(`${BASE_GIT} rev-parse ${BASE}^{tree}`, { stdout: `${BASE_TREE}\n` })
     .script(`${ISOLATED_GIT} clone -q --no-hardlinks`, {})
     .script(`${AS_AGENT} /usr/bin/git checkout`, {})
     .script(catAsAgent, (command, _o, box) => {
@@ -233,6 +252,7 @@ async function setup(opts: Opts = {}) {
     .script(`${BASE_GIT} push`, () => {
       seen.pushBranch.push(kv().get<string>("pushBranch") ?? null);
       seen.pushSha.push(kv().get<string>("pushSha") ?? null);
+      seen.pushFrom.push(kv().get<string>("pushFrom") ?? null);
       if (crash.push) {
         crash.push = false;
         throw new Error("connection lost after the push");
@@ -281,7 +301,8 @@ async function setup(opts: Opts = {}) {
 
   const branches = new Set(opts.existingBranches ?? []);
   const prs: { repo: string; head: string; base: string; title: string; body: string; draft: boolean }[] = [];
-  const githubFaults = { defaultBranch: false };
+  const prComments: { repo: string; n: number; body: string }[] = [];
+  const githubFaults = { defaultBranch: false, comment: false };
   // Run inside the agent's own calls, to interleave an RPC mid-await.
   const during: { defaultBranch?: () => Promise<void>; onFinished?: () => Promise<void> } = {};
   const github: PrClient = {
@@ -305,10 +326,18 @@ async function setup(opts: Opts = {}) {
       }
       return "main";
     },
+    async commentOnPullRequest(repo, n, body) {
+      if (githubFaults.comment) throw new Error("GitHub comment failed: 502");
+      prComments.push({ repo, n, body });
+    },
   };
 
   const clock = { t: FUTURE };
   const finished: string[] = [];
+  // What each ending told the project about a revision (nothing for a build).
+  const revisionsEnded: RevisionEnded[] = [];
+  // The runs whose kept plan the agent asked for (planCheck).
+  const planAsked: string[] = [];
   const notified: NotifyEvent[] = [];
   // The projects the run agent poked to deliver ticket updates.
   const poked: string[] = [];
@@ -330,20 +359,28 @@ async function setup(opts: Opts = {}) {
       adapter: async () => adapter,
       now: () => clock.t,
       db: agentDb,
-      onFinished: async (projectId) => {
+      onFinished: async (projectId, ended) => {
         finished.push(projectId);
+        if (ended) revisionsEnded.push(ended);
         const hook = during.onFinished;
         during.onFinished = undefined;
         await hook?.();
       },
+      runAgent: (runId) => ({
+        async planCheck() {
+          planAsked.push(runId);
+          return opts.priorPlan === undefined ? { task: PLAN.task, installCommand: "npm ci", checkCommand: "npm test" } : opts.priorPlan;
+        },
+      }),
     };
   });
+  const input = opts.revision ? { revision: { instruction: opts.revision.instruction ?? INSTRUCTION, emptyCommit: opts.revision.emptyCommit ?? false } } : undefined;
   let startError: string | null = null;
   if (opts.startFault) {
     dbFaults.push(opts.startFault);
-    startError = await thrownBy(stub, (a) => a.start(run.id));
+    startError = await thrownBy(stub, (a) => a.start(run.id, input));
   } else {
-    await stub.start(run.id);
+    await stub.start(run.id, input);
   }
 
   const alarm = () => runDurableObjectAlarm(stub);
@@ -383,6 +420,10 @@ async function setup(opts: Opts = {}) {
     calls,
     ledger,
     prs,
+    prComments,
+    revisionsEnded,
+    planAsked,
+    opened,
     clock,
     finished,
     notified,
@@ -2227,6 +2268,217 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect(t.prs).toHaveLength(1);
       expect(t.finished).toEqual([t.project.id]);
     });
+  });
+
+  describe("a revision of an open PR", () => {
+    const itemState = async (t: Awaited<ReturnType<typeof setup>>) => (await getItem(db, t.item.id))?.state;
+    const pushes = (t: Awaited<ReturnType<typeof setup>>) => t.commands().filter((c) => c.startsWith(`${BASE_GIT} push`));
+
+    test("clones the PR's branch, skips the plan, pushes a fast-forward and comments on the PR; the item goes back to pr_open", async () => {
+      const t = await setup({ revision: {} });
+      await t.drive();
+
+      // Setup: the PR's own branch, cloned and checked out (never created).
+      expect(t.sandbox.execs[0].command).toBe(
+        "rm -rf /workspace/repo /workspace/base.git /workspace/base.index && " +
+          `${ISOLATED_GIT} clone -q --bare --depth 50 --branch '${HEAD_REF}' https://github.com/o/r.git /workspace/base.git && chmod 700 /workspace/base.git`,
+      );
+      const checkout = t.commands().find((c) => c.includes("checkout")) as string;
+      expect(checkout).toBe(`${AS_AGENT} /usr/bin/git checkout -q '${HEAD_REF}'`);
+      expect(checkout).not.toContain(" -b ");
+
+      // No plan: the task is the instruction, the acceptance the instruction and the PR's goal, and the
+      // check the one the build that opened the PR used.
+      expect(t.calls.plan).toHaveLength(0);
+      expect(t.planAsked).toEqual([t.opened?.id]);
+      expect(t.seen.prompts[0]).toContain(`Task: ${INSTRUCTION}`);
+      expect(t.seen.prompts[0]).toContain(`- The instruction is done.\n- The pull request's goal still holds: ${PLAN.task}`);
+      expect(t.seen.prompts[0]).toContain("Check: `npm test` must exit 0");
+      expect(t.commands()).toContain(inOwnGroup("npm ci", 600));
+      expect(t.calls.review).toHaveLength(1);
+
+      // The commit's parent is the PR's head; the push moves the PR's branch from it to the commit.
+      expect(t.commands().find((c) => c.startsWith("GIT_AUTHOR_NAME=phil"))).toContain(`commit-tree ${TREE} -p ${BASE} -m 'HHA-1: Fix the lint errors in checkout.ts.'`);
+      expect(pushes(t)).toEqual([`${BASE_GIT} push https://github.com/o/r.git ${COMMIT}:refs/heads/${HEAD_REF}`]);
+      expect(t.seen.pushBranch).toEqual([HEAD_REF]);
+      expect(t.seen.pushSha).toEqual([COMMIT]);
+      expect(t.seen.pushFrom).toEqual([BASE]);
+      expect(await t.storage("pushFrom")).toBeUndefined();
+
+      expect(t.prComments).toEqual([{ repo: "o/r", n: 7, body: "Pushed ccccccc: Fix the lint errors in checkout.ts." }]);
+      expect(t.prs).toHaveLength(0);
+      expect(await t.current()).toMatchObject({ status: "pr_open", outcome: "Pushed ccccccc to PR #7", prNumber: 7, prUrl: PR_URL, branch: HEAD_REF });
+      expect(await itemState(t)).toBe("pr_open");
+      expect(await t.feed()).not.toContain("Stage: Plan");
+
+      // None of the build's ticket updates or emails: the project tells the ticket (and the chat).
+      expect(await t.queuedKeys()).toEqual([]);
+      expect(t.notified).toEqual([]);
+      expect(t.finished).toEqual([t.project.id]);
+      expect(t.revisionsEnded).toEqual([
+        {
+          runId: t.run.id,
+          itemId: t.item.id,
+          attempt: 2,
+          prNumber: 7,
+          instruction: INSTRUCTION,
+          outcome: "pushed",
+          sha: COMMIT,
+          // The agent's own last words: the chat report quotes them.
+          summary: "Fixed the bug; one unrelated test still fails.",
+        },
+      ]);
+    });
+
+    test("with no plan kept by the build that opened the PR: no check, and the goal is the ticket's title", async () => {
+      const t = await setup({ revision: {}, priorPlan: null });
+      await t.drive();
+      expect(t.seen.prompts[0]).toContain("- The pull request's goal still holds: Gift wrap");
+      expect(t.seen.prompts[0]).not.toContain("Check:");
+      expect(t.calls.review[0]).toMatchObject({ checkRan: false, checkSkipped: "no check command" });
+      expect(await t.current()).toMatchObject({ status: "pr_open" });
+    });
+
+    test("a PR branch that's gone fails the run, and the item stays pr_open", async () => {
+      const t = await setup({ revision: {} });
+      t.sandbox.scriptFirst("rm -rf /workspace/repo /workspace/base.git", {
+        exitCode: 128,
+        stderr: `warning: Could not find remote branch ${HEAD_REF} to clone.\nfatal: Remote branch ${HEAD_REF} not found in upstream origin\n`,
+      });
+      await t.drive();
+      expect(await t.current()).toMatchObject({ status: "failed", outcome: "The pull request's branch is gone." });
+      expect(await itemState(t)).toBe("pr_open");
+      expect(await t.queuedKeys()).toEqual([]);
+      expect(t.notified).toEqual([]);
+      expect(t.revisionsEnded).toEqual([
+        { runId: t.run.id, itemId: t.item.id, attempt: 2, prNumber: 7, instruction: INSTRUCTION, outcome: "failed", reason: "The pull request's branch is gone." },
+      ]);
+    });
+
+    test("an empty diff ends with no changes needed: nothing pushed, the item back at pr_open", async () => {
+      const t = await setup({ revision: {} });
+      t.sandbox.scriptFirst(`${BASE_GIT} diff `, { stdout: "" });
+      await t.drive();
+      expect(pushes(t)).toEqual([]);
+      expect(t.calls.review).toHaveLength(0);
+      expect(t.prComments).toEqual([]);
+      expect(await t.current()).toMatchObject({ status: "pr_open", outcome: "No changes were needed." });
+      expect(await itemState(t)).toBe("pr_open");
+      expect(t.revisionsEnded).toEqual([{ runId: t.run.id, itemId: t.item.id, attempt: 2, prNumber: 7, instruction: INSTRUCTION, outcome: "no_changes" }]);
+    });
+
+    test("an empty commit retriggers CI without launching the agent", async () => {
+      const t = await setup({ revision: { instruction: "Retrigger CI", emptyCommit: true } });
+      await t.drive();
+      expect(t.launches()).toHaveLength(0);
+      expect(t.calls.review).toHaveLength(0);
+      expect(t.planAsked).toEqual([]);
+      expect(t.commands().find((c) => c.startsWith("GIT_AUTHOR_NAME=phil"))).toContain(
+        `commit-tree ${BASE_TREE} -p ${BASE} -m 'Retrigger CI (requested in chat)'`,
+      );
+      expect(t.seen.pushFrom).toEqual([BASE]);
+      expect(t.seen.pushSha).toEqual([COMMIT]);
+      expect(t.prComments).toEqual([{ repo: "o/r", n: 7, body: "Pushed ccccccc: Retrigger CI" }]);
+      expect(await t.current()).toMatchObject({ status: "pr_open", outcome: "Pushed ccccccc to PR #7" });
+      expect(await itemState(t)).toBe("pr_open");
+      expect(t.revisionsEnded).toEqual([{ runId: t.run.id, itemId: t.item.id, attempt: 2, prNumber: 7, instruction: "Retrigger CI", outcome: "pushed", sha: COMMIT }]);
+    });
+
+    test("an empty commit whose sandbox is lost before the push clones afresh and pushes, still without the agent", async () => {
+      const t = await setup({ revision: { instruction: "Retrigger CI", emptyCommit: true } });
+      await t.until(async () => (await t.storage("step")) === "pr");
+      t.sandbox.lose();
+      await t.drive();
+      expect(t.commands().filter((c) => c.startsWith("rm -rf /workspace/repo"))).toHaveLength(2);
+      expect(t.launches()).toHaveLength(0);
+      expect(t.calls.review).toHaveLength(0);
+      expect(pushes(t)).toHaveLength(1);
+      expect(await t.current()).toMatchObject({ status: "pr_open", outcome: "Pushed ccccccc to PR #7" });
+    });
+
+    test("a push refused because the branch moved fails the run with the user's next step; no failed label or email", async () => {
+      const t = await setup({ revision: {} });
+      t.sandbox.scriptFirst(`${BASE_GIT} push`, {
+        exitCode: 1,
+        stderr: ` ! [rejected]        ${COMMIT} -> ${HEAD_REF} (non-fast-forward)\nerror: failed to push some refs\n`,
+      });
+      await t.drive();
+      expect(await t.current()).toMatchObject({ status: "failed", outcome: "Someone pushed to the branch while I worked; ask me again." });
+      expect(await itemState(t)).toBe("pr_open");
+      expect(await t.queuedKeys()).toEqual([]);
+      expect(t.notified).toEqual([]);
+      expect(t.prComments).toEqual([]);
+      expect(t.revisionsEnded).toMatchObject([{ outcome: "failed", reason: "Someone pushed to the branch while I worked; ask me again." }]);
+    });
+
+    test("a PR comment GitHub refuses doesn't undo the push", async () => {
+      const t = await setup({ revision: {} });
+      t.githubFaults.comment = true;
+      await t.drive();
+      expect(await t.current()).toMatchObject({ status: "pr_open", outcome: "Pushed ccccccc to PR #7" });
+      expect(t.revisionsEnded).toMatchObject([{ outcome: "pushed", sha: COMMIT }]);
+    });
+
+    test("a Stop ends the run stopped, and the item goes back to pr_open", async () => {
+      const t = await setup({ revision: {}, logs: { 1: "hang" } });
+      await t.until(() => t.launches().length === 1);
+      await t.stub.stop("user");
+      await t.drive();
+      expect(await t.current()).toMatchObject({ status: "stopped", outcome: "Stopped by you" });
+      expect(await itemState(t)).toBe("pr_open");
+      expect(pushes(t)).toEqual([]);
+      expect(await t.queuedKeys()).toEqual([]);
+      expect(t.revisionsEnded).toEqual([
+        { runId: t.run.id, itemId: t.item.id, attempt: 2, prNumber: 7, instruction: INSTRUCTION, outcome: "stopped", reason: "Stopped by you" },
+      ]);
+    });
+
+    test("a revision can fail although its run has the PR's number (the never-fail rule is for a build that opened a PR)", async () => {
+      const t = await setup({ revision: {}, logs: { 1: allErrors } });
+      await t.drive();
+      expect(await t.current()).toMatchObject({ status: "failed", prNumber: 7 });
+      expect((await t.current()).outcome).toMatch(/^Coding agent failed/);
+      expect(await itemState(t)).toBe("pr_open");
+      expect(t.revisionsEnded).toMatchObject([{ outcome: "failed" }]);
+    });
+
+    test("a budget pause leaves the item building and tells the ticket nothing", async () => {
+      const t = await setup({ revision: {}, logs: { 1: budget402 } });
+      await updateRun(db, t.run.id, { spentUsd: 5 });
+      await t.drive();
+      expect(await t.current()).toMatchObject({ status: "needs_you", questionKind: "budget" });
+      expect(await itemState(t)).toBe("building");
+      expect(await t.queuedKeys()).toEqual([]);
+      expect(t.revisionsEnded).toEqual([]);
+    });
+
+    test("an ending that is reported again after the project missed it", async () => {
+      const t = await setup({ revision: {} });
+      let refused = 1;
+      t.during.onFinished = async () => {
+        if (refused-- > 0) throw new Error("Network connection lost.");
+      };
+      await t.drive();
+      // The first report failed: finishing up was tried again, and the second one went through.
+      expect(t.revisionsEnded).toHaveLength(2);
+      expect(await t.storage("step")).toBe("done");
+      expect(await t.current()).toMatchObject({ status: "pr_open" });
+    });
+
+    test("a run that ends after a later attempt exists leaves the item to that attempt", async () => {
+      const t = await setup({ revision: {}, logs: { 1: allErrors } });
+      await createRun(db, t.item, { attempt: 3, budgetUsd: 5, branch: null });
+      await setItem(db, t.item.id, { state: "ready" });
+      await t.drive();
+      expect(await itemState(t)).toBe("ready");
+    });
+  });
+
+  test("planCheck gives the plan a build kept: its goal and its commands", async () => {
+    const t = await setup();
+    expect(await t.stub.planCheck()).toBeNull();
+    await t.drive();
+    expect(await t.stub.planCheck()).toEqual({ task: PLAN.task, installCommand: "npm ci", checkCommand: "npm test" });
   });
 
   test("an alarm for a run that no longer exists stops without re-arming", async () => {

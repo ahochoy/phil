@@ -48,6 +48,9 @@ function fakeGithub(states: Map<number, { state: "open" | "closed"; merged: bool
     async defaultBranch() {
       throw new Error("not used");
     },
+    async commentOnPullRequest() {
+      throw new Error("not used");
+    },
   };
   return { github, looked };
 }

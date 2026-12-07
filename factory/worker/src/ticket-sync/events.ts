@@ -94,6 +94,24 @@ export function revisionStoppedUpdates(itemId: string, stopId: string): NewUpdat
 }
 
 /**
+ * A revision run ended: one comment (revisionEndComment's), made fit for the ticket; the status and labels
+ * stay. Keyed by the run, so an ending reported again adds nothing.
+ */
+export function revisionEndedUpdates(itemId: string, runId: string, comment: string): NewUpdate[] {
+  return [{ key: `item:${itemId}:revision-end:${runId}:comment`, kind: "comment", body: ticketSafe(comment) }];
+}
+
+/** The first line of a revision's instruction, for a comment. */
+export function instructionLine(instruction: string): string {
+  return (instruction.trim().split("\n")[0] ?? "").trim();
+}
+
+/** What a pushed revision says, on the PR and the ticket: "Pushed <short sha>: <instruction, first line>". */
+export function revisionPushedText(sha: string, instruction: string): string {
+  return `Pushed ${sha.slice(0, 7)}: ${instructionLine(instruction)}`;
+}
+
+/**
  * The ticket ended Phil's work (closed, or the phil label removed): the building and PR labels go, then the
  * comment. Keyed by the webhook's delivery, so a redelivery adds nothing.
  */

@@ -60,6 +60,16 @@ export async function recoverLostSandbox(h: RunHost, ctx: StepCtx, step: Step): 
   }
 
   let next: Step;
+  // A revision's empty commit has no round or review: a fresh setup (which records the tree again)
+  // goes straight back to the push.
+  const emptyCommit = run.kind === "revision" && h.kv.get<{ emptyCommit: boolean }>("revision")?.emptyCommit === true;
+  if (emptyCommit) {
+    h.kv.put("afterSetup", "pr" satisfies Step);
+    h.kv.put("startCount", startCount);
+    h.kv.delete("recovering");
+    await h.next("setup");
+    return true;
+  }
   if (!restored) {
     if (run.stage === "review" || run.stage === "pr") await enterStage(h, run, "build");
     next = "setup";

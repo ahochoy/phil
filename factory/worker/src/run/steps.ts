@@ -21,6 +21,22 @@
 //   pr       kill every agent process, commit the reviewed tree with plumbing in Phil's repo, push
 //            exactly that commit (the only moment pushBranch and pushSha are set), open the PR
 //
+// A revision run (kind `revision`, kv `revision`: the chat's instruction, or only an empty commit)
+// changes an open PR on its own branch (run.branch, the PR's head ref). Each step branches on the kind:
+//   setup    clones that branch (`--branch`, so baseSha is the PR's head) and checks it out (no -b); a
+//            branch GitHub no longer has fails the run "The pull request's branch is gone."; for an
+//            empty commit the tree to commit is baseSha's own
+//   plan     skipped: revisionPlan (brief.ts) makes the task the instruction, with the install and
+//            check commands of the plan the build that opened the PR kept (RunHost.priorPlan)
+//   launch, wait, review   as for a build; review's diff (baseSha..tree) holding nothing ends the run
+//            "No changes were needed." (pr_open, nothing pushed). An empty commit skips them: setup goes
+//            straight to pr.
+//   pr       `revised`: commits with parent baseSha and pushes it to the PR's branch as a fast-forward
+//            (pushFrom = baseSha too: the outbound gate allows only moving the branch from it), comments
+//            "Pushed <sha>: <instruction>" on the PR and ends pr_open; no PR is opened. A push GitHub
+//            refuses because the branch moved fails the run "Someone pushed to the branch while I worked;
+//            ask me again."
+//
 // A plan question or review "ask" pauses the run as "Needs you" (host.pause), as does a refused budget
 // (a BudgetReachedError, handled by the agent, or Pi's 402) and a refused factory budget (a
 // FactoryBudgetError, or a round with a call the Ledger refused); the run resumes at the step that paused.
@@ -52,11 +68,13 @@
 //   piLog                             how much of the current round's log the feed has, and has seen
 //   treeSha, concerns                 the reviewed tree; concerns for the PR body
 //   commitSha, pushTarget, pushed, pushBranch, pushSha, pr   the pr step's progress
+//   revision, pushFrom, summary, prCommented   a revision: what it does (start's input); the commit
+//                                     its push moves the branch from; the agent's last words; the PR's comment went
 //   pausing, pauseFed, resumeRequested  a pause's progress; started again before it was applied (run-agent.ts)
 //   holdsSlot                         the run holds the project's build slot (run-agent.ts)
 //   starting, startFed                a start not yet fully written; its feed line went (run-agent.ts)
 //   stopKill                          stopped: finishing up kills the agent first (run-agent.ts)
-//   ending, prQueued, failQueued, prFeed   the ending's progress (run-agent.ts)
+//   ending, prQueued, failQueued, prFeed, revisionReported   the ending's progress (run-agent.ts)
 import { FactoryBudgetUnavailableError, refusalText } from "../budget/hold";
 import type { Refusal } from "../budget/ledger";
 import {
@@ -75,8 +93,9 @@ import type { SqlDb } from "../db/sql";
 import type * as judgeModule from "../judge/judge";
 import type { Note, Plan, RunJudgeDeps } from "../judge/judge";
 import { describeError, modelFor } from "../model/client";
+import { instructionLine, revisionPushedText } from "../ticket-sync/events";
 import type { TicketAdapter } from "../tickets/types";
-import { piLaunch, piPaths, piPrompt, piScript } from "./brief";
+import { type PriorPlan, piLaunch, piPaths, piPrompt, piScript, revisionPlan } from "./brief";
 import {
   AS_AGENT,
   BASE_DIR,
@@ -90,6 +109,7 @@ import {
   killGroup,
   shellQuote,
 } from "./commands";
+import type { Revision } from "./contract";
 import { type PrCheck, type PrClient, githubSafe, prBody } from "./github-pr";
 import { parsePiLog, settledFeed } from "./pi-log";
 import type { ExecResult, SandboxClient } from "./sandbox";
@@ -121,6 +141,8 @@ export type RunHost = {
   github: PrClient;
   adapter(project: Project): Promise<TicketAdapter>;
   judgeDeps(run: Run, item: Item, project: Project): Promise<RunJudgeDeps>;
+  /** For a revision: what the plan of the build that opened its PR kept, or null if there is none. */
+  priorPlan(run: Run): Promise<PriorPlan | null>;
   /** Stores the next step and arms the alarm for it. */
   next(step: Step, delayMs?: number): Promise<void>;
   /** Records a terminal state; the agent then finishes up (comment, sandbox, the project's slot). */
@@ -174,6 +196,13 @@ const MAX_SUFFIX = 50;
 const EXEC_SLACK_S = 30;
 const WORKSPACE = "/workspace";
 const REVIEWED_REF = "refs/phil/reviewed";
+// A branch name that is safe on a command line and in a refspec.
+const SAFE_BRANCH = /^[\w./-]+$/;
+const EMPTY_COMMIT_MESSAGE = "Retrigger CI (requested in chat)";
+const BRANCH_MOVED = "Someone pushed to the branch while I worked; ask me again.";
+// What git says when GitHub (or git itself, from the advertised refs) refuses a push that isn't a fast-forward.
+const NOT_FAST_FORWARD = /non-fast-forward|fetch first|stale info/;
+const SUMMARY_CHARS = 1000;
 const PHIL_EMAIL = "phil@users.noreply.github.com";
 const COMMIT_ENV = `GIT_AUTHOR_NAME=phil GIT_AUTHOR_EMAIL=${PHIL_EMAIL} GIT_COMMITTER_NAME=phil GIT_COMMITTER_EMAIL=${PHIL_EMAIL}`;
 
@@ -197,7 +226,7 @@ export function runStep(h: RunHost, step: Exclude<Step, "pause" | "finish" | "do
     case "review":
       return review(h, ctx);
     case "pr":
-      return pr(h, ctx);
+      return ctx.run.kind === "revision" ? revised(h, ctx) : pr(h, ctx);
   }
 }
 
@@ -237,8 +266,11 @@ function stored<T>(h: RunHost, key: string): T {
 
 // ---------- Steps ----------
 
-async function setup(h: RunHost, { run, item, project, sandbox }: StepCtx): Promise<void> {
+async function setup(h: RunHost, ctx: StepCtx): Promise<void> {
+  const { run, item, project, sandbox } = ctx;
   if (!REPO_PATTERN.test(project.repo)) throw new RunFailure(`The project's repo "${project.repo}" isn't owner/repo`);
+  // A revision works on its PR's own branch, which it must have been started with.
+  const revision = run.kind === "revision" ? revisionOf(h, run) : null;
   const branch = run.branch ?? branchFor(item.externalKey);
   if (run.branch === null) {
     await updateRun(h.db, run.id, { branch });
@@ -249,14 +281,17 @@ async function setup(h: RunHost, { run, item, project, sandbox }: StepCtx): Prom
   const after = h.kv.get<Step>("afterSetup");
   h.kv.put("startCount", (await sandbox.start()).startCount);
   // Phil's clone: a bare repo only root can read. A replayed setup clears what an earlier attempt left.
+  // A revision clones its PR's branch, so the work starts from the PR's head.
+  const fromBranch = revision ? ` --branch ${shellQuote(branch)}` : "";
   const clone = await sh(
     sandbox,
     `rm -rf ${REPO_DIR} ${BASE_DIR} ${BASE_INDEX} && ` +
-      `${ISOLATED_GIT} clone -q --bare --depth 50 https://github.com/${project.repo}.git ${BASE_DIR} && chmod 700 ${BASE_DIR}`,
+      `${ISOLATED_GIT} clone -q --bare --depth 50${fromBranch} https://github.com/${project.repo}.git ${BASE_DIR} && chmod 700 ${BASE_DIR}`,
     { timeoutS: CLONE_TIMEOUT_S },
   );
   if (clone.exitCode !== 0) {
     await feed(h, run, "error", `git clone: ${tail(clone.stderr.trim(), STDERR_CHARS)}`);
+    if (revision && /Remote branch .* not found/.test(clone.stderr)) throw new RunFailure("The pull request's branch is gone.");
     throw new RunFailure(`Clone failed (exit ${clone.exitCode})`);
   }
   // The commit the work starts from: reviews diff against it and the PR's commit has it as parent,
@@ -273,17 +308,59 @@ async function setup(h: RunHost, { run, item, project, sandbox }: StepCtx): Prom
     { timeoutS: CLONE_TIMEOUT_S },
   );
   if (tree.exitCode !== 0) throw new RunFailure(`Couldn't prepare the working tree (exit ${tree.exitCode})`);
-  const checkout = await sh(sandbox, `${AS_AGENT} /usr/bin/git checkout -q -b ${shellQuote(branch)}`, { cwd: REPO_DIR });
-  if (checkout.exitCode !== 0) throw new RunFailure(`Couldn't create branch ${branch} (exit ${checkout.exitCode})`);
+  // A build creates its branch; a revision checks out the PR's (the clone's own).
+  const checkout = await sh(sandbox, `${AS_AGENT} /usr/bin/git checkout -q ${revision ? "" : "-b "}${shellQuote(branch)}`, { cwd: REPO_DIR });
+  if (checkout.exitCode !== 0) {
+    throw new RunFailure(revision ? `Couldn't check out branch ${branch} (exit ${checkout.exitCode})` : `Couldn't create branch ${branch} (exit ${checkout.exitCode})`);
+  }
+  if (revision?.emptyCommit) {
+    // The empty commit's tree is the PR head's own: nothing changes but the commit.
+    const own = await sh(sandbox, `${BASE_GIT} rev-parse ${baseSha}^{tree}`);
+    const treeSha = own.stdout.trim();
+    if (own.exitCode !== 0 || !SHA.test(treeSha)) throw new RunFailure("Couldn't read the cloned commit's tree");
+    h.kv.put("treeSha", treeSha);
+  }
   if (after) {
     await h.next(after);
     h.kv.delete("afterSetup");
     return;
   }
+  if (revision) return startRevision(h, ctx, revision);
   await feed(h, run, "phil", `Branch ${branch} created`);
   h.kv.put("repoFiles", await readRepoFiles(sandbox));
   await enterStage(h, run, "plan");
   await h.next("plan");
+}
+
+/** A revision run's revision (kv `revision`, from start); one started without it fails. */
+function revisionOf(h: RunHost, run: Run): Revision {
+  const revision = h.kv.get<Revision>("revision");
+  if (!revision) throw new RunFailure("This revision was started without its instruction");
+  if (run.branch === null || run.prNumber === null || !SAFE_BRANCH.test(run.branch) || run.branch.startsWith("-")) {
+    throw new RunFailure(`The pull request's branch ${run.branch ?? "(none)"} can't be used`);
+  }
+  return revision;
+}
+
+/**
+ * A revision after its setup, in place of the plan: an empty commit goes straight to the push; otherwise
+ * the task is the instruction (revisionPlan), and the PR's goal and commands come from the plan of the
+ * build that opened it, or, with none kept, the ticket's title and no commands.
+ */
+async function startRevision(h: RunHost, { run, item }: StepCtx, revision: Revision): Promise<void> {
+  await feed(h, run, "phil", `Branch ${run.branch} checked out`);
+  if (revision.emptyCommit) {
+    h.kv.put("plan", revisionPlan(revision.instruction, item.title, null));
+    await feed(h, run, "phil", "Empty commit to retrigger CI: no coding agent");
+    await enterStage(h, run, "pr");
+    return h.next("pr");
+  }
+  const prior = await h.priorPlan(run);
+  const thePlan = revisionPlan(revision.instruction, prior?.task ?? item.title, prior);
+  h.kv.put("plan", thePlan);
+  await feed(h, run, "phil", `Revising PR #${run.prNumber}: the instruction is the task`);
+  await enterStage(h, run, "build");
+  await h.next(thePlan.installCommand ? "install" : "launch");
 }
 
 async function plan(h: RunHost, { run, item, project }: StepCtx): Promise<void> {
@@ -327,7 +404,7 @@ async function launch(h: RunHost, { run, project, sandbox }: StepCtx): Promise<v
     if (h.kv.get<boolean>("hold")) return h.pause({ status: "held", kind: null, question: null, resume: "launch" });
     const paths = piPaths(round);
     const brief = roundBrief(h, relaunch);
-    await sandbox.writeFile(paths.prompt, piPrompt(stored<Plan>(h, "plan"), brief.notes, brief.feedback));
+    await sandbox.writeFile(paths.prompt, piPrompt(stored<Plan>(h, "plan"), brief.notes, brief.feedback, run.kind === "revision"));
     // Stopped during the write: no token is minted after the stop revoked the grants.
     if (ended(h)) return;
     // A token valid only for this round: the outbound handler swaps it for the real key.
@@ -399,6 +476,8 @@ async function wait(h: RunHost, { run, sandbox }: StepCtx): Promise<void> {
   // it): not the agent's failure. The round runs again after the agent's step retry.
   const unavailable = !result.ok && budget === null && factory === null && h.kv.get<boolean>("ledgerUnavailable") === true;
   if (!result.ok && budget === null && factory === null && !unavailable) throw new RunFailure(`Coding agent failed: ${result.error}`);
+  // A revision's chat report quotes the agent's last words (its summary of the change).
+  if (result.ok && run.kind === "revision") h.kv.put("summary", result.finalText.trim().slice(0, SUMMARY_CHARS));
   // Between rounds: no agent process left, then what a resumed run needs is saved.
   await stopAgent(h, run, sandbox);
   await snapshot(h, run, sandbox);
@@ -518,7 +597,8 @@ async function snapshot(h: RunHost, run: Run, sandbox: SandboxClient): Promise<v
   if (tooLarge) await feed(h, run, "phil", "Snapshot skipped (repo too large); a lost sandbox will restart this round from a fresh clone");
 }
 
-async function review(h: RunHost, { run, item, project, sandbox }: StepCtx): Promise<void> {
+async function review(h: RunHost, ctx: StepCtx): Promise<void> {
+  const { run, item, project, sandbox } = ctx;
   const thePlan = stored<Plan>(h, "plan");
   const skipped = h.kv.get<string | null>("checkSkipped") ?? null;
   // Why the check didn't run goes to the review too: an install that failed isn't a missing command.
@@ -564,7 +644,12 @@ async function review(h: RunHost, { run, item, project, sandbox }: StepCtx): Pro
   if (gitlink) throw new RunFailure(`The agent added or changed a submodule at ${shownPath(gitlink.slice(gitlink.indexOf("\t") + 1))}`);
   const diff = await sh(sandbox, `${BASE_GIT} diff --no-ext-diff --no-textconv --text ${baseSha} ${treeSha}`);
   if (diff.exitCode !== 0) throw new RunFailure(`Couldn't read the diff (exit ${diff.exitCode})`);
-  if (diff.stdout.trim() === "") throw new RunFailure("No changes made");
+  if (diff.stdout.trim() === "") {
+    // A revision that changed nothing isn't a failure: the PR stays as it was.
+    // (Stopped meanwhile: the stop stands.)
+    if (run.kind === "revision") return ended(h) ? undefined : h.end(ctx, "pr_open", "No changes were needed.");
+    throw new RunFailure("No changes made");
+  }
 
   const rounds = maxRounds(item.path);
   const verdict = await h.judge.review(await h.judgeDeps(run, item, project), {
@@ -632,10 +717,40 @@ async function pr(h: RunHost, ctx: StepCtx): Promise<void> {
   await h.end(ctx, "pr_open", `PR #${opened.number} opened`);
 }
 
+/**
+ * A revision's pr step: no new PR. The reviewed tree (or, for an empty commit, the PR head's own) is
+ * committed onto the PR's head and pushed to its branch; then a comment on the PR says so, and the run
+ * ends pr_open. The comment is best effort: once the commit is on the PR, nothing undoes it.
+ */
+async function revised(h: RunHost, ctx: StepCtx): Promise<void> {
+  const { run, item, project } = ctx;
+  const revision = revisionOf(h, run);
+  const message = revision.emptyCommit ? EMPTY_COMMIT_MESSAGE : githubSafe(`${item.externalKey}: ${instructionLine(revision.instruction)}`.slice(0, 200));
+  if (!h.kv.get<boolean>("pushed")) await commitAndPush(h, ctx, message);
+  // Stopped meanwhile: no comment (and no push, unless it had already gone through).
+  if (ended(h)) return;
+  const sha = stored<string>(h, "commitSha");
+  const prNumber = run.prNumber as number;
+  if (!h.kv.get<boolean>("prCommented")) {
+    try {
+      await h.github.commentOnPullRequest(project.repo, prNumber, githubSafe(revisionPushedText(sha, revision.instruction)));
+    } catch (err) {
+      // For Phil's developers; the run's feed says so too. The ticket and the chat still hear of the push.
+      console.error("run.pr_comment_failed", { runId: run.id, error: describeError(err) });
+      await feed(h, run, "error", `Couldn't comment on PR #${prNumber}`);
+    }
+    await feed(h, run, "phil", `Pushed ${sha.slice(0, 7)} to PR #${prNumber}`);
+    h.kv.put("prCommented", true);
+  }
+  await h.end(ctx, "pr_open", `Pushed ${sha.slice(0, 7)} to PR #${prNumber}`);
+}
+
 // Kills every agent process, commits the reviewed tree with plumbing in Phil's repo (no hooks, no
-// signing program) and pushes exactly that commit.
+// signing program) and pushes exactly that commit: a build to a new branch (pushTarget), a revision to
+// its PR's branch as a fast-forward from the cloned commit.
 async function commitAndPush(h: RunHost, ctx: StepCtx, message: string): Promise<void> {
   const { run, project, sandbox } = ctx;
+  const revision = run.kind === "revision";
   const treeSha = stored<string>(h, "treeSha");
   const baseSha = stored<string>(h, "baseSha");
   // The repo goes into a command line below.
@@ -654,11 +769,14 @@ async function commitAndPush(h: RunHost, ctx: StepCtx, message: string): Promise
     commitSha = sha;
   }
 
-  const branch = await pushTarget(h, ctx);
+  // A revision's branch is the PR's (checked by revisionOf), never suffixed.
+  const branch = revision ? (run.branch as string) : await pushTarget(h, ctx);
   if (!(await stillWanted(h, ctx))) return;
   // The outbound handler allows a push only while pushBranch is set, and only one creating that branch
-  // at pushSha. A stop revokes both; once stopped, they're never set again.
+  // at pushSha (a revision: only one moving it from pushFrom to pushSha). A stop revokes them all; once
+  // stopped, they're never set again. Nothing is awaited between these writes.
   if (ended(h)) return;
+  if (revision) h.kv.put("pushFrom", baseSha);
   h.kv.put("pushBranch", branch);
   h.kv.put("pushSha", commitSha);
   let push: ExecResult;
@@ -669,10 +787,13 @@ async function commitAndPush(h: RunHost, ctx: StepCtx, message: string): Promise
   } finally {
     h.kv.delete("pushBranch");
     h.kv.delete("pushSha");
+    h.kv.delete("pushFrom");
   }
   if (push.exitCode !== 0) {
     if (ended(h)) return; // refused because the run was stopped mid-push
     await feed(h, run, "error", `git push: ${tail(push.stderr.trim(), STDERR_CHARS)}`);
+    // The PR's branch moved since the clone: not overwritten, and the user can ask again.
+    if (revision && NOT_FAST_FORWARD.test(push.stderr)) throw new RunFailure(BRANCH_MOVED);
     throw new RunFailure(`Push failed (exit ${push.exitCode})`);
   }
   h.kv.put("pushed", true);
@@ -697,7 +818,7 @@ async function pushTarget(h: RunHost, { run, project }: StepCtx): Promise<string
     run.branch = branch;
     await feed(h, run, "phil", `Branch ${base} already exists on GitHub; using ${branch}`);
   }
-  if (!/^[\w./-]+$/.test(branch)) throw new RunFailure(`Branch name ${branch} isn't safe to push`);
+  if (!SAFE_BRANCH.test(branch)) throw new RunFailure(`Branch name ${branch} isn't safe to push`);
   h.kv.put("pushTarget", branch);
   return branch;
 }

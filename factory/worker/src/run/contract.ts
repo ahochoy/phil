@@ -29,7 +29,30 @@ export const STOP_OUTCOMES: Record<StopReason, string> = {
  * for: the instruction for the development agent, and whether to push only an empty commit (to retrigger
  * CI) instead of launching the agent. A build gets nothing.
  */
-export type RunStartInput = { revision?: { instruction: string; emptyCommit: boolean } };
+export type RunStartInput = { revision?: Revision };
+
+/** What a revision run does: the development agent's instruction, or only an empty commit (to retrigger CI). */
+export type Revision = { instruction: string; emptyCommit: boolean };
+
+/**
+ * How a revision run ended, as the RunAgent tells the project (runFinished) once the ending is applied:
+ * - pushed: a commit went onto the PR's branch (`sha`; `summary` is the development agent's own last
+ *   words, untrusted, absent for an empty commit)
+ * - no_changes: the agent found nothing to change; nothing was pushed
+ * - failed, stopped: `reason` is the run's outcome
+ * The project keeps who asked for it (its revision entry, matched by `attempt`).
+ */
+export type RevisionEnded = {
+  runId: string;
+  itemId: string;
+  attempt: number;
+  prNumber: number;
+  instruction: string;
+  outcome: "pushed" | "no_changes" | "failed" | "stopped";
+  sha?: string;
+  reason?: string;
+  summary?: string;
+};
 
 /**
  * How a request to a run went. A refusal ("This run isn't waiting for an answer") is the user's to

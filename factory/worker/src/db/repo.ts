@@ -510,6 +510,11 @@ export async function setItemStateUnlessDropped(db: SqlDb, id: string, state: It
   await db.run("UPDATE items SET state = ?, updated_at = ? WHERE id = ? AND state != 'dropped'", [state, Date.now(), id]);
 }
 
+/** Moves the item to `to` only while it is `from` (a revision's end: building back to pr_open). */
+export async function setItemStateFrom(db: SqlDb, id: string, from: ItemState, to: ItemState): Promise<void> {
+  await db.run("UPDATE items SET state = ?, updated_at = ? WHERE id = ? AND state = ?", [to, Date.now(), id, from]);
+}
+
 // ---------- Events and usage ----------
 
 export async function appendEvent(

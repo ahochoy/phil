@@ -1,5 +1,13 @@
 import { describe, expect, test } from "vitest";
-import { buildFailedUpdates, buildStartedUpdates, needsYouUpdates, prOpenedUpdates, retryUpdates, ticketSafe } from "../../src/ticket-sync/events";
+import {
+  buildFailedUpdates,
+  buildStartedUpdates,
+  needsYouUpdates,
+  prOpenedUpdates,
+  retryUpdates,
+  revisionEndedUpdates,
+  ticketSafe,
+} from "../../src/ticket-sync/events";
 
 describe("ticketSafe", () => {
   test.each([
@@ -102,6 +110,15 @@ describe("ticket events", () => {
       { key: "item:item-9:retry:rq-1:unlabel", kind: "remove_label", label: "phil-failed" },
       { key: "item:item-9:retry:rq-1:comment", kind: "comment", body: "Retrying." },
     ]);
+  });
+
+  test("a revision's end is one comment, made fit for the ticket, keyed by the run; the status and labels stay", () => {
+    expect(revisionEndedUpdates("item-9", "run-3", "Revision stopped.")).toEqual([
+      { key: "item:item-9:revision-end:run-3:comment", kind: "comment", body: "Revision stopped." },
+    ]);
+    expect(revisionEndedUpdates("item-9", "run-3", "Revision failed: boom ghp_abcdefghijklmnopqrstuvwxyz, ask @bob")[0]).toMatchObject({
+      body: expect.stringMatching(/^Revision failed: boom \[redacted\], ask @​bob$/),
+    });
   });
 
   // Each "a" starts a candidate scheme; an unbounded scheme scanned to the end from each was quadratic.

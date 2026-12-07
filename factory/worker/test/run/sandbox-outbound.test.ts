@@ -23,6 +23,7 @@ const STATE: RunOutboundState = {
   roundToken: "round-1",
   pushBranch: "phil/item-1",
   pushSha: "c".repeat(40),
+  pushFrom: "d".repeat(40),
   buildModel: "test/pi-model",
   budgetLeftUsd: 4,
 };
@@ -71,6 +72,7 @@ describe("SandboxOutbound context", () => {
       roundToken: "round-1",
       pushBranch: "phil/item-1",
       pushSha: "c".repeat(40),
+      pushFrom: "d".repeat(40),
       buildModel: "test/pi-model",
     });
     expect(await ctx.reserveModelCall(0.32)).toEqual({ ok: true, id: "res-1" });
@@ -151,14 +153,22 @@ describe("RunAgent outbound state", () => {
         roundToken: null,
         pushBranch: null,
         pushSha: null,
+        pushFrom: null,
         buildModel: "anthropic/claude-sonnet-5.5",
         budgetLeftUsd: 5,
       });
       state.storage.kv.put("roundToken", "round-xyz");
       state.storage.kv.put("pushBranch", "phil/one");
       state.storage.kv.put("pushSha", "c".repeat(40));
+      state.storage.kv.put("pushFrom", "d".repeat(40));
       await agent.recordAgentCall({ ...USAGE, costUsd: 1.25 }, "none");
-      expect(await agent.outboundContext()).toMatchObject({ roundToken: "round-xyz", pushBranch: "phil/one", pushSha: "c".repeat(40), budgetLeftUsd: 3.75 });
+      expect(await agent.outboundContext()).toMatchObject({
+        roundToken: "round-xyz",
+        pushBranch: "phil/one",
+        pushSha: "c".repeat(40),
+        pushFrom: "d".repeat(40),
+        budgetLeftUsd: 3.75,
+      });
       expect(await agent.budgetLeftUsd()).toBe(3.75);
 
       // The round's model is the one Pi was launched with: a settings change mid-round doesn't refuse
@@ -170,7 +180,7 @@ describe("RunAgent outbound state", () => {
       // Stopped in the database (the project couldn't reach the agent): no grant is honoured from
       // here, even with the agent's own storage still holding them.
       await updateRun(db, run.id, { status: "stopped", outcome: "Ticket closed" });
-      expect(await agent.outboundContext()).toMatchObject({ roundToken: null, pushBranch: null, pushSha: null });
+      expect(await agent.outboundContext()).toMatchObject({ roundToken: null, pushBranch: null, pushSha: null, pushFrom: null });
     });
 
     const calls = await listModelCalls(db, item.id);

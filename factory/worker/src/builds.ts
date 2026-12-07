@@ -45,6 +45,7 @@ import {
   listRuns,
   nextQueuedItem,
   setItem,
+  setItemStateFrom,
   setItemStateUnlessDropped,
   updateRun,
 } from "./db/repo";
@@ -52,11 +53,18 @@ import { refusalText } from "./budget/hold";
 import type { LedgerPort, Refusal } from "./budget/ledger";
 import { averageBuildCostUsd } from "./db/budget";
 import type { SqlDb } from "./db/sql";
-import { type NewUpdate, enqueueStatements, supersedeForwardStatusesStatement } from "./db/ticket-updates";
-import { retryUpdates, revisionQueuedUpdates, revisionStoppedUpdates, stopUpdates } from "./ticket-sync/events";
+import { type NewUpdate, enqueueStatements, enqueueTicketUpdates, supersedeForwardStatusesStatement } from "./db/ticket-updates";
+import {
+  retryUpdates,
+  revisionEndedUpdates,
+  revisionPushedText,
+  revisionQueuedUpdates,
+  revisionStoppedUpdates,
+  stopUpdates,
+} from "./ticket-sync/events";
 import type { Note } from "./judge/judge";
 import { describeError } from "./model/client";
-import { LIVE_STATUSES, type RunReply, type RunStartInput, STOP_OUTCOMES, type StopReason } from "./run/contract";
+import { LIVE_STATUSES, type RevisionEnded, type RunReply, type RunStartInput, STOP_OUTCOMES, type StopReason } from "./run/contract";
 import type { PrClient } from "./run/github-pr";
 import { branchFor } from "./run/steps";
 
@@ -317,6 +325,38 @@ export async function forgetRevision(storage: DurableObjectStorage, itemId: stri
   await storage.delete(REVISION + itemId);
 }
 
+/** What the ticket hears when a revision ends (the spec's table). */
+export function revisionEndComment(ended: RevisionEnded): string {
+  switch (ended.outcome) {
+    case "pushed":
+      return revisionPushedText(ended.sha ?? "", ended.instruction);
+    case "no_changes":
+      return "Revision made no changes.";
+    case "failed":
+      return `Revision failed: ${ended.reason ?? "unknown"}`;
+    case "stopped":
+      return "Revision stopped.";
+  }
+}
+
+/**
+ * A revision run ended (the RunAgent's runFinished): the ticket gets its comment (keyed by the run, so a
+ * report sent again adds nothing), and the item's revision request is forgotten if it is this run's (one
+ * it followed: a request queued after the run ended follows it, and is kept). Returns the request it
+ * forgot, or null (already forgotten, or not this run's).
+ */
+export async function endRevision(d: BuildDeps, projectId: string, ended: RevisionEnded): Promise<RevisionRequest | null> {
+  const item = await getItem(d.db, ended.itemId);
+  if (item && item.projectId === projectId) {
+    await enqueueTicketUpdates(d.db, item, revisionEndedUpdates(item.id, ended.runId, revisionEndComment(ended)), d.now());
+  }
+  const request = await d.storage.get<RevisionRequest>(REVISION + ended.itemId);
+  const mine = request !== undefined && request.after < ended.attempt;
+  if (mine) await d.storage.delete(REVISION + ended.itemId);
+  await d.deliverTicketUpdates(projectId);
+  return mine ? request : null;
+}
+
 /**
  * Queues a revision of the item's open PR, asked for in a chat. Only a pr_open item with no live run and
  * no revision already waiting; and only while GitHub says the PR is open (it also gives the PR's branch
@@ -435,10 +475,12 @@ async function endRun(d: BuildDeps, run: Run, reason: StopReason): Promise<boole
 }
 
 // Only a live run is ended here, in one statement: an ending the run reached meanwhile (a PR opened,
-// a failure, its own stop) is never overwritten, and then nor is its item's state.
+// a failure, its own stop) is never overwritten, and then nor is its item's state. A revision's item
+// goes back to its open PR (if it is still building), whatever stopped it.
 async function endInDatabase(d: BuildDeps, run: Run, reason: StopReason): Promise<void> {
   const ended = await updateRun(d.db, run.id, { status: "stopped", outcome: STOP_OUTCOMES[reason], endedAt: d.now() }, [...LIVE_STATUSES]);
-  if (ended && reason === "user") await setItemStateUnlessDropped(d.db, run.itemId, "stopped");
+  if (ended && run.kind === "revision") await setItemStateFrom(d.db, run.itemId, "building", "pr_open");
+  else if (ended && reason === "user") await setItemStateUnlessDropped(d.db, run.itemId, "stopped");
 }
 
 // True if a stop still can't reach its run.
@@ -586,7 +628,8 @@ export type StopWork = {
  * The user's Stop on a pr_open item whose revision still waits for the slot stops only the revision: the
  * request goes, the item leaves the build queue and stays pr_open (a revision never strands an open PR),
  * and the ticket hears "Revision stopped.", with no status or label change. Any other stop also forgets a
- * waiting revision, so it can't block the next one.
+ * waiting revision, so it can't block the next one. A stop (not an ending of the ticket) of a revision
+ * under way likewise stops only that run; its RunAgent's ending does the rest.
  */
 export async function stopWork(d: BuildDeps, projectId: string, itemId: string, s: StopWork): Promise<BuildResult> {
   const item = await getItem(d.db, itemId);
@@ -607,6 +650,15 @@ export async function stopWork(d: BuildDeps, projectId: string, itemId: string, 
     return ok();
   }
   if (waitingRevision) await d.storage.delete(REVISION + item.id);
+  // A revision under way (running or paused): only it is stopped, as for one still waiting. Its ending
+  // puts the item back at pr_open and tells the ticket "Revision stopped."; the ticket's status and labels
+  // stay. A ticket that moved keeps the status it moved to, recorded as Phil's own (as below).
+  if (run && run.kind === "revision" && LIVE_STATUSES.has(run.status) && !s.ended) {
+    await endRun(d, run, "user");
+    if (s.by === "ticket") await setItem(d.db, item.id, { lastWrittenStatus: s.statusId });
+    await appendEvent(d.db, item.id, "revision_stopped", { by: s.by });
+    return ok();
+  }
   // A deleted ticket's run ends as for a closed one.
   const reason: StopReason = !s.ended ? "user" : s.ended.reason === "unlabeled" ? "unlabeled" : "closed";
   if (run && LIVE_STATUSES.has(run.status)) await endRun(d, run, reason);

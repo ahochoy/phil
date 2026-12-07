@@ -99,6 +99,7 @@ import { runTriage } from "./graphs/triage";
 import * as judgeModule from "./judge/judge";
 import { describeError } from "./model/client";
 import { type NotifyEvent, notifierFor, notify } from "./notify/notifier";
+import type { RevisionEnded } from "./run/contract";
 import { type PrClient, githubPrClient } from "./run/github-pr";
 import { deliverDue } from "./ticket-sync/delivery";
 import { type TicketSyncSettings, resolveTicketSync } from "./ticket-sync/mapping";
@@ -270,10 +271,24 @@ export class ProjectAgent extends DurableObject<Env> {
 
   /**
    * A run of the project gave up the build slot (it paused or ended). Not a count: the slot is
-   * rescanned and filled if free.
+   * rescanned and filled if free. A revision run's ending comes with how it ended (`ended`), which is
+   * handled first (onRevisionEnded); the RunAgent sends it again until this returns, so its handling is
+   * safe to repeat.
    */
-  runFinished(projectId: string): Promise<void> {
-    return this.onBuilds(projectId, (d) => builds.pumpBuilds(d, projectId));
+  runFinished(projectId: string, ended?: RevisionEnded): Promise<void> {
+    return this.onBuilds(projectId, async (d) => {
+      if (ended) await this.onRevisionEnded(d, projectId, ended);
+      await builds.pumpBuilds(d, projectId);
+    });
+  }
+
+  /**
+   * A revision run ended: its request is forgotten and the ticket told how it went (builds.endRevision).
+   * The chat report and the PR's sync hang off here too (the request, while it is still kept, names the
+   * chat that asked).
+   */
+  private async onRevisionEnded(d: builds.BuildDeps, projectId: string, ended: RevisionEnded): Promise<void> {
+    await builds.endRevision(d, projectId, ended);
   }
 
   /**

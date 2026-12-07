@@ -73,6 +73,7 @@ function makeCtx(overrides: Partial<OutboundCtx> = {}) {
     roundToken: ROUND,
     pushBranch: "phil/run-1",
     pushSha: "a".repeat(40),
+    pushFrom: null,
     buildModel: "m",
     // A price list that has one model; any other gets the fallback, as prices.ts does.
     priceOf: async (model) => (model === "anthropic/claude-sonnet-5.5" ? { in: 2e-6, out: 1e-5, cacheRead: 1e-7, cacheWrite: 2.5e-6 } : FALLBACK_PRICE),
@@ -274,6 +275,34 @@ describe("handleOutbound: git push", () => {
       adv.impl,
     );
     expect(info.status).toBe(403);
+  });
+
+  test("a revision's push may only move its PR branch from the recorded commit to the reviewed one", async () => {
+    const C40 = "c".repeat(40);
+    // pushFrom A (the PR's head when cloned), pushSha B (the revision's commit).
+    const revision = { pushBranch: "phil/hh-7", pushSha: B40, pushFrom: A40 };
+    const allowed = await push(pushBody([`${A40} ${B40} refs/heads/phil/hh-7`]), revision);
+    expect(allowed.response.status).toBe(200);
+    expect(allowed.forwarded).toHaveLength(1);
+
+    const cases: Record<string, string> = {
+      create: pushBody([`${Z40} ${B40} refs/heads/phil/hh-7`]),
+      "from another commit": pushBody([`${C40} ${B40} refs/heads/phil/hh-7`]),
+      "to another commit": pushBody([`${A40} ${C40} refs/heads/phil/hh-7`]),
+      "another branch": pushBody([`${A40} ${B40} refs/heads/main`]),
+      delete: pushBody([`${A40} ${Z40} refs/heads/phil/hh-7`]),
+      "tag push": pushBody([`${A40} ${B40} refs/tags/phil/hh-7`]),
+      "two commands": pushBody([`${A40} ${B40} refs/heads/phil/hh-7`, `${Z40} ${B40} refs/heads/other`]),
+    };
+    for (const [name, body] of Object.entries(cases)) {
+      const { response, forwarded } = await push(body, revision);
+      expect(response.status, name).toBe(403);
+      expect(forwarded, name).toHaveLength(0);
+    }
+    // A recorded commit that isn't one (all zeros) allows nothing, not even a create.
+    const zeroFrom = await push(pushBody([`${Z40} ${B40} refs/heads/phil/hh-7`]), { ...revision, pushFrom: Z40 });
+    expect(zeroFrom.response.status).toBe(403);
+    expect(zeroFrom.forwarded).toHaveLength(0);
   });
 
   test("push when pushBranch is null is refused on both endpoints", async () => {

@@ -4,8 +4,9 @@ import { installationToken } from "../tickets/github";
 
 /**
  * The sandbox's outbound boundary. The code container runs with no internet of its own; every request
- * it makes arrives here. Git to the run's own repo gets the installation token (pushes only create the
- * run's branch), the project's package registries pass through read-only without credentials, and
+ * it makes arrives here. Git to the run's own repo gets the installation token (a build's push only
+ * creates the run's branch; a revision's only moves its PR's branch from the commit it cloned to the
+ * reviewed one), the project's package registries pass through read-only without credentials, and
  * model calls are forwarded with the real key only for the current round's token and only while the
  * run has budget. Everything else is refused. No secret ever goes back to the container, in a header
  * or in an error body.
@@ -23,10 +24,13 @@ export type OutboundCtx = {
   registries: string[];
   // The token Pi holds as its "API key" for the current round; null outside a round.
   roundToken: string | null;
-  // The one branch the sandbox may create by push (`refs/heads/<pushBranch>`); null forbids pushing.
+  // The one branch the sandbox may push (`refs/heads/<pushBranch>`); null forbids pushing.
   pushBranch: string | null;
-  // The one commit that branch may be created at (the reviewed commit); null forbids pushing.
+  // The one commit that branch may be pushed to (the reviewed commit); null forbids pushing.
   pushSha: string | null;
+  // A revision's: the commit the branch must be at for the push to update it (the PR's head it cloned),
+  // never a create. Null for a build: the push may only create the branch.
+  pushFrom: string | null;
   // The run's build model: the only model a call may name.
   buildModel: string;
   // A model's price per token (OpenRouter's list; FALLBACK_PRICE for a model it doesn't list).
@@ -123,14 +127,18 @@ async function gitCall(request: Request, url: URL, ctx: OutboundCtx, env: Env, f
       headers.delete("content-length");
       let checked: ReadableStream<Uint8Array> | null;
       try {
-        checked = await checkPush(body, ctx.pushBranch, ctx.pushSha);
+        checked = await checkPush(body, ctx.pushBranch, ctx.pushSha, ctx.pushFrom);
       } catch (cause) {
         console.log({ event: "sandbox.git.push_unreadable", run: ctx.runId, error: errorName(cause) });
         return text("push body could not be read\n", 400);
       }
       if (!checked) {
         console.log({ event: "sandbox.git.push_denied", run: ctx.runId });
-        return text(`push refused: only creating refs/heads/${ctx.pushBranch} at the reviewed commit is allowed\n`, 403);
+        const allowed =
+          ctx.pushFrom === null
+            ? `creating refs/heads/${ctx.pushBranch} at the reviewed commit`
+            : `moving refs/heads/${ctx.pushBranch} from the cloned commit to the reviewed commit`;
+        return text(`push refused: only ${allowed} is allowed\n`, 403);
       }
       body = checked;
     }
@@ -179,11 +187,13 @@ const ZERO_OID = /^0+$/;
 
 /**
  * Reads the receive-pack command list (pkt-lines up to the first flush-pkt) and allows exactly one
- * command: creating `refs/heads/<branch>` at `sha` (old oid all zeros, new oid `sha`). `shallow <oid>` lines
- * before it (pushes from a shallow clone) are allowed. Returns the body to forward (the buffered
- * prefix, then the rest of the stream unchanged), or null to refuse.
+ * command on `refs/heads/<branch>` with new oid `sha`: with `from` null, creating it (old oid all zeros);
+ * with `from` set, updating it from exactly `from` (never a create or a delete). GitHub itself refuses an
+ * update whose old oid isn't the branch's tip, so a branch that moved since the clone isn't overwritten.
+ * `shallow <oid>` lines before it (pushes from a shallow clone) are allowed. Returns the body to forward
+ * (the buffered prefix, then the rest of the stream unchanged), or null to refuse.
  */
-async function checkPush(body: ReadableStream<Uint8Array>, branch: string, sha: string): Promise<ReadableStream<Uint8Array> | null> {
+async function checkPush(body: ReadableStream<Uint8Array>, branch: string, sha: string, from: string | null): Promise<ReadableStream<Uint8Array> | null> {
   const reader = body.getReader();
   let buffer = new Uint8Array(0);
   let lines: string[] | null = null;
@@ -202,7 +212,7 @@ async function checkPush(body: ReadableStream<Uint8Array>, branch: string, sha: 
     next.set(value, buffer.byteLength);
     buffer = next;
   }
-  if (!lines || !allowedCommands(lines, branch, sha)) {
+  if (!lines || !allowedCommands(lines, branch, sha, from)) {
     await reader.cancel().catch(() => {});
     return null;
   }
@@ -243,7 +253,7 @@ function parsePktLines(buffer: Uint8Array): string[] | "more" | "bad" {
   }
 }
 
-function allowedCommands(lines: string[], branch: string, sha: string): boolean {
+function allowedCommands(lines: string[], branch: string, sha: string, from: string | null): boolean {
   const cleaned = lines.map((line) => line.replace(/\n$/, ""));
   let i = 0;
   while (i < cleaned.length && /^shallow [0-9a-f]{40,64}$/.test(cleaned[i])) i++;
@@ -254,11 +264,13 @@ function allowedCommands(lines: string[], branch: string, sha: string): boolean 
   const parts = command.split(" ");
   if (parts.length !== 3) return false;
   const [oldOid, newOid, ref] = parts;
+  // A build creates the branch; a revision moves it from the recorded commit, which must be a real one.
+  const oldAllowed = from === null ? ZERO_OID.test(oldOid) : OID.test(from.toLowerCase()) && !ZERO_OID.test(from) && oldOid === from.toLowerCase();
   return (
     OID.test(oldOid) &&
     OID.test(newOid) &&
     oldOid.length === newOid.length &&
-    ZERO_OID.test(oldOid) &&
+    oldAllowed &&
     !ZERO_OID.test(newOid) &&
     newOid === sha.toLowerCase() &&
     ref === `refs/heads/${branch}`

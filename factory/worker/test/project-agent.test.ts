@@ -33,7 +33,7 @@ import type { Env } from "../src/env";
 import { JudgeError, type MentionIntent, type Readiness, type Triage } from "../src/judge/judge";
 import { COALESCE_MS, type ProjectAgent, adapterFor } from "../src/project-agent";
 import { SWEEP_COMMAND } from "../src/run/commands";
-import type { RunStartInput } from "../src/run/contract";
+import type { RevisionEnded, RunStartInput } from "../src/run/contract";
 import type { PrClient } from "../src/run/github-pr";
 import { RunAgent } from "../src/run/run-agent";
 import type { PlanningOptions, PrEvent, Ticket, TicketAdapter, TicketEvent } from "../src/tickets/types";
@@ -256,6 +256,9 @@ function fakeGithub() {
       return { ...pr };
     },
     async defaultBranch() {
+      throw new Error("not used");
+    },
+    async commentOnPullRequest() {
       throw new Error("not used");
     },
   };
@@ -1843,7 +1846,8 @@ describe("ProjectAgent: PR revisions", { timeout: 30_000 }, () => {
       status: "running",
     });
     expect(await getItem(db, t.item.id)).toMatchObject({ state: "building", buildQueuedAt: null });
-    expect(t.runs.of("start").at(-1)).toEqual({
+    // (Found by run: under load the mention's own pass may have started something else since.)
+    expect(t.runs.of("start").find((c) => c.runId === revision.id)).toEqual({
       runId: revision.id,
       call: "start",
       args: [revision.id, { revision: { instruction: INSTRUCTION, emptyCommit: false } }],
@@ -1903,6 +1907,74 @@ describe("ProjectAgent: PR revisions", { timeout: 30_000 }, () => {
     const [, revision] = await t.runsOf(t.item.id);
     expect(revision).toMatchObject({ kind: "revision", status: "running" });
     expect(await t.entry()).toMatchObject({ instruction: INSTRUCTION });
+  });
+
+  test("a revision's end forgets its request and tells the ticket, once; a request queued after it is kept", async () => {
+    const t = await revisionSetup();
+    const pid = t.project.id;
+    expect(await t.apply()).toMatchObject({ status: "applied" });
+    const [, revision] = await t.runsOf(t.item.id);
+    await updateRun(db, revision.id, { status: "pr_open", outcome: "Pushed ccccccc to PR #7" });
+    await setItem(db, t.item.id, { state: "pr_open" });
+    const ended: RevisionEnded = {
+      runId: revision.id,
+      itemId: t.item.id,
+      attempt: revision.attempt,
+      prNumber: 7,
+      instruction: INSTRUCTION,
+      outcome: "pushed",
+      sha: "c".repeat(40),
+    };
+    await t.stub.runFinished(pid, ended);
+    expect(await t.entry()).toBeUndefined();
+    const comments = async () => (await t.updates()).filter((u) => u.kind === "comment").map((u) => (JSON.parse(u.payload_json) as { body: string }).body);
+    expect(await comments()).toEqual(["Revising the pull request: Fix the lint errors in checkout.ts.", "Pushed ccccccc: Fix the lint errors in checkout.ts."]);
+    // Only the comment: no status, and no label.
+    expect((await t.updates()).map((u) => u.kind)).toEqual(["comment", "comment"]);
+
+    // Reported again (finishing up tried again): nothing more.
+    await t.stub.runFinished(pid, ended);
+    expect(await comments()).toHaveLength(2);
+
+    // The next revision's request isn't taken for the ended one's.
+    expect(await t.apply("Rename the helper")).toMatchObject({ status: "applied" });
+    await t.stub.runFinished(pid, ended);
+    expect(await t.entry()).toMatchObject({ instruction: "Rename the helper" });
+  });
+
+  test.each([
+    ["no_changes", {}, "Revision made no changes."],
+    ["failed", { reason: "Someone pushed to the branch while I worked; ask me again." }, "Revision failed: Someone pushed to the branch while I worked; ask me again."],
+    ["stopped", { reason: "Stopped by you" }, "Revision stopped."],
+  ] as const)("a revision that ended %s tells the ticket so", async (outcome, extra, comment) => {
+    const t = await revisionSetup();
+    expect(await t.apply()).toMatchObject({ status: "applied" });
+    const [, revision] = await t.runsOf(t.item.id);
+    await updateRun(db, revision.id, { status: outcome === "no_changes" ? "pr_open" : outcome });
+    await t.stub.runFinished(t.project.id, { runId: revision.id, itemId: t.item.id, attempt: revision.attempt, prNumber: 7, instruction: INSTRUCTION, outcome, ...extra });
+    expect((await t.updates()).at(-1)).toMatchObject({ kind: "comment", payload_json: JSON.stringify({ body: comment }) });
+    expect(await t.entry()).toBeUndefined();
+  });
+
+  test("Stop on a running revision stops only the revision: no stop comment, status or labels", async () => {
+    const t = await revisionSetup();
+    expect(await t.apply()).toMatchObject({ status: "applied" });
+    const [, revision] = await t.runsOf(t.item.id);
+    expect(await t.stub.stopWork(t.project.id, t.item.id, KEEP_STOP)).toEqual({ ok: true });
+    expect(t.runs.of("stop")).toEqual([{ runId: revision.id, call: "stop", args: ["user"] }]);
+    // The run's ending puts the item back at pr_open and tells the ticket "Revision stopped.".
+    expect(await getItem(db, t.item.id)).toMatchObject({ state: "building" });
+    expect((await t.updates()).map((u) => u.kind)).toEqual(["comment"]);
+  });
+
+  test("Stop on a running revision its agent can't be reached for: the run ends in the database, the item back at pr_open", async () => {
+    const t = await revisionSetup();
+    expect(await t.apply()).toMatchObject({ status: "applied" });
+    const [, revision] = await t.runsOf(t.item.id);
+    t.runs.faults.stop = 1;
+    expect(await t.stub.stopWork(t.project.id, t.item.id, KEEP_STOP)).toEqual({ ok: true });
+    expect(await getRun(db, revision.id)).toMatchObject({ status: "stopped", outcome: "Stopped by you" });
+    expect(await getItem(db, t.item.id)).toMatchObject({ state: "pr_open" });
   });
 
   test("a merged PR isn't revised", async () => {
@@ -2452,6 +2524,9 @@ describe("ProjectAgent: ticket updates", { timeout: 30_000 }, () => {
         return { ...pr };
       },
       async defaultBranch() {
+        throw new Error("not used");
+      },
+      async commentOnPullRequest() {
         throw new Error("not used");
       },
     };

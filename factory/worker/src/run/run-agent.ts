@@ -38,10 +38,19 @@
 // hourly until the database answers. A run, item or project that no longer exists ends the run as lost
 // (pr_open if its PR is open) straight away, with no retry.
 //
+// A revision run (kind `revision`: a change to an open PR asked for in a chat) differs at its endings:
+// every one puts the item back at pr_open (unless it was dropped, or moved on: only an item still
+// building is set, and not when a later attempt exists), none queues the build's ticket updates or sends
+// its emails, and once the ending is applied the project is told how it went (runFinished with a
+// RevisionEnded; retried with finishing up until it gets through), which tells the ticket and the chat.
+// The "this run opened a PR, so never fail it" rule (kv `pr`) is a build's only: a revision can fail,
+// though once its commit is pushed it ends pr_open whatever happens after. A pause on a revision tells
+// the ticket nothing.
+//
 // It also answers what the sandbox's outbound handler needs: the repo, the registries, the current round
-// token and push branch, the build model, holding room in the budget for a model call Pi makes (at most
-// MAX_MODEL_CALLS_IN_FLIGHT at once, kv modelCalls; then with the factory's Ledger), and recording that
-// call when it ends.
+// token and push branch (and a revision's commit to push from), the build model, holding room in the
+// budget for a model call Pi makes (at most MAX_MODEL_CALLS_IN_FLIGHT at once, kv modelCalls; then with
+// the factory's Ledger), and recording that call when it ends.
 import { DurableObject } from "cloudflare:workers";
 import { FactoryBudgetError, ledgerFor, refusalText } from "../budget/hold";
 import type { LedgerPort, LedgerReservation, Refusal } from "../budget/ledger";
@@ -53,9 +62,11 @@ import {
   getProject,
   getRun,
   latestRun,
+  listRuns,
   philCommentIds,
   recordModelCall,
   registryHosts,
+  setItemStateFrom,
   setItemStateUnlessDropped,
   updateRun,
 } from "../db/repo";
@@ -64,14 +75,25 @@ import { enqueueTicketUpdates } from "../db/ticket-updates";
 import type { Env } from "../env";
 import { type NotifyEvent, notify, notifierFor } from "../notify/notifier";
 import * as judgeModule from "../judge/judge";
-import { BudgetReachedError, JudgeError, type Note, type RunJudgeDeps } from "../judge/judge";
+import { BudgetReachedError, JudgeError, type Note, type Plan, type RunJudgeDeps } from "../judge/judge";
 import { describeError, modelFor } from "../model/client";
 import { adapterFor } from "../project-agent";
 import { buildFailedUpdates, buildStartedUpdates, needsYouUpdates, prOpenedUpdates } from "../ticket-sync/events";
 import { failureSetting } from "../ticket-sync/mapping";
 import type { TicketAdapter } from "../tickets/types";
+import type { PriorPlan } from "./brief";
 import { SWEEP_COMMAND, killGroup } from "./commands";
-import { ACCEPTED, type RunReply, type RunStartInput, STOP_OUTCOMES, type StopReason, TERMINAL_STATUSES, refused } from "./contract";
+import {
+  ACCEPTED,
+  type Revision,
+  type RevisionEnded,
+  type RunReply,
+  type RunStartInput,
+  STOP_OUTCOMES,
+  type StopReason,
+  TERMINAL_STATUSES,
+  refused,
+} from "./contract";
 import { type PrClient, githubPrClient } from "./github-pr";
 import { type AgentCallUsage, MAX_MODEL_CALLS_IN_FLIGHT, type ModelCallReservation } from "./outbound";
 import { recoverLostSandbox } from "./recovery";
@@ -88,7 +110,10 @@ export type RunHooks = {
   adapter?: () => Promise<TicketAdapter>;
   now?: () => number;
   db?: SqlDb;
-  onFinished?: (projectId: string) => Promise<void>;
+  // The project's runFinished: the slot is free, and (with `ended`) how a revision ended.
+  onFinished?: (projectId: string, ended?: RevisionEnded) => Promise<void>;
+  // Another run's agent, for what a revision reads from the build that opened its PR.
+  runAgent?: (runId: string) => { planCheck(): Promise<PriorPlan | null> };
   // The factory's budget, for the sandbox's model calls and Phil's judge calls alike.
   ledger?: LedgerPort;
   // Emails the user about the run (needs you, PR opened, failed). Runs off the run's path.
@@ -104,8 +129,10 @@ export type RunOutboundState = {
   registries: string[];
   roundToken: string | null;
   pushBranch: string | null;
-  /** The one commit the push may create pushBranch at. */
+  /** The one commit the push may create pushBranch at (or, for a revision, move it to). */
   pushSha: string | null;
+  /** A revision's: the commit pushBranch must be at for the push to move it; null for a build (create only). */
+  pushFrom: string | null;
   /** The only model the sandbox's model calls may name. */
   buildModel: string;
   budgetLeftUsd: number;
@@ -152,6 +179,11 @@ function prEnding(pr: { number: number }, endedAt: number): Ending {
   return { status: "pr_open", outcome: `PR #${pr.number} opened`, endedAt };
 }
 
+/** A revision whose commit (`sha`) is on its PR, ended without the run at hand (lost). */
+function pushedEnding(sha: string, endedAt: number): Ending {
+  return { status: "pr_open", outcome: `Pushed ${sha.slice(0, 7)} to the pull request`, endedAt };
+}
+
 export class RunAgent extends DurableObject<Env> {
   /**
    * Test seam: the hooks every RunAgent made from now on starts with, for tests where the project
@@ -183,12 +215,13 @@ export class RunAgent extends DurableObject<Env> {
    * fails, or the call is lost, the alarm completes the start, so a run can't hold the slot with
    * nothing scheduled.
    *
-   * A revision run's first start carries the revision (kv `revision`); the steps don't use it yet.
+   * A revision run's first start carries the revision (kv `revision`), kept for every step and ending
+   * (a resume carries it again, unused).
    */
   async start(runId: string, input?: RunStartInput): Promise<void> {
     if (this.kv.get<Step>("step") === undefined) {
       this.kv.put("runId", runId);
-      if (input?.revision) this.kv.put("revision", input.revision);
+      if (input?.revision) this.kv.put("revision", { instruction: input.revision.instruction, emptyCommit: input.revision.emptyCommit } satisfies Revision);
       this.kv.put("notes", [] satisfies Note[]);
       this.kv.put("starting", "fresh");
       this.kv.put("step", "setup" satisfies Step);
@@ -229,7 +262,8 @@ export class RunAgent extends DurableObject<Env> {
     if (running) await setItemStateUnlessDropped(this.db, run.itemId, "building");
     // The ticket hears of a first start once: the keys make a replayed start add nothing.
     // Not for a dropped item (its ticket closed or lost the label): the move to building skipped it.
-    if (how === "fresh" && running) {
+    // Not for a revision either: its ticket heard when it was queued, and keeps its status and labels.
+    if (how === "fresh" && running && run.kind !== "revision") {
       const item = await getItem(this.db, run.itemId);
       if (item && item.state === "building") {
         await enqueueTicketUpdates(this.db, item, buildStartedUpdates(run.id), this.now());
@@ -334,7 +368,8 @@ export class RunAgent extends DurableObject<Env> {
    */
   async stop(reason: StopReason): Promise<void> {
     const step = this.kv.get<Step>("step");
-    if (step === undefined || this.ended() || this.kv.get("pr")) return;
+    // A revision whose commit is on the PR ends pr_open too.
+    if (step === undefined || this.ended() || this.kv.get("pr") || this.pushedRevision()) return;
     // All in storage before anything is awaited: no step can push or open a PR from here on.
     this.revokeGrants();
     this.kv.put("ending", { status: "stopped", outcome: STOP_OUTCOMES[reason], endedAt: this.now(), ...(reason === "user" ? { item: "stopped" } : {}) } satisfies Ending);
@@ -358,10 +393,20 @@ export class RunAgent extends DurableObject<Env> {
       roundToken: live ? (this.kv.get<string>("roundToken") ?? null) : null,
       pushBranch: live ? (this.kv.get<string>("pushBranch") ?? null) : null,
       pushSha: live ? (this.kv.get<string>("pushSha") ?? null) : null,
+      pushFrom: live ? (this.kv.get<string>("pushFrom") ?? null) : null,
       // The model Pi's current round was launched with; the project's setting outside a round.
       buildModel: this.kv.get<string>("roundModel") ?? modelFor("build", project.settings),
       budgetLeftUsd: run.budgetUsd - run.spentUsd,
     };
+  }
+
+  /**
+   * What this run's plan kept, for a revision of the PR it opened: its goal (the task) and its install
+   * and check commands. Null when it has no plan (it never got that far, or wasn't started).
+   */
+  async planCheck(): Promise<PriorPlan | null> {
+    const plan = this.kv.get<Plan>("plan");
+    return plan ? { task: plan.task, installCommand: plan.installCommand, checkCommand: plan.checkCommand } : null;
   }
 
   /** The run's budget left right now (budget minus what its model calls have cost so far). */
@@ -538,7 +583,8 @@ export class RunAgent extends DurableObject<Env> {
     this.revokeGrants();
     if (!this.ended()) {
       const pr = this.kv.get<{ number: number; url: string }>("pr");
-      this.kv.put("ending", pr ? prEnding(pr, this.now()) : ({ status: "failed", outcome: LOST, endedAt: this.now() } satisfies Ending));
+      const pushed = this.pushedRevision();
+      this.kv.put("ending", pr ? prEnding(pr, this.now()) : pushed ? pushedEnding(pushed, this.now()) : ({ status: "failed", outcome: LOST, endedAt: this.now() } satisfies Ending));
       this.kv.put("step", "finish" satisfies Step);
     }
     await this.destroySandbox(runId);
@@ -621,10 +667,13 @@ export class RunAgent extends DurableObject<Env> {
       if (p.kind === "budget") await feed(this.host(), run, "phil", p.question ?? "Budget reached");
       if (p.kind === "factory_budget") await feed(this.host(), run, "phil", p.question ?? "Factory budget reached");
       // The ticket's comment is queued before the count and the marker are written: a replay that finds
-      // neither takes the same number, and the key keeps the comment from being queued twice.
+      // neither takes the same number, and the key keeps the comment from being queued twice. A
+      // revision's pause tells the ticket nothing (its ticket hears only that it was queued and how it ended).
       const n = (this.kv.get<number>("pauses") ?? 0) + 1;
-      await enqueueTicketUpdates(this.db, item, needsYouUpdates(run.id, n, p.question ?? "your input", item.id), this.now());
-      this.pokeTicketUpdates(run.projectId);
+      if (run.kind !== "revision") {
+        await enqueueTicketUpdates(this.db, item, needsYouUpdates(run.id, n, p.question ?? "your input", item.id), this.now());
+        this.pokeTicketUpdates(run.projectId);
+      }
       // The count and the marker are written together (nothing awaited between), so a replayed pause
       // neither takes a second number nor sends a second email.
       this.kv.put("pauses", n);
@@ -692,9 +741,9 @@ export class RunAgent extends DurableObject<Env> {
       console.error("run.error_after_end", { runId: ctx.run.id, outcome: outcomeOf(err) });
       return;
     }
-    if (this.kv.get("pr")) {
-      // The PR is open: the run must not be marked failed. The pr step records it on its next try
-      // (the alarm's retry).
+    if (this.kv.get("pr") || this.pushedRevision()) {
+      // The PR is open (a build's), or a revision's commit is on it: the run must not be marked failed.
+      // The pr step records it on its next try (the alarm's retry).
       console.error("run.error_after_pr_opened", { runId: ctx.run.id, outcome: outcomeOf(err) });
       throw err;
     }
@@ -748,7 +797,9 @@ export class RunAgent extends DurableObject<Env> {
       } else {
         await updateRun(this.db, run.id, { status: "failed", outcome: LOST, endedAt: now, stageTimes: closeStage(run, now) });
       }
-      if (item) await setItemStateUnlessDropped(this.db, item.id, pr ? "pr_open" : "failed");
+      // A revision's item goes back to its open PR.
+      if (item && run.kind === "revision") await setItemStateFrom(this.db, item.id, "building", "pr_open");
+      else if (item) await setItemStateUnlessDropped(this.db, item.id, pr ? "pr_open" : "failed");
     }
     if (run) await this.releaseSlot(run);
     this.kv.put("step", "done" satisfies Step);
@@ -782,14 +833,21 @@ export class RunAgent extends DurableObject<Env> {
       // A run stopped because the ticket closed or lost its label (the project drops the item), or
       // replaced by a retry (the item is the new attempt's): the item is left alone. So is an item that
       // has a later attempt already, however this one ended. A dropped item stays dropped whatever the
-      // ending.
-      const itemState = ending.status === "failed" || ending.status === "pr_open" ? ending.status : ending.item;
+      // ending. A revision's item goes back to pr_open however it ended, if it is still building (not
+      // dropped, nor moved on by the PR's merge or close).
+      const revision = run.kind === "revision";
+      const itemState = revision ? "pr_open" : ending.status === "failed" || ending.status === "pr_open" ? ending.status : ending.item;
       const latest = itemState ? await latestRun(this.db, item.id) : null;
-      if (itemState && (!latest || latest.attempt <= run.attempt)) await setItemStateUnlessDropped(this.db, item.id, itemState);
+      if (itemState && (!latest || latest.attempt <= run.attempt)) {
+        if (revision) await setItemStateFrom(this.db, item.id, "building", "pr_open");
+        else await setItemStateUnlessDropped(this.db, item.id, itemState);
+      }
     }
-    // Queued for the ticket (never posted from here): the project delivers them.
+    // Queued for the ticket (never posted from here): the project delivers them. A revision queues none
+    // of the build's updates and sends none of its emails: the project tells the ticket (and the chat)
+    // how it went, once it hears (releaseSlot).
     let queued = false;
-    if (ending?.status === "pr_open") {
+    if (ending?.status === "pr_open" && run.kind !== "revision") {
       if (pr && !this.kv.get<boolean>("prQueued")) {
         await enqueueTicketUpdates(this.db, item, prOpenedUpdates(run.id, pr.url), this.now());
         this.kv.put("prQueued", true);
@@ -804,20 +862,21 @@ export class RunAgent extends DurableObject<Env> {
         this.notifyUser({ kind: "pr_opened", runId: run.id, itemId: item.id, title: item.title, prUrl: pr.url });
       }
     }
-    if (ending?.status === "failed" && !this.kv.get<boolean>("failQueued")) {
+    const buildFailed = ending?.status === "failed" && run.kind !== "revision";
+    if (buildFailed && !this.kv.get<boolean>("failQueued")) {
       const updates = buildFailedUpdates(run.id, ending.outcome, item.id, failureSetting(project));
       if (updates.length > 0) await enqueueTicketUpdates(this.db, item, updates, this.now());
       this.kv.put("failQueued", true);
       queued = updates.length > 0;
     }
     if (queued) this.pokeTicketUpdates(run.projectId);
-    if (ending?.status === "failed" && !this.kv.get<boolean>("failNotified")) {
+    if (buildFailed && !this.kv.get<boolean>("failNotified")) {
       this.kv.put("failNotified", true);
       this.notifyUser({ kind: "build_failed", runId: run.id, itemId: item.id, title: item.title, outcome: ending.outcome });
     }
     this.revokeGrants();
     await this.destroySandbox(run.id, sandbox);
-    await this.releaseSlot(run);
+    await this.releaseSlot(run, this.revisionEnded(run, ending));
     this.kv.put("step", "done" satisfies Step);
     await this.ctx.storage.deleteAlarm();
   }
@@ -826,17 +885,30 @@ export class RunAgent extends DurableObject<Env> {
    * Tells the project the run gave up its build slot, once per time it held one (kv holdsSlot: set on
    * start and on resume, cleared here). A run paused or queued already gave it up, so an ending then
    * doesn't free it again.
+   *
+   * A revision's ending (`ended`) is told once whether or not the run held the slot (kv
+   * revisionReported), and must get through: a failure throws, and finishing up is tried again.
    */
-  private async releaseSlot(run: Run): Promise<void> {
+  private async releaseSlot(run: Run, ended?: RevisionEnded): Promise<void> {
+    if (ended && !this.kv.get<boolean>("revisionReported")) {
+      await this.finished(run.projectId, ended);
+      this.kv.put("revisionReported", true);
+      this.kv.delete("holdsSlot");
+      return;
+    }
     if (!this.kv.get<boolean>("holdsSlot")) return;
     this.kv.delete("holdsSlot");
     await this.notifyFinished(run);
   }
 
+  private finished(projectId: string, ended?: RevisionEnded): Promise<void> {
+    if (this.hooks.onFinished) return this.hooks.onFinished(projectId, ended);
+    return this.env.PROJECT_AGENT.getByName(projectId).runFinished(projectId, ended);
+  }
+
   private async notifyFinished(run: Run): Promise<void> {
-    const onFinished = this.hooks.onFinished ?? ((projectId: string) => this.env.PROJECT_AGENT.getByName(projectId).runFinished(projectId));
     try {
-      await onFinished(run.projectId);
+      await this.finished(run.projectId);
     } catch (err) {
       // The run is over (or paused) either way; the project picks up its next build on its own next pass.
       console.error("run.finished_notify_failed", { runId: run.id, error: describeError(err) });
@@ -844,6 +916,28 @@ export class RunAgent extends DurableObject<Env> {
   }
 
   // ---------- Helpers ----------
+
+  /** A revision's commit, once its push went through (it is on the PR); else null. */
+  private pushedRevision(): string | null {
+    if (!this.kv.get<Revision>("revision") || !this.kv.get<boolean>("pushed")) return null;
+    return this.kv.get<string>("commitSha") ?? null;
+  }
+
+  /**
+   * How a revision ended, for the project (runFinished), from the ending finish applies; undefined for a
+   * build. A commit on the PR is "pushed" whatever ended the run after it.
+   */
+  private revisionEnded(run: Run, ending: Ending | undefined): RevisionEnded | undefined {
+    if (run.kind !== "revision" || !ending || run.prNumber === null) return undefined;
+    const base = { runId: run.id, itemId: run.itemId, attempt: run.attempt, prNumber: run.prNumber, instruction: this.kv.get<Revision>("revision")?.instruction ?? "" };
+    const sha = this.pushedRevision();
+    if (sha) {
+      const summary = this.kv.get<string>("summary");
+      return { ...base, outcome: "pushed", sha, ...(summary ? { summary } : {}) };
+    }
+    if (ending.status === "pr_open") return { ...base, outcome: "no_changes" };
+    return { ...base, outcome: ending.status === "stopped" ? "stopped" : "failed", reason: ending.outcome };
+  }
 
   /** Finishing up (or done): the run has ended. */
   private ended(): boolean {
@@ -885,11 +979,12 @@ export class RunAgent extends DurableObject<Env> {
     }
   }
 
-  /** What the sandbox may do through the outbound handler: call models (round token), push. */
+  /** What the sandbox may do through the outbound handler: call models (round token), push (pushBranch, pushSha, pushFrom). */
   private revokeGrants(): void {
     this.kv.delete("roundToken");
     this.kv.delete("pushBranch");
     this.kv.delete("pushSha");
+    this.kv.delete("pushFrom");
   }
 
   // Stores the next step and arms the alarm for it. A run already finishing (stopped while a step was
@@ -910,6 +1005,7 @@ export class RunAgent extends DurableObject<Env> {
       github: this.hooks.github ?? githubPrClient(this.env),
       adapter: (project: Project) => (this.hooks.adapter ? this.hooks.adapter() : adapterFor(this.env, project)),
       judgeDeps: (run: Run, item: Item, project: Project) => this.judgeDeps(run, item, project),
+      priorPlan: (run: Run) => this.priorPlan(run),
       next: (step: Step, delayMs?: number) => this.next(step, delayMs),
       end: (ctx: StepCtx, status: "failed" | "pr_open", outcome: string) => this.end(ctx, status, outcome),
       pause: (p: Pause) => this.pause(p),
@@ -928,6 +1024,17 @@ export class RunAgent extends DurableObject<Env> {
       phil: { commentIds: await philCommentIds(this.db, item.id) },
       ledger: this.ledger,
     };
+  }
+
+  // What the plan of the build that opened the revision's PR kept (the item's latest build with that PR,
+  // else its latest build), through that run's agent (planCheck); null when there is none. A failure to
+  // ask is a passing error: the step runs again.
+  private async priorPlan(run: Run): Promise<PriorPlan | null> {
+    const builds = (await listRuns(this.db, run.itemId)).filter((r) => r.kind === "build" && r.id !== run.id);
+    const opened = builds.filter((r) => r.prNumber !== null && r.prNumber === run.prNumber).at(-1) ?? builds.at(-1);
+    if (!opened) return null;
+    const agent = this.hooks.runAgent ? this.hooks.runAgent(opened.id) : this.env.RUN_AGENT.getByName(opened.id);
+    return agent.planCheck();
   }
 
   private sandbox(runId: string): SandboxClient {
