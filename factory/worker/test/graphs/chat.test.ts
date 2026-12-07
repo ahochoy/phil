@@ -30,6 +30,8 @@ import {
 import { HumanMessage, type BaseMessage } from "@langchain/core/messages";
 import type { ChatTurn } from "../../src/judge/judge";
 import { PNG, numberedLines, seedAttachment } from "../support/attachments";
+import { IMAGE_BUDGET_BYTES } from "../../src/chat/attachments";
+import { type AttachmentRef, claimAttachments, insertAttachment } from "../../src/db/repo";
 import { FactoryBudgetError } from "../../src/budget/hold";
 import type { JudgeDeps, Match, SettledGoal } from "../../src/judge/judge";
 import type { PlanningOptions, Ticket, TicketAdapter, TicketChanges } from "../../src/tickets/types";
@@ -1113,6 +1115,47 @@ describe("what the model sees of attachments", { timeout: 30_000 }, () => {
     expect(textOf(users[0])).toContain(
       '[Image "shot-1.png" was shown earlier and is no longer attached; ask the user to attach it again if you need it.]',
     );
+  });
+
+  test("images past the byte budget, newest first, become the earlier-image line", async () => {
+    const chat = await createChat(db, project.id);
+    const MB = 1024 * 1024;
+    // Rows whose recorded size is large over a small stored object: the budget is decided by the row's size.
+    const image = async (name: string, size: number): Promise<AttachmentRef> => {
+      const id = crypto.randomUUID();
+      const r2Key = `${project.id}/${id}`;
+      await env.ATTACHMENTS.put(r2Key, PNG);
+      await insertAttachment(db, { id, projectId: project.id, name, kind: "image", mime: "image/png", size, lines: null, r2Key, createdAt: Date.now() });
+      const { ok } = await claimAttachments(db, project.id, chat.id, [id], Date.now());
+      return ok[0];
+    };
+    const a = await image("a.png", 6 * MB);
+    const b = await image("b.png", 6 * MB);
+    const c = await image("c.png", 6 * MB);
+    const d = await image("d.png", 1 * MB);
+    const turns: ChatTurn[] = [
+      { role: "user", text: "First.", attachments: [a] },
+      { role: "assistant", text: "Ok." },
+      { role: "user", text: "Second.", attachments: [b, c] },
+      { role: "assistant", text: "Ok." },
+      { role: "user", text: "Third.", attachments: [d] },
+    ];
+
+    const messages = await promptMessages(turns, ctx, "state", testEnv, db);
+    const users = messages.filter((m) => m instanceof HumanMessage);
+    // Newest first: d (1 MB), c (7 MB), b (13 MB) fit in 15 MB; a would make 19 MB.
+    expect(users.map((m) => images(m).length)).toEqual([0, 2, 1]);
+    expect(IMAGE_BUDGET_BYTES).toBe(15 * MB);
+    expect(textOf(users[0])).toContain('[Image "a.png" was shown earlier and is no longer attached;');
+
+    // One more 6 MB image on a newer turn pushes b out too, and everything older than it.
+    const e = await image("e.png", 6 * MB);
+    turns.push({ role: "assistant", text: "Ok." }, { role: "user", text: "Fourth.", attachments: [e] });
+    const again = (await promptMessages(turns, ctx, "state", testEnv, db)).filter((m) => m instanceof HumanMessage);
+    // e (6), d (7), c (13) fit; b would make 19, so b is out; a is past the three newest image turns.
+    expect(again.map((m) => images(m).length)).toEqual([0, 1, 1, 1]);
+    expect(textOf(again[1])).toContain('[Image "b.png" was shown earlier and is no longer attached;');
+    expect(textOf(again[1])).toContain(`[Attached image "c.png" (id ${c.id}, 6.0 MB).]`);
   });
 
   test(`the budget estimate counts each image as ${IMAGE_CHARS} characters`, () => {

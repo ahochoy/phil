@@ -42,7 +42,7 @@ import {
   changesThisChat,
   pendingChanges,
 } from "../chat/changes";
-import { attachmentLine, quotedName, readAttachmentDataUrl, turnWithAttachments } from "../chat/attachments";
+import { IMAGE_BUDGET_BYTES, attachmentLine, quotedName, readAttachmentDataUrl, turnWithAttachments } from "../chat/attachments";
 import { type Surfaced, type ToolContext, chatTools } from "../chat/tools";
 import { D1CheckpointSaver } from "../checkpoint/d1-saver";
 import { type CodeReader, codeReader } from "../code/github-code";
@@ -255,18 +255,34 @@ async function imageUrl(env: Env, db: SqlDb, ref: AttachmentRef): Promise<string
   }
 }
 
+// The images the prompt sends: from the newest IMAGE_TURNS turns that have images, newest first, while
+// their recorded sizes fit in IMAGE_BUDGET_BYTES. The first that doesn't fit ends it: it and every older
+// image are left out, so what is sent is always the newest run of images.
+function imagesToSend(turns: ChatTurn[]): Set<string> {
+  const imageTurns = turns.filter((t) => t.role === "user" && t.attachments?.some((a) => a.kind === "image")).slice(-IMAGE_TURNS);
+  const newestFirst = imageTurns.flatMap((t) => (t.attachments ?? []).filter((a) => a.kind === "image")).reverse();
+  const send = new Set<string>();
+  let bytes = 0;
+  for (const a of newestFirst) {
+    if (bytes + a.size > IMAGE_BUDGET_BYTES) break;
+    bytes += a.size;
+    send.add(a.id);
+  }
+  return send;
+}
+
 // A user turn with attachments: one text part (the words, a line for each file, small text files whole),
-// then the turn's images when it is one of the recent ones. A turn without attachments stays a string.
-async function userMessage(env: Env, db: SqlDb, turn: ChatTurn, prefix: string, sendImages: boolean): Promise<HumanMessage> {
+// then the turn's images that are sent. A turn without attachments stays a string.
+async function userMessage(env: Env, db: SqlDb, turn: ChatTurn, prefix: string, send: Set<string>): Promise<HumanMessage> {
   if (!turn.attachments?.length) return new HumanMessage(prefix + turn.text);
   const images = turn.attachments.filter((a) => a.kind === "image");
   // The reads for one turn run together.
   const urls = new Map(
-    await Promise.all(images.map(async (a) => [a.id, sendImages ? await imageUrl(env, db, a) : null] as const)),
+    await Promise.all(images.map(async (a) => [a.id, send.has(a.id) ? await imageUrl(env, db, a) : null] as const)),
   );
   const lineFor = (a: AttachmentRef) => {
     if (a.kind !== "image") return attachmentLine(a);
-    if (!sendImages) return earlierImageLine(a);
+    if (!send.has(a.id)) return earlierImageLine(a);
     return urls.get(a.id) ? attachmentLine(a) : unreadableImageLine(a);
   };
   const text = prefix + (await turnWithAttachments(env, db, turn.text, turn.attachments, lineFor));
@@ -280,19 +296,16 @@ async function userMessage(env: Env, db: SqlDb, turn: ChatTurn, prefix: string, 
 /**
  * The conversation as chat messages. The project context and the chat state ride in the first user
  * message, so the system prompt stays static (the cache prefix). Attachments are read here: small text
- * files go in whole, and images on the newest IMAGE_TURNS turns that have them go in as image parts.
+ * files go in whole, and the newest images within the budget (imagesToSend) go in as image parts.
  */
 export async function promptMessages(turns: ChatTurn[], ctx: ProjectContext, chatState: string, env: Env, db: SqlDb): Promise<BaseMessage[]> {
   const context = `<project_context>\n${contextText(ctx)}\n</project_context>\n\n<chat_state>\n${chatState}\n</chat_state>\n\n`;
-  const withImages = turns
-    .map((t, i) => (t.role === "user" && t.attachments?.some((a) => a.kind === "image") ? i : -1))
-    .filter((i) => i >= 0);
-  const recent = new Set(withImages.slice(-IMAGE_TURNS));
-  const messages = await Promise.all(
-    turns.map((t, i) =>
-      t.role === "user" ? userMessage(env, db, t, i === 0 ? context : "", recent.has(i)) : Promise.resolve(new AIMessage(t.text)),
-    ),
-  );
+  const send = imagesToSend(turns);
+  const messages: BaseMessage[] = [];
+  // One turn at a time, so only one turn's images are being read and encoded at once.
+  for (const [i, t] of turns.entries()) {
+    messages.push(t.role === "user" ? await userMessage(env, db, t, i === 0 ? context : "", send) : new AIMessage(t.text));
+  }
   return [new SystemMessage({ content: [{ type: "text", text: conversePrompt, cache_control: { type: "ephemeral" } }] }), ...messages];
 }
 

@@ -18,6 +18,9 @@ export const IMAGE_MAX_BYTES = 5 * 1024 * 1024;
 export const MAX_ATTACHMENTS = 5;
 // A text attachment up to this many characters goes into the prompt whole; a longer one is read in parts.
 export const INLINE_TEXT_CHARS = 4000;
+// The most image bytes (as stored, before base64) one prompt sends, so a turn stays inside the Worker's
+// memory and the provider's request size.
+export const IMAGE_BUDGET_BYTES = 15 * 1024 * 1024;
 
 const NAME_MAX_CHARS = 200;
 const DEFAULT_NAME = "attachment";
