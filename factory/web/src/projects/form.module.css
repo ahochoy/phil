@@ -93,13 +93,13 @@ textarea.input {
   font-size: 12px;
 }
 
-/* An error or refusal next to a form's buttons. */
+/* An error or refusal next to a form's buttons. The design's dark red border (#3A2420) is not a token; --border-3 is the nearest. */
 .alert {
   display: flex;
   gap: 8px;
   margin: 0;
   padding: 10px 12px;
-  border: 1px solid #3a2420;
+  border: 1px solid var(--border-3);
   border-radius: var(--radius-control);
   background: var(--red-bg);
   font-size: 13px;

@@ -1,20 +1,20 @@
+/* Values from Bauhaus.dc.html and Projects.dc.html: sentence case, 12/600, 3px 8px. */
 .chip {
   display: inline-flex;
   align-items: center;
-  padding: 2px 7px;
+  padding: 3px 8px;
   border: 1px solid transparent;
   border-radius: var(--radius-chip);
-  font-family: var(--font-mono);
-  font-size: 10px;
-  font-weight: 500;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
   white-space: nowrap;
 }
 
+/* Dark text on the red, as the design has it: --bg on --red is 4.9:1, where --text-1 was 3.6:1. */
 .needs {
   background: var(--red);
-  color: var(--text-1);
+  color: var(--bg);
 }
 
 .review {
@@ -23,7 +23,7 @@
 }
 
 .outline {
-  border-color: var(--border-3);
+  border-color: var(--border-4);
   color: var(--text-2);
 }
 

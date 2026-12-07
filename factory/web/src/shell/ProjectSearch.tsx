@@ -25,6 +25,9 @@ export function ProjectSearch() {
   const id = useId();
   const listId = `${id}-list`;
   const inputRef = useRef<HTMLInputElement>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  // Set when Escape closes the narrow-screen field, so focus goes back to the button that opened it.
+  const refocusToggle = useRef(false);
   const [projects, setProjects] = useState<Project[]>([]);
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
@@ -45,6 +48,10 @@ export function ProjectSearch() {
 
   useEffect(() => {
     if (expanded) inputRef.current?.focus();
+    else if (refocusToggle.current) {
+      refocusToggle.current = false;
+      toggleRef.current?.focus();
+    }
   }, [expanded]);
 
   const needle = query.trim().toLowerCase();
@@ -80,13 +87,16 @@ export function ProjectSearch() {
       }
     } else if (event.key === "Escape") {
       close();
-      setExpanded(false);
+      if (expanded) {
+        refocusToggle.current = true;
+        setExpanded(false);
+      }
     }
   };
 
   return (
     <div className={styles.search}>
-      <button type="button" className={expanded ? `${styles.toggle} ${styles.toggleHidden}` : styles.toggle} aria-label="Open project search" aria-expanded={expanded} onClick={() => setExpanded(true)}>
+      <button ref={toggleRef} type="button" className={expanded ? `${styles.toggle} ${styles.toggleHidden}` : styles.toggle} aria-label="Open project search" aria-expanded={expanded} onClick={() => setExpanded(true)}>
         <SearchIcon />
       </button>
       <div className={expanded ? `${styles.field} ${styles.fieldExpanded}` : styles.field}>

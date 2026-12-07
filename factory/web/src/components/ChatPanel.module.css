@@ -42,6 +42,11 @@
   line-height: 1.55;
 }
 
+.log:focus-visible {
+  outline: 2px solid var(--blue-lt);
+  outline-offset: -2px;
+}
+
 .phil {
   display: flex;
   gap: 12px;

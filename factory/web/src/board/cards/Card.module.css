@@ -10,11 +10,6 @@
   background: var(--surface-2);
 }
 
-/* The item open in the sidebar. */
-.selected {
-  border-color: var(--blue);
-}
-
 .live {
   gap: 10px;
   border-color: var(--blue);
@@ -120,10 +115,10 @@
   color: var(--text-2);
 }
 
-/* The agent's text mark; the border colour is the source's, between --border-4 and --text-5. */
+/* The agent's text mark. The source's #3A3D44 border is not a token; --border-4 (neutral chip borders) is the nearest. */
 .agentMark {
   padding: 1px 5px;
-  border: 1px solid #3a3d44;
+  border: 1px solid var(--border-4);
   border-radius: var(--radius-chip);
   font-family: var(--font-mono);
   font-size: 10px;
@@ -248,10 +243,10 @@
   font-weight: 600;
 }
 
-/* On the red card the outline is the source's dark red. */
+/* On the red card. The source's dark red outline (#3A2420) is not a token; --border-3 is the nearest. */
 .card .onRed {
   padding: 8px 10px;
-  border-color: #3a2420;
+  border-color: var(--border-3);
   border-radius: 6px;
   font-size: 12px;
   font-weight: 400;
@@ -262,7 +257,7 @@
   display: inline-flex;
   align-items: center;
   padding: 8px 10px;
-  border: 1px solid #3a2420;
+  border: 1px solid var(--border-3);
   border-radius: 6px;
   color: var(--text-1);
   font-size: 12px;

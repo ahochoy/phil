@@ -31,7 +31,6 @@ export function formatDuration(ms: number): string {
   const rest = minutes % 60;
   return rest === 0 ? `${Math.floor(minutes / 60)} h` : `${Math.floor(minutes / 60)} h ${rest} min`;
 }
-export const formatClock = (ms: number) => new Date(ms).toLocaleTimeString();
 
 const pad = (n: number) => String(n).padStart(2, "0");
 /** A running timer: "14:32", or "1:05:09" past an hour. */
@@ -69,7 +68,6 @@ export function formatReset(ms: number, timezone: string): string {
   const part = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
   return `${part("weekday")} ${part("day")} ${part("month")} ${part("hour")}:${part("minute")} (${timezone})`;
 }
-export const formatTime = (ms: number) => new Date(ms).toLocaleString();
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -97,4 +95,9 @@ export function formatDate(at: number): string {
   const d = new Date(at);
   return `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
 }
-export const formatPath = (path: string | null) => (path ? path.replace("_", " ") : "–");
+/** "6 Dec 2026 21:14": a date and 24-hour time in the browser's time, written the same way in every locale. */
+export function formatTime(at: number): string {
+  const d = new Date(at);
+  return `${formatDate(at)} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+export const formatPath =(path: string | null) => (path ? path.replace("_", " ") : "–");

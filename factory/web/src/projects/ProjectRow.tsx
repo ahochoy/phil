@@ -5,6 +5,7 @@ import { formatRelative, formatUsd } from "../format";
 import { BoardBar } from "../home/BoardBar";
 import { Chip } from "../ui/Chip";
 import { ProjectIcon } from "../ui/ProjectIcon";
+import { VisuallyHidden } from "../ui/VisuallyHidden";
 import styles from "./ProjectRow.module.css";
 
 const SOURCE_LABEL: Record<SourceKind, string> = { linear: "Linear", github: "GitHub" };
@@ -47,17 +48,17 @@ export function ProjectRow({ project, items, failed, spendUsd, now }: Props) {
       </span>
       <span className={styles.board}>
         {items ? (
-          <BoardBar placed={placeItems(items, "all", now)} />
+          <BoardBar placed={placeItems(items, "all", now)} compact />
         ) : (
           <span className={styles.quiet}>{failed ? "Couldn't load the items" : "Loading"}</span>
         )}
       </span>
       <span className={styles.number}>
-        <span className={styles.hidden}>Building: </span>
+        <VisuallyHidden>Building: </VisuallyHidden>
         <span data-cell="agents">{building ?? "—"}</span>
       </span>
       <span className={styles.activity}>
-        <span className={styles.hidden}>Last activity: </span>
+        <VisuallyHidden>Last activity: </VisuallyHidden>
         {latest ? (
           <>
             <span className={styles.activityTitle}>{latest.title}</span>
@@ -68,7 +69,7 @@ export function ProjectRow({ project, items, failed, spendUsd, now }: Props) {
         )}
       </span>
       <span className={styles.number}>
-        <span className={styles.hidden}>Spent this month: </span>
+        <VisuallyHidden>Spent this month: </VisuallyHidden>
         <span>{spendUsd === null ? "—" : formatUsd(spendUsd)}</span>
       </span>
       <span className={styles.chips}>

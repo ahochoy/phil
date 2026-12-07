@@ -1,11 +1,18 @@
 import { describe, expect, it } from "vitest";
 import type { RunStatus } from "./api";
-import { formatCost, formatDate, formatDuration, isActiveRun, isLiveRun } from "./format";
+import { formatCost, formatDate, formatDuration, formatTime, isActiveRun, isLiveRun } from "./format";
 
 describe("formatDate", () => {
   it("writes day, short month and year the same way in every locale", () => {
     expect(formatDate(new Date(2026, 11, 6, 15, 30).getTime())).toBe("6 Dec 2026");
     expect(formatDate(new Date(2027, 0, 14, 0, 5).getTime())).toBe("14 Jan 2027");
+  });
+});
+
+describe("formatTime", () => {
+  it("adds a 24-hour time to the date, the same way in every locale", () => {
+    expect(formatTime(new Date(2026, 11, 3, 21, 14).getTime())).toBe("3 Dec 2026 21:14");
+    expect(formatTime(new Date(2027, 0, 14, 9, 5).getTime())).toBe("14 Jan 2027 09:05");
   });
 });
 

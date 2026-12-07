@@ -66,6 +66,20 @@
   gap: 6px;
 }
 
+/* Projects.dc.html: shape and count only. */
+.compact {
+  gap: 4px 10px;
+  font-size: 11px;
+}
+
+.compact .entry {
+  gap: 4px;
+}
+
+.compact .count {
+  color: var(--text-3);
+}
+
 .count {
   color: var(--text-1);
 }

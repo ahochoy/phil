@@ -49,11 +49,12 @@ export function SpendPill() {
   usePolling(() => void load(), POLL_MS, true);
 
   // Mantine closes on Escape only while focus is inside the dropdown; the pill keeps focus when it opens, so
-  // listen on the document and hand focus back to the pill.
+  // listen on the document and hand focus back to the pill. An Escape something else already handled (a
+  // dialog, the search box) is left alone.
   useEffect(() => {
     if (!opened) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || event.defaultPrevented) return;
       setOpened(false);
       pillRef.current?.focus();
     };

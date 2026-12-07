@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef } from "react";
 import type { RunEvent } from "../api";
 import { formatFeedTime } from "../format";
+import { VisuallyHidden } from "../ui/VisuallyHidden";
 import styles from "./ActivityFeed.module.css";
 
 /** Each kind of line has its mark; a kind the page doesn't know gets a plain dot. */
@@ -29,9 +30,13 @@ export function ActivityFeed({ lines, trimmed, active }: { lines: RunEvent[]; tr
   if (lines.length === 0) return <p className={styles.empty}>No activity yet.</p>;
 
   return (
+    // It scrolls on its own, so it takes focus: a keyboard can then scroll it with the arrow keys.
     <div
       ref={box}
       className={styles.box}
+      tabIndex={0}
+      role="region"
+      aria-label="Activity"
       onScroll={(e) => {
         const el = e.currentTarget;
         pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
@@ -49,7 +54,7 @@ export function ActivityFeed({ lines, trimmed, active }: { lines: RunEvent[]; tr
                 {mark}
               </span>
               <span className={styles.text}>
-                {spoken && <span className={styles.hidden}>{`${spoken}: `}</span>}
+                {spoken && <VisuallyHidden>{`${spoken}: `}</VisuallyHidden>}
                 {line.text}
               </span>
             </li>

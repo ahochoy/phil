@@ -32,14 +32,12 @@ function useRunQuestion(item: QueueItem): string | null {
 export function NeedsCard({
   item,
   now,
-  selected,
   onOpen,
   onChanged,
   onReplyInChat,
 }: {
   item: QueueItem;
   now: number;
-  selected: boolean;
   onOpen(id: string): void;
   onChanged?(): void;
   onReplyInChat?(): void;
@@ -67,7 +65,7 @@ export function NeedsCard({
   else if (item.state === "failed") what = <p className={styles.question}>{run?.outcome || "The build failed."}</p>;
 
   return (
-    <article className={[styles.card, styles.needs, selected && styles.selected].filter(Boolean).join(" ")}>
+    <article className={`${styles.card} ${styles.needs}`}>
       <span className={styles.key}>{item.externalKey}</span>
       <button type="button" className={styles.title} onClick={() => onOpen(item.id)}>
         {item.title}

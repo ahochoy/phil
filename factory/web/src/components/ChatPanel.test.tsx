@@ -1,4 +1,4 @@
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeSocket, renderRoute, stubFetch } from "../test/utils";
@@ -48,6 +48,35 @@ describe("ChatPanel", () => {
     receive(socket, { type: "reply", text: "Sure, which page?" });
     expect(screen.getAllByTestId("assistant-message")).toHaveLength(1);
     expect(screen.getByTestId("assistant-message")).toHaveTextContent("Sure, which page?");
+  });
+
+  it("follows new lines only while the reader is at the bottom", async () => {
+    const socket = await connect();
+    const log = screen.getByTestId("chat-log");
+    // jsdom has no layout: give the log a fixed size with 800 px to scroll.
+    Object.defineProperty(log, "scrollHeight", { configurable: true, value: 1000 });
+    Object.defineProperty(log, "clientHeight", { configurable: true, value: 200 });
+    const scrollTo = (top: number) => {
+      log.scrollTop = top;
+      fireEvent.scroll(log);
+    };
+
+    // At the bottom, a streamed token keeps the newest line in view.
+    scrollTo(800);
+    receive(socket, { type: "token", text: "Sure, " });
+    expect(log.scrollTop).toBe(1000);
+
+    // Scrolled up to read back, it stays put while the reply streams in.
+    scrollTo(100);
+    receive(socket, { type: "token", text: "which page?" });
+    receive(socket, { type: "reply", text: "Sure, which page?" });
+    expect(log.scrollTop).toBe(100);
+
+    // Sending a message goes back to the bottom.
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText("Message"), "the settings page");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    expect(log.scrollTop).toBe(1000);
   });
 
   it("Phil's messages carry his avatar and no bubble; yours are bubbles", async () => {

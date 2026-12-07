@@ -43,6 +43,8 @@ describe("NotificationSettings", () => {
     // Recent: subject and status for all three statuses.
     const sent = screen.getByText("Budget: this week at 80% ($4.00 of $5.00)").closest("tr")!;
     expect(within(sent).getByText("sent")).toBeInTheDocument();
+    // The time reads the same in every locale ("3 Dec 2026 21:14" in UTC).
+    expect(sent).toHaveTextContent(/\d{1,2} Dec 2026 \d{2}:\d{2}/);
     expect(within(screen.getByText("PR opened: HHA-137").closest("tr")!).getByText("pending")).toBeInTheDocument();
     const failed = screen.getByText("Build failed: HHA-9").closest("tr")!;
     expect(within(failed).getByText("failed")).toBeInTheDocument();

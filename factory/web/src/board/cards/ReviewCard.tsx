@@ -13,19 +13,17 @@ export function prNumber(url: string | null | undefined): number | null {
 export function ReviewCard({
   item,
   now,
-  selected,
   onOpen,
 }: {
   item: QueueItem;
   now: number;
-  selected: boolean;
   onOpen(id: string): void;
 }) {
   const href = safeHref(item.run?.prUrl ?? "");
   const number = prNumber(href);
   const label = `${item.run?.draft ? "Draft PR" : "PR"}${number === null ? "" : ` #${number}`}`;
   return (
-    <article className={selected ? `${styles.card} ${styles.selected}` : styles.card}>
+    <article className={styles.card}>
       <span className={styles.key}>{item.externalKey}</span>
       <button type="button" className={styles.title} onClick={() => onOpen(item.id)}>
         {item.title}

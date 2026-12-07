@@ -18,8 +18,6 @@ import { useLiveLines } from "./useLiveLines";
 export type BoardProps = {
   items: QueueItem[];
   project: Project;
-  /** The item open in the sidebar, highlighted on the board. */
-  selectedItemId?: string;
   onOpenItem(id: string): void;
   /** Called after a card changed an item (Queue, Retry), so the items can be read again. */
   onChanged?(): void;
@@ -28,7 +26,7 @@ export type BoardProps = {
 };
 
 /** A project's items in six status columns, with the column toggles and the Done window above them. */
-export function Board({ items, project, selectedItemId, onOpenItem, onChanged, onReplyInChat }: BoardProps) {
+export function Board({ items, project, onOpenItem, onChanged, onReplyInChat }: BoardProps) {
   const prefs = useBoardPrefs(project.id);
   const now = Date.now();
   const placed = placeItems(items, prefs.window, now);
@@ -38,7 +36,7 @@ export function Board({ items, project, selectedItemId, onOpenItem, onChanged, o
 
   const content: Record<ColumnName, ReactNode> = {
     incoming: placed.incoming.map((item) => (
-      <IncomingCard key={item.id} item={item} selected={item.id === selectedItemId} onChanged={onChanged} {...card} />
+      <IncomingCard key={item.id} item={item} onChanged={onChanged} {...card} />
     )),
     next: (
       <>
@@ -50,25 +48,18 @@ export function Board({ items, project, selectedItemId, onOpenItem, onChanged, o
         )}
         <ol className={styles.list}>
           {placed.next.map((item, index) => (
-            <NextUpRow key={item.id} item={item} position={index + 1} selected={item.id === selectedItemId} {...card} />
+            <NextUpRow key={item.id} item={item} position={index + 1} {...card} />
           ))}
         </ol>
       </>
     ),
     progress: placed.progress.map((item) => (
-      <ProgressCard key={item.id} item={item} lines={live[item.id] ?? []} selected={item.id === selectedItemId} onOpen={onOpenItem} />
+      <ProgressCard key={item.id} item={item} lines={live[item.id] ?? []} onOpen={onOpenItem} />
     )),
     needs: placed.needs.map((item) => (
-      <NeedsCard
-        key={item.id}
-        item={item}
-        selected={item.id === selectedItemId}
-        onChanged={onChanged}
-        onReplyInChat={onReplyInChat}
-        {...card}
-      />
+      <NeedsCard key={item.id} item={item} onChanged={onChanged} onReplyInChat={onReplyInChat} {...card} />
     )),
-    review: placed.review.map((item) => <ReviewCard key={item.id} item={item} selected={item.id === selectedItemId} {...card} />),
+    review: placed.review.map((item) => <ReviewCard key={item.id} item={item} {...card} />),
     done: (
       <>
         {placed.done.map((item) => (

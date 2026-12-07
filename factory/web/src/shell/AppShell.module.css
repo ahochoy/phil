@@ -12,6 +12,13 @@
   padding: 24px 36px;
 }
 
+/* On a phone the design's 36 px sides would take a fifth of the width. */
+@media (max-width: 599px) {
+  .main {
+    padding: 16px;
+  }
+}
+
 /*
  * A page that marks itself data-fill-window (an open item) stops at the window's height instead of growing
  * with its content, so its panes can scroll on their own while the header stays in place.

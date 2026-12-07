@@ -24,7 +24,7 @@ function renderSearch() {
     },
   });
   return render(
-    <MantineProvider theme={theme} forceColorScheme="dark">
+    <MantineProvider theme={theme} forceColorScheme="dark" env="test">
       <MemoryRouter initialEntries={["/"]}>
         <ProjectSearch />
         <Routes>
@@ -109,5 +109,15 @@ describe("ProjectSearch", () => {
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     await user.click(toggle);
     expect(screen.getByRole("combobox", { name: "Search projects" })).toHaveFocus();
+  });
+
+  it("on a narrow screen Escape closes the input and hands focus back to the icon button", async () => {
+    renderSearch();
+    const user = userEvent.setup();
+    const toggle = await screen.findByRole("button", { name: "Open project search" });
+    await user.click(toggle);
+    await user.keyboard("ho{Escape}");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveFocus();
   });
 });

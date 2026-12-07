@@ -58,16 +58,17 @@ describe("Home", () => {
     stubHome({ p2: [queued({ id: "b", projectId: "p2", state: "waiting" })] });
     renderRoute(<Home />, "/");
 
-    const tabs = await screen.findByRole("tablist", { name: "Project chats" });
-    await waitFor(() => expect(within(tabs).getAllByRole("tab")).toHaveLength(2));
-    const [first, second] = within(tabs).getAllByRole("tab");
+    const tabs = await screen.findByRole("group", { name: "Project chats" });
+    await waitFor(() => expect(within(tabs).getAllByRole("button")).toHaveLength(2));
+    const [first, second] = within(tabs).getAllByRole("button");
     expect(first).toHaveTextContent("# Householder");
     expect(second).toHaveTextContent("# Mediaplex");
-    expect(within(tabs).queryByRole("tab", { name: /Phil CLI/ })).not.toBeInTheDocument();
+    expect(within(tabs).queryByRole("button", { name: /Phil CLI/ })).not.toBeInTheDocument();
     await waitFor(() => expect(within(second).getByRole("img", { name: "Needs you" })).toBeInTheDocument());
     expect(within(first).queryByRole("img", { name: "Needs you" })).not.toBeInTheDocument();
     // The project that needs you is the one open.
-    await waitFor(() => expect(second).toHaveAttribute("aria-selected", "true"));
+    await waitFor(() => expect(second).toHaveAttribute("aria-pressed", "true"));
+    expect(first).toHaveAttribute("aria-pressed", "false");
   });
 
   it("switching a tab switches the chat", async () => {
@@ -78,11 +79,12 @@ describe("Home", () => {
     expect(FakeSocket.last().url).toContain("/api/projects/p1/chat");
 
     const user = userEvent.setup();
-    await user.click(await screen.findByRole("tab", { name: /Mediaplex/ }));
+    const channels = await screen.findByRole("group", { name: "Project chats" });
+    await user.click(within(channels).getByRole("button", { name: /Mediaplex/ }));
     await waitFor(() => expect(FakeSocket.instances).toHaveLength(2));
     expect(FakeSocket.last().url).toContain("/api/projects/p2/chat");
     expect(FakeSocket.instances[0].closed).toBe(true);
-    expect(screen.getByRole("tab", { name: /Mediaplex/ })).toHaveAttribute("aria-selected", "true");
+    expect(within(screen.getByRole("group", { name: "Project chats" })).getByRole("button", { name: /Mediaplex/ })).toHaveAttribute("aria-pressed", "true");
   });
 
   it("a project card shows its chip, bar, NOW and RECENTLY", async () => {
@@ -155,7 +157,7 @@ describe("Home", () => {
 
     expect(await screen.findByText("No active projects yet.")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Add project" })).toHaveAttribute("href", "/projects/new");
-    expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Project chats" })).not.toBeInTheDocument();
     await act(() => Promise.resolve());
   });
 });

@@ -13,8 +13,9 @@
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
-  height: calc(100vh - 132px);
-  height: calc(100dvh - 132px);
+  /* The window less the header row (24 + 38 px), the 24 px gap above and the 24 px below. */
+  height: calc(100vh - 110px);
+  height: calc(100dvh - 110px);
   min-height: 480px;
   overflow: hidden;
   border: 1px solid var(--border-2);
@@ -34,11 +35,15 @@
     grid-template-columns: minmax(0, 1fr);
   }
 
+  /*
+   * Stacked, the chat still comes first, but it stops short enough that the first project card's header shows
+   * above the fold (about 250 px: the header rows, the gaps and the card's title row), never below 360 px.
+   */
   .chat {
     position: static;
-    height: 70vh;
-    height: 70dvh;
-    min-height: 420px;
+    height: min(70vh, calc(100vh - 250px));
+    height: min(70dvh, calc(100dvh - 250px));
+    min-height: 360px;
   }
 }
 

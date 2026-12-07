@@ -23,12 +23,10 @@ function statusLine(item: QueueItem): string {
 export function ProgressCard({
   item,
   lines,
-  selected,
   onOpen,
 }: {
   item: QueueItem;
   lines: LiveLine[];
-  selected: boolean;
   onOpen(id: string): void;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -37,10 +35,8 @@ export function ProgressCard({
   const now = useNow(running && run.startedAt !== null);
   const timer = run?.startedAt != null ? formatTimer((run.endedAt ?? now) - run.startedAt) : null;
   const latest = lines.at(-1);
-  const classes = [styles.card, (expanded || selected) && styles.live].filter(Boolean).join(" ");
-
   return (
-    <article className={classes}>
+    <article className={expanded ? `${styles.card} ${styles.live}` : styles.card}>
       <button type="button" className={styles.toggle} aria-expanded={expanded} onClick={() => setExpanded((open) => !open)}>
         <span className={styles.row}>
           <span className={styles.key}>{item.externalKey}</span>

@@ -5,7 +5,7 @@ import styles from "./NotFound.module.css";
 export function NotFound({ message = "That page doesn't exist." }: { message?: string }) {
   return (
     <div className={styles.page}>
-      <p className={styles.message}>{message}</p>
+      <h1 className={styles.message}>{message}</h1>
       <Link to="/" className={styles.link}>
         Home
       </Link>

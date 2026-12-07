@@ -46,6 +46,8 @@ type Status = "connecting" | "open" | "reconnecting";
 
 const BACKOFF_START_MS = 1000;
 const BACKOFF_MAX_MS = 30_000;
+/** Within this of the bottom, the log counts as read to the end and follows new lines. */
+const NEAR_BOTTOM_PX = 48;
 const storageKey = (projectId: string) => `phil.chat.${projectId}`;
 
 function readStored(projectId: string): string | null {
@@ -221,10 +223,15 @@ export function ChatPanel({ projectId, title, actions }: { projectId: string; ti
     socketRef.current?.send(JSON.stringify({ ...message, chatId: chatIdRef.current }));
   }, []);
 
-  // The newest line stays in view as the chat grows.
+  // The newest line stays in view as the chat grows, for someone already reading at the bottom. Scrolling up
+  // to read back stops it; sending a message or opening another chat starts it again.
+  const pinned = useRef(true);
+  useEffect(() => {
+    pinned.current = true;
+  }, [projectId, generation]);
   useEffect(() => {
     const log = logRef.current;
-    if (log) log.scrollTop = log.scrollHeight;
+    if (log && pinned.current) log.scrollTop = log.scrollHeight;
   }, [messages, streaming, toolStatus, busy, card, changes, filed, error]);
 
   const open = status === "open";
@@ -235,6 +242,7 @@ export function ChatPanel({ projectId, title, actions }: { projectId: string; ti
     event.preventDefault();
     const value = text.trim();
     if (!value || !open || busy) return;
+    pinned.current = true;
     setMessages((m) => [...m, { role: "user", text: value }]);
     setText("");
     setError(null);
@@ -281,7 +289,19 @@ export function ChatPanel({ projectId, title, actions }: { projectId: string; ti
           {actions}
         </span>
       </div>
-      <div ref={logRef} className={styles.log}>
+      <div
+        ref={logRef}
+        className={styles.log}
+        // It scrolls on its own, so it takes focus: a keyboard can then scroll it with the arrow keys.
+        tabIndex={0}
+        role="region"
+        aria-label="Messages"
+        data-testid="chat-log"
+        onScroll={(event) => {
+          const log = event.currentTarget;
+          pinned.current = log.scrollHeight - log.scrollTop - log.clientHeight < NEAR_BOTTOM_PX;
+        }}
+      >
         {messages.map((m, i) => (m.role === "user" ? <Mine key={i} text={m.text} /> : <Phil key={i} text={m.text} />))}
         {streaming && <Phil text={streaming} />}
         {thinking && (

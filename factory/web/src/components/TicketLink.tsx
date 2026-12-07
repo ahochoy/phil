@@ -1,13 +1,13 @@
-import { Anchor, Text } from "@mantine/core";
 import { safeHref } from "../format";
+import styles from "./TicketLink.module.css";
 
 /** A ticket's key as an external link, or plain text when its URL is not http(s). */
 export function TicketLink({ url, label }: { url: string; label: string }) {
   const href = safeHref(url);
-  if (!href) return <Text span>{label}</Text>;
+  if (!href) return <span>{label}</span>;
   return (
-    <Anchor href={href} target="_blank" rel="noopener noreferrer">
+    <a className={styles.link} href={href} target="_blank" rel="noopener noreferrer">
       {label}
-    </Anchor>
+    </a>
   );
 }

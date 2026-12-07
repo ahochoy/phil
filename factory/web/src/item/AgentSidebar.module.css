@@ -169,7 +169,7 @@
 
 .agentMark {
   padding: 1px 5px;
-  border: 1px solid #3a3d44;
+  border: 1px solid var(--border-4);
   border-radius: var(--radius-chip);
   font-family: var(--font-mono);
   font-size: 10px;
@@ -210,7 +210,7 @@
   display: flex;
   gap: 8px;
   padding: 10px 12px;
-  border: 1px solid #3a2420;
+  border: 1px solid var(--border-3);
   border-radius: var(--radius-control);
   background: var(--red-bg);
   color: var(--text-1);

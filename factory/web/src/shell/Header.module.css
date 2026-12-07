@@ -4,9 +4,15 @@
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  min-height: 72px;
   box-sizing: border-box;
-  padding: 0 36px;
+  /* The design's page padding (24px 36px); the main area below adds its own 24px gap. */
+  padding: 24px 36px 0;
+}
+
+@media (max-width: 599px) {
+  .header {
+    padding: 16px 16px 0;
+  }
 }
 
 .left,

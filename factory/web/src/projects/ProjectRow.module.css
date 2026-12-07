@@ -19,9 +19,25 @@
   outline-offset: -2px;
 }
 
-/* Archived rows are dimmed. */
-.dimmed {
-  opacity: 0.6;
+/*
+ * Archived rows are dimmed by stepping their text down a grey (never below --text-4, so it stays readable)
+ * and fading only the bar, not with opacity on the whole row.
+ */
+.dimmed,
+.dimmed .repo,
+.dimmed .activity {
+  color: var(--text-3);
+}
+
+.dimmed .description,
+.dimmed .source,
+.dimmed .when,
+.dimmed .quiet {
+  color: var(--text-4);
+}
+
+.dimmed .board [role="img"] {
+  opacity: 0.5;
 }
 
 .project {
@@ -103,14 +119,4 @@
   flex-wrap: wrap;
   gap: 6px;
   justify-self: start;
-}
-
-/* Column names for screen readers; the header row above the list is for the eye. */
-.hidden {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
 }

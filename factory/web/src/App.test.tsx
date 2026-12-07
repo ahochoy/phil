@@ -42,7 +42,7 @@ function stubProjectScreens() {
 
 function renderApp(url: string) {
   return render(
-    <MantineProvider theme={theme} forceColorScheme="dark">
+    <MantineProvider theme={theme} forceColorScheme="dark" env="test">
       <MemoryRouter initialEntries={[url]}>
         <App />
       </MemoryRouter>
@@ -70,6 +70,14 @@ describe("App routes", () => {
     renderApp("/items/gone");
     const main = within(await screen.findByRole("main"));
     expect(await main.findByText("That item doesn't exist.")).toBeInTheDocument();
+    expect(main.getByRole("link", { name: "Home" })).toHaveAttribute("href", "/");
+  });
+
+  it("an old item link that fails to load says why and offers a way Home", async () => {
+    stubFetch({ "GET /api/items/i1": { status: 500, body: { error: "database down" } } });
+    renderApp("/items/i1");
+    const main = within(await screen.findByRole("main"));
+    expect(await main.findByText("Couldn't open this item: database down")).toBeInTheDocument();
     expect(main.getByRole("link", { name: "Home" })).toHaveAttribute("href", "/");
   });
 

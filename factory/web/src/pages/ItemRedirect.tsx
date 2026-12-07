@@ -29,6 +29,6 @@ export function ItemRedirect() {
 
   if (target) return <Navigate to={target} replace />;
   if (missing) return <NotFound message="That item doesn't exist." />;
-  if (error) return <p role="alert">{error}</p>;
+  if (error) return <NotFound message={`Couldn't open this item: ${error}`} />;
   return null;
 }

@@ -1,5 +1,6 @@
 import type { Run, RunStage } from "../api";
 import { formatDuration, STAGE_LABEL } from "../format";
+import { VisuallyHidden } from "../ui/VisuallyHidden";
 import styles from "./PlanBar.module.css";
 
 const STEPS: RunStage[] = ["setup", "plan", "build", "review", "pr"];
@@ -32,8 +33,8 @@ export function PlanBar({ run }: { run: Run | null }) {
             <span className={styles.label}>
               {state === "ended" && <span aria-hidden="true">✕ </span>}
               {STAGE_LABEL[stage]}
-              {state === "done" && <span className={styles.hidden}>done</span>}
-              {state === "ended" && <span className={styles.hidden}>{run?.status}</span>}
+              {state === "done" && <VisuallyHidden>done</VisuallyHidden>}
+              {state === "ended" && <VisuallyHidden>{run?.status}</VisuallyHidden>}
             </span>
             {took && <span className={styles.took}>{took}</span>}
           </li>

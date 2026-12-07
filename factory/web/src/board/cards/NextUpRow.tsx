@@ -7,19 +7,16 @@ export function NextUpRow({
   item,
   position,
   now,
-  selected,
   onOpen,
 }: {
   item: QueueItem;
   position: number;
   now: number;
-  selected: boolean;
   onOpen(id: string): void;
 }) {
   const first = position === 1;
-  const classes = [styles.nextRow, first && styles.first, selected && styles.selected].filter(Boolean).join(" ");
   return (
-    <li className={classes}>
+    <li className={first ? `${styles.nextRow} ${styles.first}` : styles.nextRow}>
       <span className={styles.order}>{position}</span>
       <span className={styles.nextBody}>
         <button type="button" className={styles.title} onClick={() => onOpen(item.id)}>

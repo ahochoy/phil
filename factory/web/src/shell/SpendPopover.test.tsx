@@ -17,10 +17,9 @@ function stubShell(spend: SpendResponse = spendResponse(), settings: BudgetSetti
 
 async function openPopover() {
   const user = userEvent.setup();
-  // A loaded machine can be slow to mount the popover; allow more than the default second.
-  const pill = await screen.findByRole("button", { name: /\$9\.10/ }, { timeout: 4000 });
+  const pill = await screen.findByRole("button", { name: /\$9\.10/ });
   await user.click(pill);
-  return { user, pill, dialog: await screen.findByRole("dialog", {}, { timeout: 4000 }) };
+  return { user, pill, dialog: await screen.findByRole("dialog") };
 }
 
 describe("SpendPill", () => {
@@ -84,6 +83,21 @@ describe("SpendPill", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(pill).toHaveAttribute("aria-expanded", "false");
     expect(pill).toHaveFocus();
+  });
+
+  it("an Escape something else already handled leaves the popover open", async () => {
+    stubShell();
+    renderRoute(<SpendPill />, "/");
+    const { user, pill } = await openPopover();
+    const handled = (event: KeyboardEvent) => event.preventDefault();
+    document.addEventListener("keydown", handled, { capture: true });
+    try {
+      await user.keyboard("{Escape}");
+    } finally {
+      document.removeEventListener("keydown", handled, { capture: true });
+    }
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(pill).toHaveAttribute("aria-expanded", "true");
   });
 
   it("a click outside closes the popover", async () => {

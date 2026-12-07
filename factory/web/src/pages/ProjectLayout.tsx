@@ -8,6 +8,7 @@ import { useHeaderCrumbs } from "../shell/headerCrumbs";
 import { usePolling } from "../usePolling";
 import { Chip } from "../ui/Chip";
 import { DotWave } from "../ui/DotWave";
+import { VisuallyHidden } from "../ui/VisuallyHidden";
 import styles from "./ProjectLayout.module.css";
 
 const POLL_MS = 10_000;
@@ -65,6 +66,9 @@ const VIEWS = [
 export function ProjectLayout() {
   const { id = "" } = useParams();
   const itemView = useMatch("/projects/:id/items/:itemId") !== null;
+  const settingsView = useMatch("/projects/:id/settings/*") !== null;
+  const linksView = useMatch("/projects/:id/links/*") !== null;
+  const ownHeading = settingsView || linksView;
   const [project, setProject] = useState<Project | null>(null);
   const [projectError, setProjectError] = useState<string | null>(null);
   const [missing, setMissing] = useState(false);
@@ -143,6 +147,8 @@ export function ProjectLayout() {
     // data-fill-window tells the app shell to stop at the window's height (AppShell.module.css).
     <div className={layoutClass} data-fill-window={itemView ? "" : undefined}>
       <div className={styles.page}>
+        {/* The name shows in the breadcrumbs; settings and links pages have their own visible heading. */}
+        {!ownHeading && <VisuallyHidden as="h1">{project.name}</VisuallyHidden>}
         <div className={styles.bar}>
           <nav aria-label="Project views" className={styles.views}>
             {VIEWS.map((view) => (

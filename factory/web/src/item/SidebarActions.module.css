@@ -27,7 +27,7 @@
   flex-direction: column;
   gap: 10px;
   padding: 12px;
-  border: 1px solid #3a2420;
+  border: 1px solid var(--border-3);
   border-radius: var(--radius-control);
   background: var(--red-bg);
 }
@@ -75,9 +75,9 @@
   padding: 11px;
 }
 
-/* The source's Stop: a dark red outline. */
+/* The source's Stop has a dark red outline (#3A2420), which is not a token; --border-3 is the nearest. */
 .stop {
-  border-color: #3a2420;
+  border-color: var(--border-3);
 }
 
 .hint {
