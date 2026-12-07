@@ -132,39 +132,54 @@ describe("prChecks", () => {
 describe("rerunChecks", () => {
   beforeEach(() => clearInstallationTokenCache());
 
+  const BRANCH = "phil/hha-12";
+  const prRun = { event: "pull_request", head_branch: BRANCH, head_sha: SHA, pull_requests: [{ number: 7 }] };
   const workflowRuns = () =>
     json({
       workflow_runs: [
-        { id: 11, name: "CI", status: "completed", conclusion: "failure" },
-        { id: 12, name: "Lint", status: "completed", conclusion: "success" },
-        { id: 13, name: "Deploy", status: "in_progress", conclusion: null },
+        { ...prRun, id: 11, name: "CI", status: "completed", conclusion: "failure" },
+        { ...prRun, id: 12, name: "Lint", status: "completed", conclusion: "success" },
+        { ...prRun, id: 13, name: "Deploy", status: "in_progress", conclusion: null },
+        // A push to the PR's branch runs on the same commit, but isn't the PR's run.
+        { ...prRun, id: 14, name: "Deploy on push", event: "push", pull_requests: [], status: "completed", conclusion: "failure" },
+        // A run tied to another PR, even on the same branch, isn't this PR's.
+        { ...prRun, id: 15, name: "Other PR CI", pull_requests: [{ number: 8 }], status: "completed", conclusion: "failure" },
+        // A pull_request run with no PR listed (as a fork PR's are) counts by its event and branch.
+        { ...prRun, id: 16, name: "Fork CI", pull_requests: [], status: "completed", conclusion: "failure" },
       ],
     });
+  const suite = { head_sha: SHA, pull_requests: [] as Array<{ number: number }>, latest_check_runs_count: 1 };
   const suites = () =>
     json({
       check_suites: [
         // The Actions suites are rerun through the workflow runs above, not rerequested.
-        { id: 21, status: "completed", conclusion: "failure", latest_check_runs_count: 1, app: { slug: "github-actions", name: "GitHub Actions" } },
-        { id: 22, status: "completed", conclusion: "failure", latest_check_runs_count: 1, app: { slug: "vercel", name: "Vercel" } },
-        { id: 23, status: "completed", conclusion: "failure", latest_check_runs_count: 2, app: { slug: "codecov", name: "Codecov" } },
-        { id: 24, status: "completed", conclusion: "success", latest_check_runs_count: 1, app: { slug: "sonar", name: "Sonar" } },
+        { ...suite, id: 21, status: "completed", conclusion: "failure", app: { slug: "github-actions", name: "GitHub Actions" } },
+        { ...suite, id: 22, status: "completed", conclusion: "failure", pull_requests: [{ number: 7 }], app: { slug: "vercel", name: "Vercel" } },
+        { ...suite, id: 23, status: "completed", conclusion: "failure", latest_check_runs_count: 2, app: { slug: "codecov", name: "Codecov" } },
+        { ...suite, id: 24, status: "completed", conclusion: "success", app: { slug: "sonar", name: "Sonar" } },
+        // A suite another PR's: left alone.
+        { ...suite, id: 25, status: "completed", conclusion: "failure", pull_requests: [{ number: 8 }], app: { slug: "other", name: "Other" } },
       ],
     });
+  const created = () => new Response(null, { status: 201 });
   const routes = (extra: Record<string, () => Response> = {}) => ({
     [`${API}/pulls/7`]: pull,
     [`${API}/actions/runs`]: workflowRuns,
     [`${API}/commits/${SHA}/check-suites`]: suites,
-    [`${API}/actions/runs/11/rerun-failed-jobs`]: () => new Response(null, { status: 201 }),
-    [`${API}/actions/runs/11/rerun`]: () => new Response(null, { status: 201 }),
-    [`${API}/actions/runs/12/rerun`]: () => new Response(null, { status: 201 }),
-    [`${API}/check-suites/22/rerequest`]: () => new Response(null, { status: 201 }),
+    [`${API}/actions/runs/11/rerun-failed-jobs`]: created,
+    [`${API}/actions/runs/11/rerun`]: created,
+    [`${API}/actions/runs/12/rerun`]: created,
+    [`${API}/actions/runs/16/rerun-failed-jobs`]: created,
+    [`${API}/actions/runs/16/rerun`]: created,
+    [`${API}/check-suites/22/rerequest`]: created,
     [`${API}/check-suites/23/rerequest`]: () => json({ message: "Unprocessable" }, 422),
-    [`${API}/check-suites/24/rerequest`]: () => new Response(null, { status: 201 }),
+    [`${API}/check-suites/24/rerequest`]: created,
     ...extra,
   });
   const posts = (calls: Call[]) => calls.filter((c) => c.method === "POST" && c.url.host === "api.github.com" && !c.url.pathname.startsWith("/app/")).map((c) => c.url.pathname);
+  const notThisPr = ["/runs/14/", "/runs/15/", "/check-suites/25/"];
 
-  test("with failed, reruns the failed workflow runs' jobs and rerequests the other failed suites", async () => {
+  test("with failed, reruns the PR's failed workflow runs' jobs and rerequests its other failed suites", async () => {
     const { calls, impl } = makeFetch(routes());
     const result = await rerunChecks(await fakeEnv(), "acme/widgets", 7, "failed", impl);
 
@@ -172,24 +187,40 @@ describe("rerunChecks", () => {
     expect(runsCall.url.searchParams.get("head_sha")).toBe(SHA);
     expect(posts(calls)).toEqual([
       "/repos/acme/widgets/actions/runs/11/rerun-failed-jobs",
+      "/repos/acme/widgets/actions/runs/16/rerun-failed-jobs",
       "/repos/acme/widgets/check-suites/22/rerequest",
       "/repos/acme/widgets/check-suites/23/rerequest",
     ]);
-    expect(result).toEqual({ rerun: ["CI", "Vercel"], skipped: ["Codecov"], inProgress: ["Deploy"] });
+    expect(posts(calls).some((p) => notThisPr.some((n) => p.includes(n)))).toBe(false);
+    expect(result).toEqual({ rerun: ["CI", "Fork CI", "Vercel"], skipped: ["Codecov"], inProgress: ["Deploy"] });
   });
 
-  test("with all, reruns every completed workflow run, and never one in progress", async () => {
+  test("with all, reruns every completed run of the PR, never one in progress or one not the PR's", async () => {
     const { calls, impl } = makeFetch(routes());
     const result = await rerunChecks(await fakeEnv(), "acme/widgets", 7, "all", impl);
     expect(posts(calls)).toEqual([
       "/repos/acme/widgets/actions/runs/11/rerun",
       "/repos/acme/widgets/actions/runs/12/rerun",
+      "/repos/acme/widgets/actions/runs/16/rerun",
       "/repos/acme/widgets/check-suites/22/rerequest",
       "/repos/acme/widgets/check-suites/23/rerequest",
       "/repos/acme/widgets/check-suites/24/rerequest",
     ]);
-    expect(posts(calls).some((p) => p.includes("/runs/13/"))).toBe(false);
-    expect(result).toEqual({ rerun: ["CI", "Lint", "Vercel", "Sonar"], skipped: ["Codecov"], inProgress: ["Deploy"] });
+    expect(result).toEqual({ rerun: ["CI", "Lint", "Fork CI", "Vercel", "Sonar"], skipped: ["Codecov"], inProgress: ["Deploy"] });
+  });
+
+  test("refuses a merged or closed PR, rerunning nothing", async () => {
+    for (const [state, merged, text] of [
+      ["closed", true, "PR #7 is merged; there's nothing to rerun."],
+      ["closed", false, "PR #7 is closed; there's nothing to rerun."],
+    ] as const) {
+      clearInstallationTokenCache();
+      const { calls, impl } = makeFetch(
+        routes({ [`${API}/pulls/7`]: () => json({ number: 7, title: "x", state, merged, html_url: "", head: { ref: BRANCH, sha: SHA }, base: { ref: "main" } }) }),
+      );
+      await expect(rerunChecks(await fakeEnv(), "acme/widgets", 7, "failed", impl)).rejects.toThrow(text);
+      expect(posts(calls)).toEqual([]);
+    }
   });
 
   test("throws a permission error naming Actions: read and write on a 403", async () => {

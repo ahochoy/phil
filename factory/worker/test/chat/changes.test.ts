@@ -383,6 +383,17 @@ test("a rerun_checks row the GitHub App lacks the permission for fails with the 
   expect((await pendingChanges(db, chatId)).map((r) => r.status)).toEqual(["failed"]);
 });
 
+test("a rerun_checks row on a merged PR fails with the merged text", async () => {
+  const chatId = crypto.randomUUID();
+  const message = "PR #9 is merged; there's nothing to rerun.";
+  const { code } = rerunCode(async () => {
+    throw new Error(message);
+  });
+  const rows = await proposeChanges(db, chatId, [rerunRow(7)], [{ prNumber: 9, which: "failed" }]);
+  const after = await applyRows({ db, adapter: new FakeTicketAdapter(), pickUp, chatId, projectId: project.id, sourceKind: "linear", code }, rows);
+  expect(after.map((r) => [r.status, r.error])).toEqual([["failed", message]]);
+});
+
 test("rows from another chat are not applied", async () => {
   const adapter = new FakeTicketAdapter();
   adapter.tickets = [linearTicket(1)];

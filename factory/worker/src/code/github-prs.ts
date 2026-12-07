@@ -159,28 +159,56 @@ export type RerunWhich = "failed" | "all";
 /** What a rerun did: the checks rerun, the ones GitHub wouldn't rerequest, and the ones still running (left alone). */
 export type RerunResult = { rerun: string[]; skipped: string[]; inProgress: string[] };
 
-type WorkflowRun = { id: number; name: string | null; status: string; conclusion: string | null };
+type PrRef = { number: number };
+type WorkflowRun = {
+  id: number;
+  name: string | null;
+  status: string;
+  conclusion: string | null;
+  event?: string;
+  head_branch?: string | null;
+  head_sha?: string;
+  pull_requests?: PrRef[];
+};
 type CheckSuite = {
   id: number;
   status: string;
   conclusion: string | null;
+  head_sha?: string;
+  pull_requests?: PrRef[] | null;
   latest_check_runs_count?: number;
   app: { slug?: string; name?: string } | null;
 };
 
-// The PR's head commit, or an error the change row can show.
-async function prHead(api: ReturnType<typeof githubRepoApi>, repo: string, prNumber: number): Promise<string> {
+const PR_EVENTS = new Set(["pull_request", "pull_request_target"]);
+
+// The PR, or an error the change row can show.
+async function getPull(api: ReturnType<typeof githubRepoApi>, repo: string, prNumber: number): Promise<Pull> {
   const response = await api.api(`/repos/${repo}/pulls/${prNumber}`);
   if (response.status === 404) throw new Error(`No pull request #${prNumber} in ${repo}.`);
   if (refused(response.status)) throw permissionError("Pull requests", "read");
-  const pr = (await (await api.expectOk(response, "get pull request")).json()) as Pull;
-  return encodeURIComponent(pr.head.sha);
+  return (await (await api.expectOk(response, "get pull request")).json()) as Pull;
+}
+
+// Whether a workflow run is this PR's, not just one on the same commit (a push to the branch, say). A run
+// GitHub ties to PRs must list this one; a run it ties to none (as for a fork's PR) counts when a
+// pull_request event ran it on the PR's head branch.
+function prsRun(run: WorkflowRun, pr: Pull): boolean {
+  if (run.head_sha !== undefined && run.head_sha !== pr.head.sha) return false;
+  if (run.pull_requests?.length) return run.pull_requests.some((p) => p.number === pr.number);
+  return run.event !== undefined && PR_EVENTS.has(run.event) && run.head_branch === pr.head.ref;
+}
+
+// Whether a check suite is this PR's: on its head commit, and not tied only to other PRs.
+function prsSuite(suite: CheckSuite, pr: Pull): boolean {
+  if (suite.head_sha !== undefined && suite.head_sha !== pr.head.sha) return false;
+  return !suite.pull_requests?.length || suite.pull_requests.some((p) => p.number === pr.number);
 }
 
 /** The names of the PR head's failed check runs, for the rerun row's "from". Empty when Checks can't be read. */
 export async function failedChecks(env: Env, repo: string, prNumber: number, fetchImpl: typeof fetch = fetch): Promise<string[]> {
   const gh = githubRepoApi(env, repo, fetchImpl);
-  const sha = await prHead(gh, repo, prNumber);
+  const sha = encodeURIComponent((await getPull(gh, repo, prNumber)).head.sha);
   const response = await gh.api(`/repos/${repo}/commits/${sha}/check-runs?per_page=100`);
   if (refused(response.status)) return [];
   const { check_runs: runs } = (await (await gh.expectOk(response, "list check runs")).json()) as { check_runs: CheckRun[] };
@@ -189,15 +217,19 @@ export async function failedChecks(env: Env, repo: string, prNumber: number, fet
 }
 
 /**
- * Reruns the PR head's checks: GitHub Actions workflow runs through the Actions API (only the failed jobs
- * of failed runs with `failed`, every completed run with `all`), and other apps' check suites by asking
- * GitHub to rerequest them. Nothing still running is touched. A suite GitHub won't rerequest for this
- * app (422) is listed as skipped. A missing permission throws GithubPermissionError naming it.
+ * Reruns an open PR's checks on its head commit: its GitHub Actions workflow runs through the Actions API
+ * (only the failed jobs of failed runs with `failed`, every completed run with `all`), and other apps'
+ * check suites by asking GitHub to rerequest them. Only the PR's own runs and suites (prsRun, prsSuite):
+ * a run a push to the branch started is left alone. Nothing still running is touched. A suite GitHub
+ * won't rerequest for this app (422) is listed as skipped. A merged or closed PR is refused, and a
+ * missing permission throws GithubPermissionError naming it.
  */
 export async function rerunChecks(env: Env, repo: string, prNumber: number, which: RerunWhich, fetchImpl: typeof fetch = fetch): Promise<RerunResult> {
   const gh = githubRepoApi(env, repo, fetchImpl);
   const { api, expectOk } = gh;
-  const sha = await prHead(gh, repo, prNumber);
+  const pr = await getPull(gh, repo, prNumber);
+  if (pr.merged || pr.state !== "open") throw new Error(`PR #${prNumber} is ${pr.merged ? "merged" : "closed"}; there's nothing to rerun.`);
+  const sha = encodeURIComponent(pr.head.sha);
   const result: RerunResult = { rerun: [], skipped: [], inProgress: [] };
   const wanted = (status: string, conclusion: string | null) => status === "completed" && (which === "all" || (conclusion !== null && FAILED.has(conclusion)));
 
@@ -205,6 +237,7 @@ export async function rerunChecks(env: Env, repo: string, prNumber: number, whic
   if (refused(runsResponse.status)) throw permissionError("Actions", "read and write");
   const { workflow_runs: runs } = (await (await expectOk(runsResponse, "list workflow runs")).json()) as { workflow_runs: WorkflowRun[] };
   for (const run of runs) {
+    if (!prsRun(run, pr)) continue;
     const name = run.name ?? `workflow run ${run.id}`;
     if (run.status !== "completed") {
       result.inProgress.push(name);
@@ -223,7 +256,7 @@ export async function rerunChecks(env: Env, repo: string, prNumber: number, whic
   const { check_suites: suites } = (await (await expectOk(suitesResponse, "list check suites")).json()) as { check_suites: CheckSuite[] };
   for (const suite of suites) {
     // Actions' suites were rerun above; a suite with no check runs is one an app never ran on this commit.
-    if (suite.app?.slug === "github-actions" || suite.latest_check_runs_count === 0) continue;
+    if (suite.app?.slug === "github-actions" || suite.latest_check_runs_count === 0 || !prsSuite(suite, pr)) continue;
     const name = suite.app?.name ?? suite.app?.slug ?? `check suite ${suite.id}`;
     if (suite.status !== "completed") {
       result.inProgress.push(name);
