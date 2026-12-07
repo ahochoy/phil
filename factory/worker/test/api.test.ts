@@ -988,3 +988,84 @@ describe("following and steering a build", () => {
     expect(noAccess.status).toBe(401);
   });
 });
+
+describe("chat attachments", () => {
+  const upload = (projectId: string, body: BodyInit, name?: string, extra: RequestInit & { origin?: string | null } = {}) =>
+    api(`/api/projects/${projectId}/attachments`, {
+      method: "POST",
+      body,
+      ...extra,
+      headers: name === undefined ? undefined : { "X-Filename": encodeURIComponent(name) },
+    });
+  const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+
+  test("uploads a text file: 201, the reference, and the object in R2", async () => {
+    const project = await seedProject();
+    const res = await upload(project.id, "0123456789", "my notes.txt");
+    expect(res.status).toBe(201);
+    const { attachment } = (await res.json()) as { attachment: { id: string; name: string; kind: string; mime: string; size: number; lines: number } };
+    expect(attachment).toMatchObject({ name: "my notes.txt", kind: "text", mime: "text/plain", size: 10, lines: 1 });
+    expect(Object.keys(attachment).sort()).toEqual(["id", "kind", "lines", "mime", "name", "size"]);
+    expect(await (await env.ATTACHMENTS.get(`${project.id}/${attachment.id}`))?.text()).toBe("0123456789");
+  });
+
+  test("an image is judged by its bytes, whatever the name or Content-Type", async () => {
+    const project = await seedProject();
+    const res = await upload(project.id, PNG, "picture.txt", { headers: { "Content-Type": "text/plain" } });
+    expect(res.status).toBe(201);
+    expect(((await res.json()) as { attachment: { kind: string; mime: string } }).attachment).toMatchObject({ kind: "image", mime: "image/png" });
+  });
+
+  test("a text file over 2 MB is a 413 with the size", async () => {
+    const project = await seedProject();
+    const res = await upload(project.id, new Uint8Array(2 * 1024 * 1024 + 1).fill(0x61), "build.log");
+    expect(res.status).toBe(413);
+    expect(await res.json()).toEqual({ error: "build.log is 2.0 MB; text files can be up to 2 MB." });
+  });
+
+  test("binary bytes are a 415", async () => {
+    const project = await seedProject();
+    const res = await upload(project.id, new Uint8Array([0, 159, 146, 150, 0, 255]), "x.bin");
+    expect(res.status).toBe(415);
+    expect(await res.json()).toEqual({ error: "x.bin isn't a text file or a PNG, JPEG, GIF or WebP image." });
+  });
+
+  test("an upload needs an existing project and the same origin", async () => {
+    const project = await seedProject();
+    expect((await upload(project.id, "hello", "a.txt", { origin: "https://evil.example" })).status).toBe(403);
+    expect((await upload(crypto.randomUUID(), "hello", "a.txt")).status).toBe(404);
+    expect((await upload("not-a-uuid", "hello", "a.txt")).status).toBe(404);
+    expect((await api(`/api/projects/${project.id}/attachments`)).status).toBe(405);
+  });
+
+  test("serves a text file as plain text, inline, never sniffed", async () => {
+    const project = await seedProject();
+    const { attachment } = (await (await upload(project.id, "<script>alert(1)</script>", "page.html")).json()) as { attachment: { id: string } };
+    const res = await api(`/api/attachments/${attachment.id}`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(res.headers.get("content-disposition")).toMatch(/^inline/);
+    expect(res.headers.get("content-disposition")).toContain("page.html");
+    expect(await res.text()).toBe("<script>alert(1)</script>");
+  });
+
+  test("serves an image with its stored type", async () => {
+    const project = await seedProject();
+    const { attachment } = (await (await upload(project.id, PNG, "shot.png")).json()) as { attachment: { id: string } };
+    const res = await api(`/api/attachments/${attachment.id}`);
+    expect(res.headers.get("content-type")).toBe("image/png");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(new Uint8Array(await res.arrayBuffer())).toEqual(PNG);
+  });
+
+  test("an unknown id, or a file of an archived project, is a 404", async () => {
+    expect((await api(`/api/attachments/${crypto.randomUUID()}`)).status).toBe(404);
+    expect((await api("/api/attachments/not-a-uuid")).status).toBe(404);
+    expect((await api(`/api/attachments/${crypto.randomUUID()}`, { method: "POST", json: {} })).status).toBe(405);
+    const project = await seedProject();
+    const { attachment } = (await (await upload(project.id, "hello", "a.txt")).json()) as { attachment: { id: string } };
+    await db.run("UPDATE projects SET archived_at = ? WHERE id = ?", [Date.now(), project.id]);
+    expect((await api(`/api/attachments/${attachment.id}`)).status).toBe(404);
+  });
+});

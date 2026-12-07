@@ -26,6 +26,40 @@ resource "cloudflare_d1_database" "factory" {
 }
 
 # ---------------------------------------------------------------------------
+# R2: files attached in the chat
+# ---------------------------------------------------------------------------
+
+# The name matches `bucket_name` in worker/wrangler.jsonc. The bucket must exist before the Worker deploys.
+resource "cloudflare_r2_bucket" "attachments" {
+  account_id = var.account_id
+  name       = "phil-factory-attachments"
+}
+
+# Every object expires 180 days after it was written. An upload nobody sends is deleted sooner by the Worker.
+resource "cloudflare_r2_bucket_lifecycle" "attachments" {
+  account_id  = var.account_id
+  bucket_name = cloudflare_r2_bucket.attachments.name
+
+  rules = [{
+    id      = "expire-after-180-days"
+    enabled = true
+
+    # An empty prefix covers every object.
+    conditions = {
+      prefix = ""
+    }
+
+    delete_objects_transition = {
+      condition = {
+        # 180 days, in seconds.
+        max_age = 15552000
+        type    = "Age"
+      }
+    }
+  }]
+}
+
+# ---------------------------------------------------------------------------
 # AI Gateway "default" (already exists; adopted through imports.tf)
 # ---------------------------------------------------------------------------
 

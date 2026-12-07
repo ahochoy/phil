@@ -1,0 +1,183 @@
+// Files attached in the chat: what is accepted, how it is stored (the bytes in R2 under
+// `<project id>/<attachment id>`, the record in D1), and how it is read back. A file is judged by its
+// content alone: the name and the Content-Type the browser sent are not trusted.
+import {
+  type Attachment,
+  type AttachmentRef,
+  deleteAttachment,
+  insertAttachment,
+  staleUnsentAttachments,
+} from "../db/repo";
+import type { SqlDb } from "../db/sql";
+import type { Env } from "../env";
+import { describeError } from "../model/client";
+
+export const TEXT_MAX_BYTES = 2 * 1024 * 1024;
+export const IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+export const MAX_ATTACHMENTS = 5;
+// A text attachment up to this many characters goes into the prompt whole; a longer one is read in parts.
+export const INLINE_TEXT_CHARS = 4000;
+
+const NAME_MAX_CHARS = 200;
+const DEFAULT_NAME = "attachment";
+// An upload nobody sent is deleted after this long.
+const UNSENT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+type ImageMime = "image/png" | "image/jpeg" | "image/gif" | "image/webp";
+export type Sniffed = { kind: "image"; mime: ImageMime } | { kind: "text"; text: string; lines: number };
+
+const startsWith = (bytes: Uint8Array, prefix: readonly number[], at = 0) => prefix.every((b, i) => bytes[at + i] === b);
+const ascii = (s: string) => [...s].map((c) => c.charCodeAt(0));
+
+function sniffImage(bytes: Uint8Array): ImageMime | null {
+  if (startsWith(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return "image/png";
+  if (startsWith(bytes, [0xff, 0xd8, 0xff])) return "image/jpeg";
+  if (startsWith(bytes, ascii("GIF87a")) || startsWith(bytes, ascii("GIF89a"))) return "image/gif";
+  if (startsWith(bytes, ascii("RIFF")) && startsWith(bytes, ascii("WEBP"), 8)) return "image/webp";
+  return null;
+}
+
+/**
+ * What the bytes are: an image (by its magic bytes), text (valid UTF-8 with no NUL byte, whatever the
+ * file's name), or neither (null). `lines` counts lines, so a final newline doesn't add one.
+ */
+export function sniffAttachment(bytes: Uint8Array): Sniffed | null {
+  const mime = sniffImage(bytes);
+  if (mime) return { kind: "image", mime };
+  if (bytes.includes(0)) return null;
+  let text: string;
+  try {
+    // ignoreBOM keeps a leading byte order mark in the text instead of dropping it silently.
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+  const newlines = text.split("\n").length - 1;
+  const lines = text === "" ? 0 : text.endsWith("\n") ? newlines : newlines + 1;
+  return { kind: "text", text, lines };
+}
+
+/** A name that is safe to show and to put in a header: the last path segment, no control characters, at most 200 characters. */
+export function sanitizeName(raw: string | null): string {
+  if (raw === null) return DEFAULT_NAME;
+  const withoutControls = raw.replace(/[\u0000-\u001f\u007f-\u009f]/g, "");
+  const last = withoutControls.split(/[\\/]/).pop()?.trim() ?? "";
+  if (last === "" || last === "." || last === "..") return DEFAULT_NAME;
+  return [...last].slice(0, NAME_MAX_CHARS).join("");
+}
+
+const megabytes = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+const limitLabel = (bytes: number) => `${bytes / (1024 * 1024)} MB`;
+
+// Reads the body up to `cap` bytes and stops there. `truncated` means the body had at least `cap` bytes, so
+// its real size is unknown.
+async function readCapped(body: ReadableStream<Uint8Array>, cap: number): Promise<{ bytes: Uint8Array; truncated: boolean }> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < cap) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = total + value.length > cap ? value.subarray(0, cap - total) : value;
+      chunks.push(chunk);
+      total += chunk.length;
+    }
+  } finally {
+    // Stops the upload early when it is over the cap; harmless when the stream has ended.
+    await reader.cancel().catch(() => undefined);
+  }
+  const bytes = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, at);
+    at += chunk.length;
+  }
+  return { bytes, truncated: total >= cap };
+}
+
+export type StoreResult = { attachment: AttachmentRef } | { status: 413 | 415 | 400; error: string };
+
+/**
+ * Checks an uploaded file and stores it: the bytes in R2, a record in D1 (unsent). Refusals carry the
+ * message the user sees: 413 too large, 415 neither text nor a supported image, 400 empty.
+ */
+export async function storeAttachment(
+  env: Env,
+  db: SqlDb,
+  projectId: string,
+  name: string,
+  body: ReadableStream<Uint8Array> | null,
+  now: number,
+): Promise<StoreResult> {
+  // One byte past the largest limit tells "exactly at the limit" from "over it" without reading it all.
+  const cap = IMAGE_MAX_BYTES + 1;
+  const { bytes, truncated } = body ? await readCapped(body, cap) : { bytes: new Uint8Array(), truncated: false };
+  if (bytes.length === 0) return { status: 400, error: "The file is empty." };
+
+  if (truncated) {
+    // Bigger than anything allowed. The size isn't known, so the message says "over".
+    const image = sniffImage(bytes) !== null;
+    const limit = image ? IMAGE_MAX_BYTES : TEXT_MAX_BYTES;
+    return { status: 413, error: `${name} is over ${limitLabel(IMAGE_MAX_BYTES)}; ${image ? "images" : "text files"} can be up to ${limitLabel(limit)}.` };
+  }
+  const sniffed = sniffAttachment(bytes);
+  if (!sniffed) return { status: 415, error: `${name} isn't a text file or a PNG, JPEG, GIF or WebP image.` };
+  const limit = sniffed.kind === "image" ? IMAGE_MAX_BYTES : TEXT_MAX_BYTES;
+  if (bytes.length > limit) {
+    return { status: 413, error: `${name} is ${megabytes(bytes.length)}; ${sniffed.kind === "image" ? "images" : "text files"} can be up to ${limitLabel(limit)}.` };
+  }
+
+  const id = crypto.randomUUID();
+  const r2Key = `${projectId}/${id}`;
+  const mime = sniffed.kind === "image" ? sniffed.mime : "text/plain";
+  const lines = sniffed.kind === "text" ? sniffed.lines : null;
+  await env.ATTACHMENTS.put(r2Key, bytes, { httpMetadata: { contentType: mime } });
+  try {
+    await insertAttachment(db, { id, projectId, name, kind: sniffed.kind, mime, size: bytes.length, lines, r2Key, createdAt: now });
+  } catch (err) {
+    // No record means nothing would ever delete the object, so remove it now.
+    await env.ATTACHMENTS.delete(r2Key).catch(() => undefined);
+    throw err;
+  }
+  return { attachment: { id, name, kind: sniffed.kind, mime, size: bytes.length, lines } };
+}
+
+async function readObject(env: Env, a: Attachment): Promise<R2ObjectBody> {
+  const object = await env.ATTACHMENTS.get(a.r2Key);
+  if (!object) throw new Error(`attachment ${a.id} is missing from storage`);
+  return object;
+}
+
+/** The text of a text attachment. */
+export async function readAttachmentText(env: Env, a: Attachment): Promise<string> {
+  return (await readObject(env, a)).text();
+}
+
+/** An image attachment as a `data:` URL, for a model call. */
+export async function readAttachmentDataUrl(env: Env, a: Attachment): Promise<string> {
+  const bytes = new Uint8Array(await (await readObject(env, a)).arrayBuffer());
+  let binary = "";
+  // In pieces, so a large image doesn't overflow the argument limit of fromCharCode.
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return `data:${a.mime};base64,${btoa(binary)}`;
+}
+
+/**
+ * Deletes uploads nobody sent within a day, with their R2 objects. Returns how many were deleted. One that
+ * can't be deleted stays (record and object) for the next sweep.
+ */
+export async function sweepUnsentAttachments(env: Env, db: SqlDb, now: number): Promise<number> {
+  let deleted = 0;
+  for (const a of await staleUnsentAttachments(db, now - UNSENT_MAX_AGE_MS)) {
+    try {
+      // The object first: with the record gone, nothing would find the object again.
+      await env.ATTACHMENTS.delete(a.r2Key);
+      await deleteAttachment(db, a.id);
+      deleted++;
+    } catch (err) {
+      console.error("attachments.sweep_failed", { attachmentId: a.id, error: describeError(err) });
+    }
+  }
+  return deleted;
+}

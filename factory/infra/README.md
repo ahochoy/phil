@@ -23,7 +23,7 @@ While a project is paused, Phil doesn't act on `@phil` mentions (it only logs th
 - Terraform 1.5 or newer.
 - Node 22 and npm 11. Run `npm install` in `factory/` once.
 - wrangler logged in: `npx wrangler login` (check with `npx wrangler whoami`).
-- A Cloudflare API token for Terraform, exported as `CLOUDFLARE_API_TOKEN`. Give it edit permission on: D1, Workers Scripts, Workers Routes (zone), Secrets Store, AI Gateway, and Access (Apps and Policies).
+- A Cloudflare API token for Terraform, exported as `CLOUDFLARE_API_TOKEN`. Give it edit permission on: D1, R2 Storage, Workers Scripts, Workers Routes (zone), Secrets Store, AI Gateway, and Access (Apps and Policies).
 - The GitHub and Linear organisations you want Phil on.
 
 Pick the hostname now. It appears in the webhook URLs below as `<domain>`.
@@ -188,6 +188,17 @@ After the deploy:
 
 - Items that were already `ready` now show **Start build**. Nothing starts on its own.
 - Start a build on a small, low-risk ready item and follow the first live run on the item page (steps, log, cost). Then work through the real-sandbox checks below.
+
+## Chat attachments
+
+Files attached in the chat are stored in an R2 bucket, `phil-factory-attachments`, declared in `main.tf` as `cloudflare_r2_bucket.attachments`. A lifecycle rule (`cloudflare_r2_bucket_lifecycle.attachments`) deletes every object 180 days after it was written; change `max_age` (in seconds) there to keep files for a different time. The Worker binds the bucket as `ATTACHMENTS` (`r2_buckets` in `wrangler.jsonc`). A file that was uploaded but never sent is deleted after a day, together with its row in D1.
+
+If you are upgrading from an earlier version, do these in this order:
+
+1. **Apply Terraform** (step 4) so the bucket and its lifecycle rule exist. The bucket must exist when the Worker deploys, or the deploy fails. Your API token needs edit permission on R2 Storage. Expect the plan to add the bucket and the lifecycle rule and nothing else.
+2. **Raise the GitHub App permissions**: Actions and Checks to read and write, and accept them on each installation (see step 2).
+3. **Apply D1 migration 0011** remotely with the `migrations apply` command from step 6, after its restore point.
+4. **Deploy the Worker** (step 7).
 
 ## Email and the factory budget
 

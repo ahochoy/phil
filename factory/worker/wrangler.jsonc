@@ -19,6 +19,8 @@
   "d1_databases": [
     { "binding": "DB", "database_name": "phil-factory", "database_id": "d95395b6-5eb2-4251-9dbe-aa634bc1586e", "migrations_dir": "migrations" }
   ],
+  // Files attached in the chat. Created by Terraform (infra/main.tf); it must exist before the Worker deploys.
+  "r2_buckets": [{ "binding": "ATTACHMENTS", "bucket_name": "phil-factory-attachments" }],
   "durable_objects": {
     "bindings": [
       { "name": "PROJECT_AGENT", "class_name": "ProjectAgent" },

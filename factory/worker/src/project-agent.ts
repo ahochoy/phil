@@ -58,6 +58,7 @@ import { z } from "zod";
 import { BUDGET_UNAVAILABLE_TEXT, FactoryBudgetError, FactoryBudgetUnavailableError, ledgerFor } from "./budget/hold";
 import type { LedgerPort } from "./budget/ledger";
 import * as builds from "./builds";
+import { sweepUnsentAttachments } from "./chat/attachments";
 import { type ChangesCard, closedRefusal } from "./chat/changes";
 import { otherComment, retryComment, statusComment, untrackedComment } from "./comments";
 import {
@@ -520,6 +521,16 @@ export class ProjectAgent extends DurableObject<Env> {
     const next = this.now() + PR_CHECK_MS;
     await storage.put(PR_CHECK_AT, next);
     return next;
+  }
+
+  // Deletes chat uploads nobody sent within a day, paused or not (it spends nothing on the model). Never
+  // throws: an upload that couldn't be deleted is found again by the next alarm.
+  private async sweepAttachments(): Promise<void> {
+    try {
+      await sweepUnsentAttachments(this.env, this.db, this.now());
+    } catch (err) {
+      console.error("attachments.sweep_failed", { error: errorMessage(err) });
+    }
   }
 
   // Delivers the project's due ticket updates, paused or not (sync spends nothing on the model). Never
@@ -1291,6 +1302,7 @@ export class ProjectAgent extends DurableObject<Env> {
     // check records is delivered in the same pass.
     await this.checkPrsIfDue(projectId);
     await this.deliverUpdates(projectId);
+    await this.sweepAttachments();
     const retryAt = await this.ctx.storage.get<number>("pumpRetryAt");
     if (retryAt !== undefined && retryAt <= this.now()) {
       // A pump that failed earlier: try it again (it sets the next retry, with backoff, or clears it).

@@ -9,6 +9,9 @@
 //   GET   /api/projects/:id/ticket-sync → 200 {statuses, settings, saved}: the team's statuses and the mapping in
 //                                         use; 502 {error} when the statuses can't be read
 //   POST  /api/projects/:id/chats       → 201 {chat}
+//   POST  /api/projects/:id/attachments → 201 {attachment}; the raw file as the body, its name URL-encoded in
+//                                         X-Filename; 413 too large, 415 neither text nor a PNG, JPEG, GIF or WebP
+//   GET   /api/attachments/:id          → the file (text as text/plain, never HTML); 404 if unknown or archived
 //   GET   /api/projects/:id/chat        → 101, the chat WebSocket, handled by the project's ProjectAgent
 //                                         and each item's latest `run` summary (null if never built)
 //   GET   /api/items/:id[?after=<id>]   → 200 {item (with needsAttention), events, modelCalls, run, feed, runs};
@@ -22,6 +25,7 @@
 import { z } from "zod";
 import { handleBudgetApi } from "./budget/api";
 import type { BuildResult } from "./builds";
+import { sanitizeName, storeAttachment } from "./chat/attachments";
 import {
   type Item,
   ICON_NAMES,
@@ -30,6 +34,7 @@ import {
   WORKING_STATES,
   createChat,
   createProject,
+  getAttachment,
   getItem,
   getProject,
   isHttpUrl,
@@ -238,6 +243,12 @@ async function route(request: Request, env: Env): Promise<Response> {
       if (!(await getProject(db, id))) return errorResponse(404, "project not found");
       return json(201, { chat: await createChat(db, id) });
     }
+    if (sub === "attachments") {
+      const refused = allow("POST");
+      if (refused) return refused;
+      if (!(await getProject(db, id))) return errorResponse(404, "project not found");
+      return uploadAttachment(request, env, id);
+    }
     if (sub === "chat") {
       const refused = allow("GET");
       if (refused) return refused;
@@ -247,6 +258,13 @@ async function route(request: Request, env: Env): Promise<Response> {
       const agentUrl = `https://project-agent/chat?projectId=${encodeURIComponent(id)}`;
       return env.PROJECT_AGENT.getByName(id).fetch(new Request(agentUrl, { headers: request.headers }));
     }
+  }
+
+  // /api/attachments/:id
+  if (segments.length === 2 && segments[0] === "attachments") {
+    const refused = allow("GET");
+    if (refused) return refused;
+    return serveAttachment(env, segments[1]);
   }
 
   // /api/items/:id
@@ -301,6 +319,59 @@ async function route(request: Request, env: Env): Promise<Response> {
   }
 
   return errorResponse(404, "not found");
+}
+
+// ---------- chat attachments ----------
+
+// The file name is URL-encoded in X-Filename; one that doesn't decode is treated as no name.
+function uploadName(request: Request): string {
+  const raw = request.headers.get("X-Filename");
+  if (raw === null) return sanitizeName(null);
+  try {
+    return sanitizeName(decodeURIComponent(raw));
+  } catch {
+    return sanitizeName(null);
+  }
+}
+
+/**
+ * The raw file as the body, its name in X-Filename. It doesn't use readBody (JSON, 1 MB): attachment.ts
+ * streams the body with its own size check. The Content-Type is advisory, so the bytes decide what the file is.
+ */
+async function uploadAttachment(request: Request, env: Env, projectId: string): Promise<Response> {
+  const result = await storeAttachment(env, d1Sql(env.DB), projectId, uploadName(request), request.body, Date.now());
+  if ("error" in result) return errorResponse(result.status, result.error);
+  return json(201, result);
+}
+
+// RFC 6266: a plain ASCII name for old clients, and the real one percent-encoded for the rest.
+function inlineDisposition(name: string): string {
+  const fallback = name.replace(/[^\x20-\x7e]|["\\%]/g, "_");
+  const encoded = encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `inline; filename="${fallback}"; filename*=UTF-8''${encoded}`;
+}
+
+/**
+ * Serves an attachment: text as plain text, an image with its stored type, never as HTML. There is one
+ * Access-protected user, so the check is that the file's project still exists and isn't archived.
+ */
+async function serveAttachment(env: Env, id: string): Promise<Response> {
+  const db = d1Sql(env.DB);
+  const attachment = UUID.test(id) ? await getAttachment(db, id) : null;
+  const project = attachment ? await getProject(db, attachment.projectId) : null;
+  if (!attachment || !project || project.archivedAt !== null) return errorResponse(404, "attachment not found");
+  const object = await env.ATTACHMENTS.get(attachment.r2Key);
+  if (!object) return errorResponse(404, "attachment not found");
+  return new Response(object.body, {
+    headers: {
+      "Content-Type": attachment.kind === "text" ? "text/plain; charset=utf-8" : attachment.mime,
+      "Content-Disposition": inlineDisposition(attachment.name),
+      "X-Content-Type-Options": "nosniff",
+      // Whatever the file is, the browser may not run or embed anything from it.
+      "Content-Security-Policy": "default-src 'none'; sandbox",
+      "Cache-Control": "private, max-age=3600",
+    },
+  });
 }
 
 // ---------- following and steering a build ----------

@@ -7,6 +7,8 @@ export type Env = AppEnv;
 
 interface AppEnv {
   DB: D1Database;
+  // Files attached in the chat, under `<project id>/<attachment id>`.
+  ATTACHMENTS: R2Bucket;
   PROJECT_AGENT: DurableObjectNamespace<ProjectAgent>;
   RUN_AGENT: DurableObjectNamespace<RunAgent>;
   CODE_SANDBOX: DurableObjectNamespace<CodeSandbox>;
