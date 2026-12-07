@@ -776,7 +776,16 @@ export async function appendAssistantTurn(deps: Pick<ChatDeps, "env" | "db" | "p
   // that node again: all it does is wait, so the thread waits where it did, and the next turn resumes it.
   if (waiting !== null) {
     const after = await graph.getState(config);
-    if (after.next.length === 1 && after.next[0] === waiting) await graph.invoke(null, config);
+    if (after.next.length === 1 && after.next[0] === waiting) {
+      try {
+        await graph.invoke(null, config);
+      } catch (err) {
+        // For Phil's developers: the line is kept, but the thread may no longer wait where it did. The
+        // caller's own handling (a best-effort report) still applies.
+        console.warn("chat.append_reinterrupt_failed", { chatId, error: errorMessage(err) });
+        throw err;
+      }
+    }
     // For Phil's developers: the line is kept, but the thread no longer waits where it did.
     else console.warn("chat.append_unexpected_next", { chatId, waiting, next: after.next });
   }
@@ -805,7 +814,7 @@ export function revisionBudgetReport(prNumber: number): string {
 /** What the chat that asked a revision hears when it pauses to ask a question. The question is the agent's: untrusted. */
 export function revisionAskReport(prNumber: number, question: string): string {
   // Quoted as other agent text is (one plain line), keeping its own closing mark.
-  return `The revision of PR #${prNumber} is asking: ${plainPreview(question, REPORT_TEXT_CHARS)}`;
+  return `The revision of PR #${prNumber} is asking: ${plainPreview(question, REPORT_TEXT_CHARS)} Answer it on the item page.`;
 }
 
 /**

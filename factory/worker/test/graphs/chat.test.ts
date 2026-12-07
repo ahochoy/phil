@@ -1,6 +1,7 @@
 import { applyD1Migrations, type D1Migration } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { beforeAll, describe, expect, test } from "vitest";
+import { beforeAll, describe, expect, test, vi } from "vitest";
+import { CompiledStateGraph } from "@langchain/langgraph";
 import {
   type Item,
   type Project,
@@ -1289,6 +1290,21 @@ describe("appendAssistantTurn", { timeout: 30_000 }, () => {
     const other = await createChat(db, (await trustedProject()).id);
     expect(await appendAssistantTurn(t.deps, other.id, "Hello.")).toBe(false);
     expect((await chatHistory({ ...t.deps, project: (await getProject(db, other.projectId)) as Project }, other.id)).messages).toEqual([]);
+  });
+
+  test("a wait that can't be taken again after the line is added is logged for Phil's developers, and the error goes to the caller", async () => {
+    const t = setup({ converse: [{ text: "Which page?" }, OPEN] });
+    const chat = await createChat(db, project.id);
+    await t.turn(chat.id, { text: "Customers want gift wrap." });
+    const invoke = vi.spyOn(CompiledStateGraph.prototype, "invoke").mockRejectedValueOnce(new Error("D1 unavailable"));
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      await expect(appendAssistantTurn(t.deps, chat.id, "The revision of PR #7 was stopped.", "r")).rejects.toThrow("D1 unavailable");
+      expect(warned).toHaveBeenCalledWith("chat.append_reinterrupt_failed", expect.objectContaining({ chatId: chat.id, error: expect.stringContaining("D1 unavailable") }));
+    } finally {
+      invoke.mockRestore();
+      warned.mockRestore();
+    }
   });
 
   test("a chat with no turns yet starts its thread with the line", async () => {

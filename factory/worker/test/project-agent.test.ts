@@ -2134,7 +2134,7 @@ describe("ProjectAgent: PR revisions", { timeout: 30_000 }, () => {
     await t.stub.runFinished(pid);
     await t.stub.runFinished(pid);
 
-    const asking = "The revision of PR #7 is asking: Should I keep the old helper? See the docs.";
+    const asking = "The revision of PR #7 is asking: Should I keep the old helper? See the docs. Answer it on the item page.";
     expect((await t.chatLines()).filter((line) => line === asking)).toHaveLength(1);
     expect(await t.reportsArrive(1)).toEqual([{ type: "reply", chatId: t.chat.id, text: asking }]);
     expect(await t.updates()).toHaveLength(before);
