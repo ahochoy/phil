@@ -11,10 +11,6 @@
   overflow-x: auto;
 }
 
-.withSidebar > aside {
-  position: sticky;
-  top: 16px;
-}
 
 @media (max-width: 899px) {
   .withSidebar {

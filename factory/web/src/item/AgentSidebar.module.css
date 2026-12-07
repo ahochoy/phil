@@ -1,14 +1,21 @@
-/* Values from Agent.dc.html. */
+/*
+ * Values from Agent.dc.html. The sidebar is as tall as its content and scrolls with the page, so nothing is
+ * ever cut off; the row of action buttons stays pinned to the bottom of the window (SidebarActions.module.css)
+ * and the feed scrolls inside its own box.
+ */
 .sidebar {
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
-  max-height: calc(100vh - 120px);
   border: 1px solid var(--border-3);
   border-radius: var(--radius-panel);
   background: var(--surface-2);
-  overflow: hidden;
   animation: slidein 0.35s ease-out both;
+}
+
+.scroll {
+  display: flex;
+  flex-direction: column;
 }
 
 @keyframes slidein {

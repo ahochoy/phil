@@ -1,10 +1,25 @@
 /* Values from Agent.dc.html's footer. */
-.footer {
+.inputs {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  padding: 14px 22px 0;
+  border-top: 1px solid var(--border-2);
+}
+
+/* The buttons stay pinned to the bottom of the window while the sidebar scrolls with the page. */
+.bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 14px;
   padding: 14px 22px;
   border-top: 1px solid var(--border-2);
+  border-radius: 0 0 var(--radius-panel) var(--radius-panel);
+  background: var(--surface-2);
 }
 
 .question {

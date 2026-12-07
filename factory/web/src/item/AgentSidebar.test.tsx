@@ -332,9 +332,12 @@ describe("AgentSidebar", () => {
     renderSidebar();
 
     expect(await screen.findByText("Ticket sync failed")).toBeInTheDocument();
+    // Retry sync is a footer action, reachable without opening Details; the errors are in Details.
+    const retry = screen.getByRole("button", { name: "Retry sync" });
     await openDetails(user);
     expect(within(screen.getByRole("list", { name: "Failed ticket updates" })).getByText(/Linear said no/)).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Retry sync" }));
+    expect(screen.getAllByRole("button", { name: "Retry sync" })).toHaveLength(1);
+    await user.click(retry);
 
     await waitFor(() => expect(screen.queryByText("Ticket sync failed")).not.toBeInTheDocument());
     expect(screen.queryByRole("button", { name: "Retry sync" })).not.toBeInTheDocument();
@@ -345,8 +348,21 @@ describe("AgentSidebar", () => {
     stubFetch({ "GET /api/items/i1": { body: detail({ sync: { state: "retrying", failed: [] } }) } });
     renderSidebar();
     expect(await screen.findByText("Ticket sync retrying")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry sync" })).not.toBeInTheDocument();
     await openDetails();
     expect(screen.queryByRole("button", { name: "Retry sync" })).not.toBeInTheDocument();
+  });
+
+  it("a failed Retry sync shows the server's message beside the footer", async () => {
+    const user = userEvent.setup();
+    const failedSync = { state: "failed", failed: [{ id: "u1", kind: "pr_opened", lastError: "Linear said no", createdAt: START }] };
+    stubFetch({
+      "GET /api/items/i1": { body: detail({ sync: failedSync }) },
+      "POST /api/items/i1/sync": { status: 409, body: { error: "Nothing to retry." } },
+    });
+    renderSidebar();
+    await user.click(await screen.findByRole("button", { name: "Retry sync" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Nothing to retry.");
   });
 
   it("a budget_wait item shows the waiting reason on the item, only while it is the latest event and the item hasn't started", async () => {
@@ -660,6 +676,7 @@ describe("AgentSidebar", () => {
     renderSidebar();
     const steps = await planSteps();
     expect(steps[3]).toHaveTextContent("Review");
+    expect(steps[3]).toHaveTextContent("✕");
     expect(within(steps[3]).getByText(word)).toBeInTheDocument();
     expect(steps[3]).not.toHaveAttribute("aria-current");
     expect(within(steps[2]).getByText("done")).toBeInTheDocument();

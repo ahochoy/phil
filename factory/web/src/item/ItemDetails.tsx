@@ -1,7 +1,6 @@
 import { type ReactNode, useId, useMemo, useState } from "react";
 import type { ItemDetailResponse, ModelCall, PastRun } from "../api";
 import { formatCost, formatDuration, formatPath, formatTime } from "../format";
-import { Button } from "../ui/Button";
 import styles from "./ItemDetails.module.css";
 
 function perStep(calls: ModelCall[]) {
@@ -29,19 +28,12 @@ function attemptLine(past: PastRun): string {
     .join(" · ");
 }
 
-type Props = {
-  detail: ItemDetailResponse;
-  onRetrySync(): void;
-  syncBusy: boolean;
-  syncError?: string;
-};
-
 /**
  * Everything else about the item, collapsed until asked for: its state and triage path, why it took that
- * path, open questions, failed ticket updates (with Retry sync), earlier attempts, model calls by step and
- * the item's events.
+ * path, open questions, failed ticket updates (Retry sync is in the footer), earlier attempts, model calls
+ * by step and the item's events.
  */
-export function ItemDetails({ detail, onRetrySync, syncBusy, syncError }: Props) {
+export function ItemDetails({ detail }: { detail: ItemDetailResponse }) {
   const [open, setOpen] = useState(false);
   const bodyId = useId();
   const { item, events, runs, sync, modelCalls } = detail;
@@ -105,16 +97,6 @@ export function ItemDetails({ detail, onRetrySync, syncBusy, syncError }: Props)
                   <li key={update.id}>{`${update.kind.replaceAll("_", " ")}: ${update.lastError ?? "no error recorded"}`}</li>
                 ))}
               </ul>
-              <div>
-                <Button variant="outline" disabled={syncBusy} aria-busy={syncBusy} onClick={onRetrySync}>
-                  Retry sync
-                </Button>
-              </div>
-              {syncError && (
-                <p role="alert" className={styles.error}>
-                  {syncError}
-                </p>
-              )}
             </Block>
           )}
 

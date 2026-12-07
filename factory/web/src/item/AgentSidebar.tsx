@@ -219,49 +219,51 @@ export function AgentSidebar({ itemId, onClose, repo, onChanged }: { itemId: str
         <PlanBar run={queuedAgain ? null : run} />
       </div>
 
-      <div className={styles.notices}>
-        {item.needsAttention && (
-          <p role="alert" className={styles.alert}>
-            <span aria-hidden="true" className={styles.alertMark}>
-              ▲
-            </span>
-            {attentionReason(item.needsAttention)}
-          </p>
-        )}
-        {run && <p className={styles.statusLine}>{statusLine(run, now)}</p>}
-        {run && !active && run.outcome && <p className={run.status === "failed" ? styles.failed : styles.note}>{run.outcome}</p>}
-        {queuedAgain && !active && <p className={styles.note}>Queued to build.</p>}
-        {refreshFailed && (
-          <p role="status" className={styles.note}>
-            Could not refresh. Trying again.
-          </p>
-        )}
-        {waitText && (
-          <p role="status" className={styles.note}>
-            {waitText}
-          </p>
-        )}
-        {factoryPaused && run && (
-          <div role="status" className={styles.paused}>
-            <p className={styles.question}>{run.question}</p>
-            <Link to="/settings/budget" className={styles.inlineLink}>
-              Settings
-            </Link>
-          </div>
-        )}
-        {stuck && (
-          <p role="status" className={styles.alert}>
-            <span aria-hidden="true" className={styles.alertMark}>
-              ▲
-            </span>
-            {`No activity for ${formatDuration(quietFor)}.`}
-          </p>
-        )}
+      <div className={styles.scroll}>
+        <div className={styles.notices}>
+          {item.needsAttention && (
+            <p role="alert" className={styles.alert}>
+              <span aria-hidden="true" className={styles.alertMark}>
+                ▲
+              </span>
+              {attentionReason(item.needsAttention)}
+            </p>
+          )}
+          {run && <p className={styles.statusLine}>{statusLine(run, now)}</p>}
+          {run && !active && run.outcome && <p className={run.status === "failed" ? styles.failed : styles.note}>{run.outcome}</p>}
+          {queuedAgain && !active && <p className={styles.note}>Queued to build.</p>}
+          {refreshFailed && (
+            <p role="status" className={styles.note}>
+              Could not refresh. Trying again.
+            </p>
+          )}
+          {waitText && (
+            <p role="status" className={styles.note}>
+              {waitText}
+            </p>
+          )}
+          {factoryPaused && run && (
+            <div role="status" className={styles.paused}>
+              <p className={styles.question}>{run.question}</p>
+              <Link to="/settings/budget" className={styles.inlineLink}>
+                Settings
+              </Link>
+            </div>
+          )}
+          {stuck && (
+            <p role="status" className={styles.alert}>
+              <span aria-hidden="true" className={styles.alertMark}>
+                ▲
+              </span>
+              {`No activity for ${formatDuration(quietFor)}.`}
+            </p>
+          )}
+        </div>
+
+        {run && <ActivityFeed lines={data.feed} trimmed={trimmed} active={active} />}
+
+        <ItemDetails detail={data} />
       </div>
-
-      {run && <ActivityFeed lines={data.feed} trimmed={trimmed} active={active} />}
-
-      <ItemDetails detail={data} syncBusy={busy === "sync"} syncError={errors.sync} onRetrySync={() => void steer("sync", "sync")} />
 
       <SidebarActions
         detail={data}
