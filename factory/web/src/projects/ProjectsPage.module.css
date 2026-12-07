@@ -1,0 +1,190 @@
+/* Values from Projects.dc.html. */
+.page {
+  --projects-columns: minmax(0, 2.2fr) minmax(0, 1.4fr) minmax(0, 1.5fr) 70px minmax(0, 1.4fr) 80px 110px;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.titleBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.title {
+  margin: 0;
+  font-size: 32px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.tabs {
+  display: flex;
+  align-self: flex-start;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--border-2);
+  border-radius: 9px;
+  background: var(--surface-2);
+}
+
+.tab {
+  padding: 7px 14px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-3);
+  text-decoration: none;
+}
+
+.tab:hover {
+  color: var(--text-1);
+}
+
+.tab[aria-current="page"] {
+  background: var(--raised-2);
+  color: var(--text-1);
+}
+
+.tab:focus-visible {
+  outline: 2px solid var(--blue-lt);
+  outline-offset: 2px;
+}
+
+.count {
+  font-family: var(--font-mono);
+}
+
+.tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  box-sizing: border-box;
+  min-width: 260px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-3);
+  border-radius: var(--radius-control);
+  font-size: 13px;
+  color: var(--text-3);
+}
+
+.search:focus-within {
+  outline: 2px solid var(--blue-lt);
+  outline-offset: 2px;
+}
+
+.search input {
+  width: 100%;
+  border: none;
+  outline: none;
+  background: transparent;
+  font: inherit;
+  color: var(--text-1);
+}
+
+.search input::placeholder {
+  color: var(--text-3);
+}
+
+.add {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-radius: var(--radius-control);
+  background: var(--text-1);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--bg);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.add span {
+  font-size: 18px;
+  line-height: 1;
+}
+
+.add:focus-visible {
+  outline: 2px solid var(--blue-lt);
+  outline-offset: 2px;
+}
+
+/* The table scrolls sideways when it gets narrower than its columns (the design's 1100 px). */
+.scroll {
+  position: relative;
+  overflow-x: auto;
+  border: 1px solid var(--border-2);
+  border-radius: 14px;
+  background: var(--surface-1);
+}
+
+.table {
+  min-width: 1100px;
+  padding-top: 14px;
+}
+
+.head {
+  display: grid;
+  grid-template-columns: var(--projects-columns);
+  gap: 18px;
+  padding: 0 20px 10px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: var(--text-4);
+}
+
+.list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.empty {
+  margin: 0;
+  font-size: 14px;
+  color: var(--text-2);
+}
+
+.loading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-3);
+}
+
+.error {
+  margin: 0;
+  font-size: 13px;
+  color: var(--red-lt);
+}
+
+@media (max-width: 899px) {
+  .title {
+    font-size: 26px;
+  }
+
+  .search {
+    min-width: 0;
+    flex: 1;
+  }
+}

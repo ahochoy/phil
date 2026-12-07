@@ -9,7 +9,7 @@ import { NotificationSettings } from "./pages/NotificationSettings";
 import { ProjectForm } from "./pages/ProjectForm";
 import { ProjectBoardPage } from "./pages/ProjectBoardPage";
 import { ProjectLayout } from "./pages/ProjectLayout";
-import { Projects } from "./pages/Projects";
+import { ProjectsPage } from "./projects/ProjectsPage";
 import { AppShell } from "./shell/AppShell";
 
 function EditRedirect() {
@@ -28,7 +28,7 @@ export function App() {
     <AppShell>
       <Routes>
         <Route path="/" element={<Home />} />
-        <Route path="/projects" element={<Projects />} />
+        <Route path="/projects" element={<ProjectsPage />} />
         <Route path="/projects/new" element={<ProjectForm />} />
         <Route path="/projects/:id" element={<ProjectLayout />}>
           <Route index element={<ProjectBoardPage />} />
@@ -40,7 +40,7 @@ export function App() {
         </Route>
         <Route path="/projects/:id/settings" element={<ProjectForm />} />
         <Route path="/projects/:id/edit" element={<EditRedirect />} />
-        <Route path="/history" element={<Projects />} />
+        <Route path="/history" element={<ProjectsPage />} />
         <Route path="/settings/budget" element={<BudgetSettings />} />
         <Route path="/settings/notifications" element={<NotificationSettings />} />
         <Route path="/items/:id" element={<ItemRedirect />} />

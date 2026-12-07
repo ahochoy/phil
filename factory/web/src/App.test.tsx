@@ -20,7 +20,7 @@ function Probe({ name }: { name: string }) {
   );
 }
 vi.mock("./pages/ProjectForm", () => ({ ProjectForm: () => <Probe name="Project form" /> }));
-vi.mock("./pages/Projects", () => ({ Projects: () => <Probe name="Projects page" /> }));
+vi.mock("./projects/ProjectsPage", () => ({ ProjectsPage: () => <Probe name="Projects page" /> }));
 vi.mock("./pages/ProjectBoardPage", () => ({ ProjectBoardPage: () => <Probe name="Board page" /> }));
 vi.mock("./pages/ItemView", () => ({ ItemView: () => <Probe name="Item view" /> }));
 vi.mock("./home/Home", () => ({ Home: () => <Probe name="Home page" /> }));

@@ -1,0 +1,116 @@
+/* Values from Projects.dc.html. The page's list sets the grid; header and rows share it. */
+.row {
+  display: grid;
+  grid-template-columns: var(--projects-columns);
+  gap: 18px;
+  align-items: center;
+  padding: 18px 20px;
+  border-top: 1px solid var(--border-1);
+  color: var(--text-1);
+  text-decoration: none;
+}
+
+.row:hover {
+  background: var(--surface-2);
+}
+
+.row:focus-visible {
+  outline: 2px solid var(--blue-lt);
+  outline-offset: -2px;
+}
+
+/* Archived rows are dimmed. */
+.dimmed {
+  opacity: 0.6;
+}
+
+.project {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+}
+
+.names {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.name {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.description {
+  font-size: 13px;
+  line-height: 1.35;
+  color: var(--text-3);
+}
+
+.repo {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.source {
+  color: var(--text-3);
+}
+
+.board {
+  min-width: 0;
+}
+
+.number {
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+
+.activity {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--text-2);
+}
+
+.activityTitle {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.when {
+  flex: none;
+  white-space: pre;
+  color: var(--text-3);
+}
+
+.quiet {
+  color: var(--text-3);
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-self: start;
+}
+
+/* Column names for screen readers; the header row above the list is for the eye. */
+.hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
