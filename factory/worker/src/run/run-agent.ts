@@ -221,7 +221,10 @@ export class RunAgent extends DurableObject<Env> {
   async start(runId: string, input?: RunStartInput): Promise<void> {
     if (this.kv.get<Step>("step") === undefined) {
       this.kv.put("runId", runId);
-      if (input?.revision) this.kv.put("revision", { instruction: input.revision.instruction, emptyCommit: input.revision.emptyCommit } satisfies Revision);
+      if (input?.revision) {
+        const { instruction, emptyCommit, chatId } = input.revision;
+        this.kv.put("revision", { instruction, emptyCommit, chatId } satisfies Revision);
+      }
       this.kv.put("notes", [] satisfies Note[]);
       this.kv.put("starting", "fresh");
       this.kv.put("step", "setup" satisfies Step);
@@ -678,7 +681,10 @@ export class RunAgent extends DurableObject<Env> {
       // neither takes a second number nor sends a second email.
       this.kv.put("pauses", n);
       this.kv.put("pauseFed", true);
-      this.notifyUser({ kind: "needs_you", runId: run.id, n, itemId: item.id, title: item.title, reason: p.question ?? "Phil is waiting on you" });
+      // No email for a revision's pause either: the chat that asked hears of it.
+      if (run.kind !== "revision") {
+        this.notifyUser({ kind: "needs_you", runId: run.id, n, itemId: item.id, title: item.title, reason: p.question ?? "Phil is waiting on you" });
+      }
     }
     // Answered (or released) and started again during an earlier try at this pause: the run is running
     // again and holds the slot, so a replay neither puts the pause back over it nor frees the slot.
@@ -929,7 +935,15 @@ export class RunAgent extends DurableObject<Env> {
    */
   private revisionEnded(run: Run, ending: Ending | undefined): RevisionEnded | undefined {
     if (run.kind !== "revision" || !ending || run.prNumber === null) return undefined;
-    const base = { runId: run.id, itemId: run.itemId, attempt: run.attempt, prNumber: run.prNumber, instruction: this.kv.get<Revision>("revision")?.instruction ?? "" };
+    const revision = this.kv.get<Revision>("revision");
+    const base = {
+      runId: run.id,
+      itemId: run.itemId,
+      attempt: run.attempt,
+      prNumber: run.prNumber,
+      instruction: revision?.instruction ?? "",
+      chatId: revision?.chatId ?? "",
+    };
     const sha = this.pushedRevision();
     if (sha) {
       const summary = this.kv.get<string>("summary");

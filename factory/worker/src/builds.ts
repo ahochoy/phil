@@ -275,7 +275,7 @@ async function startRun(d: BuildDeps, run: Run): Promise<"started" | "failed" | 
   try {
     const revision = run.kind === "revision" ? await d.storage.get<RevisionRequest>(REVISION + run.itemId) : undefined;
     const agent = d.runAgent(run.id);
-    if (revision) await agent.start(run.id, { revision: { instruction: revision.instruction, emptyCommit: revision.emptyCommit } });
+    if (revision) await agent.start(run.id, { revision: { instruction: revision.instruction, emptyCommit: revision.emptyCommit, chatId: revision.chatId } });
     else await agent.start(run.id);
   } catch (err) {
     logFailure("build.start_failed", { runId: run.id }, err);

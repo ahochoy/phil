@@ -1850,7 +1850,7 @@ describe("ProjectAgent: PR revisions", { timeout: 30_000 }, () => {
     expect(t.runs.of("start").find((c) => c.runId === revision.id)).toEqual({
       runId: revision.id,
       call: "start",
-      args: [revision.id, { revision: { instruction: INSTRUCTION, emptyCommit: false } }],
+      args: [revision.id, { revision: { instruction: INSTRUCTION, emptyCommit: false, chatId: t.chat.id } }],
     });
     // Kept until the run ends.
     expect(await t.entry()).toMatchObject({ prNumber: 7 });
@@ -1922,6 +1922,7 @@ describe("ProjectAgent: PR revisions", { timeout: 30_000 }, () => {
       attempt: revision.attempt,
       prNumber: 7,
       instruction: INSTRUCTION,
+      chatId: t.chat.id,
       outcome: "pushed",
       sha: "c".repeat(40),
     };
@@ -1932,7 +1933,8 @@ describe("ProjectAgent: PR revisions", { timeout: 30_000 }, () => {
     // Only the comment: no status, and no label.
     expect((await t.updates()).map((u) => u.kind)).toEqual(["comment", "comment"]);
 
-    // Reported again (finishing up tried again): nothing more.
+    // Reported again (finishing up tried again): the request is gone, but the ending itself names the
+    // chat that asked (Task 9 reports to it); the ticket's comment, keyed by the run, isn't queued again.
     await t.stub.runFinished(pid, ended);
     expect(await comments()).toHaveLength(2);
 
@@ -1951,7 +1953,16 @@ describe("ProjectAgent: PR revisions", { timeout: 30_000 }, () => {
     expect(await t.apply()).toMatchObject({ status: "applied" });
     const [, revision] = await t.runsOf(t.item.id);
     await updateRun(db, revision.id, { status: outcome === "no_changes" ? "pr_open" : outcome });
-    await t.stub.runFinished(t.project.id, { runId: revision.id, itemId: t.item.id, attempt: revision.attempt, prNumber: 7, instruction: INSTRUCTION, outcome, ...extra });
+    await t.stub.runFinished(t.project.id, {
+      runId: revision.id,
+      itemId: t.item.id,
+      attempt: revision.attempt,
+      prNumber: 7,
+      instruction: INSTRUCTION,
+      chatId: t.chat.id,
+      outcome,
+      ...extra,
+    });
     expect((await t.updates()).at(-1)).toMatchObject({ kind: "comment", payload_json: JSON.stringify({ body: comment }) });
     expect(await t.entry()).toBeUndefined();
   });

@@ -31,8 +31,12 @@ export const STOP_OUTCOMES: Record<StopReason, string> = {
  */
 export type RunStartInput = { revision?: Revision };
 
-/** What a revision run does: the development agent's instruction, or only an empty commit (to retrigger CI). */
-export type Revision = { instruction: string; emptyCommit: boolean };
+/**
+ * What a revision run does: the development agent's instruction, or only an empty commit (to retrigger
+ * CI). `chatId` is the chat that asked, carried with the run so its ending can name it however often it
+ * is reported.
+ */
+export type Revision = { instruction: string; emptyCommit: boolean; chatId: string };
 
 /**
  * How a revision run ended, as the RunAgent tells the project (runFinished) once the ending is applied:
@@ -40,7 +44,8 @@ export type Revision = { instruction: string; emptyCommit: boolean };
  *   words, untrusted, absent for an empty commit)
  * - no_changes: the agent found nothing to change; nothing was pushed
  * - failed, stopped: `reason` is the run's outcome
- * The project keeps who asked for it (its revision entry, matched by `attempt`).
+ * `chatId` is the chat that asked (from the run's start), so a report sent again still names it after
+ * the project has forgotten the request.
  */
 export type RevisionEnded = {
   runId: string;
@@ -48,6 +53,7 @@ export type RevisionEnded = {
   attempt: number;
   prNumber: number;
   instruction: string;
+  chatId: string;
   outcome: "pushed" | "no_changes" | "failed" | "stopped";
   sha?: string;
   reason?: string;

@@ -102,6 +102,7 @@ type Opts = {
 
 const INSTRUCTION = "Fix the lint errors in checkout.ts.\nKeep the tickbox where it is.";
 const HEAD_REF = "phil/hh-7";
+const CHAT_ID = "chat-1";
 const PR_URL = "https://github.com/o/r/pull/7";
 
 type Fault = (sql: string, params: unknown[]) => boolean;
@@ -374,7 +375,9 @@ async function setup(opts: Opts = {}) {
       }),
     };
   });
-  const input = opts.revision ? { revision: { instruction: opts.revision.instruction ?? INSTRUCTION, emptyCommit: opts.revision.emptyCommit ?? false } } : undefined;
+  const input = opts.revision
+    ? { revision: { instruction: opts.revision.instruction ?? INSTRUCTION, emptyCommit: opts.revision.emptyCommit ?? false, chatId: CHAT_ID } }
+    : undefined;
   let startError: string | null = null;
   if (opts.startFault) {
     dbFaults.push(opts.startFault);
@@ -2322,6 +2325,7 @@ describe("RunAgent", { timeout: 30_000 }, () => {
           attempt: 2,
           prNumber: 7,
           instruction: INSTRUCTION,
+          chatId: CHAT_ID,
           outcome: "pushed",
           sha: COMMIT,
           // The agent's own last words: the chat report quotes them.
@@ -2351,7 +2355,7 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect(await t.queuedKeys()).toEqual([]);
       expect(t.notified).toEqual([]);
       expect(t.revisionsEnded).toEqual([
-        { runId: t.run.id, itemId: t.item.id, attempt: 2, prNumber: 7, instruction: INSTRUCTION, outcome: "failed", reason: "The pull request's branch is gone." },
+        { runId: t.run.id, itemId: t.item.id, attempt: 2, prNumber: 7, instruction: INSTRUCTION, chatId: CHAT_ID, outcome: "failed", reason: "The pull request's branch is gone." },
       ]);
     });
 
@@ -2364,7 +2368,7 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect(t.prComments).toEqual([]);
       expect(await t.current()).toMatchObject({ status: "pr_open", outcome: "No changes were needed." });
       expect(await itemState(t)).toBe("pr_open");
-      expect(t.revisionsEnded).toEqual([{ runId: t.run.id, itemId: t.item.id, attempt: 2, prNumber: 7, instruction: INSTRUCTION, outcome: "no_changes" }]);
+      expect(t.revisionsEnded).toEqual([{ runId: t.run.id, itemId: t.item.id, attempt: 2, prNumber: 7, instruction: INSTRUCTION, chatId: CHAT_ID, outcome: "no_changes" }]);
     });
 
     test("an empty commit retriggers CI without launching the agent", async () => {
@@ -2381,7 +2385,7 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect(t.prComments).toEqual([{ repo: "o/r", n: 7, body: "Pushed ccccccc: Retrigger CI" }]);
       expect(await t.current()).toMatchObject({ status: "pr_open", outcome: "Pushed ccccccc to PR #7" });
       expect(await itemState(t)).toBe("pr_open");
-      expect(t.revisionsEnded).toEqual([{ runId: t.run.id, itemId: t.item.id, attempt: 2, prNumber: 7, instruction: "Retrigger CI", outcome: "pushed", sha: COMMIT }]);
+      expect(t.revisionsEnded).toEqual([{ runId: t.run.id, itemId: t.item.id, attempt: 2, prNumber: 7, instruction: "Retrigger CI", chatId: CHAT_ID, outcome: "pushed", sha: COMMIT }]);
     });
 
     test("an empty commit whose sandbox is lost before the push clones afresh and pushes, still without the agent", async () => {
@@ -2429,7 +2433,7 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect(pushes(t)).toEqual([]);
       expect(await t.queuedKeys()).toEqual([]);
       expect(t.revisionsEnded).toEqual([
-        { runId: t.run.id, itemId: t.item.id, attempt: 2, prNumber: 7, instruction: INSTRUCTION, outcome: "stopped", reason: "Stopped by you" },
+        { runId: t.run.id, itemId: t.item.id, attempt: 2, prNumber: 7, instruction: INSTRUCTION, chatId: CHAT_ID, outcome: "stopped", reason: "Stopped by you" },
       ]);
     });
 
@@ -2442,13 +2446,14 @@ describe("RunAgent", { timeout: 30_000 }, () => {
       expect(t.revisionsEnded).toMatchObject([{ outcome: "failed" }]);
     });
 
-    test("a budget pause leaves the item building and tells the ticket nothing", async () => {
+    test("a budget pause leaves the item building and tells neither the ticket nor the user's inbox", async () => {
       const t = await setup({ revision: {}, logs: { 1: budget402 } });
       await updateRun(db, t.run.id, { spentUsd: 5 });
       await t.drive();
       expect(await t.current()).toMatchObject({ status: "needs_you", questionKind: "budget" });
       expect(await itemState(t)).toBe("building");
       expect(await t.queuedKeys()).toEqual([]);
+      expect(t.notified).toEqual([]);
       expect(t.revisionsEnded).toEqual([]);
     });
 
@@ -2459,8 +2464,10 @@ describe("RunAgent", { timeout: 30_000 }, () => {
         if (refused-- > 0) throw new Error("Network connection lost.");
       };
       await t.drive();
-      // The first report failed: finishing up was tried again, and the second one went through.
+      // The first report failed: finishing up was tried again, and the second one went through, both
+      // naming the chat that asked.
       expect(t.revisionsEnded).toHaveLength(2);
+      expect(t.revisionsEnded.map((e) => e.chatId)).toEqual([CHAT_ID, CHAT_ID]);
       expect(await t.storage("step")).toBe("done");
       expect(await t.current()).toMatchObject({ status: "pr_open" });
     });

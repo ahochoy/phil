@@ -284,8 +284,8 @@ export class ProjectAgent extends DurableObject<Env> {
 
   /**
    * A revision run ended: its request is forgotten and the ticket told how it went (builds.endRevision).
-   * The chat report and the PR's sync hang off here too (the request, while it is still kept, names the
-   * chat that asked).
+   * The chat report and the PR's sync hang off here too (`ended.chatId` names the chat that asked, even
+   * when a report sent again finds the request already forgotten).
    */
   private async onRevisionEnded(d: builds.BuildDeps, projectId: string, ended: RevisionEnded): Promise<void> {
     await builds.endRevision(d, projectId, ended);
