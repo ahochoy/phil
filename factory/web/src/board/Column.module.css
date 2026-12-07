@@ -1,10 +1,11 @@
 /*
- * Column values from Board.dc.html. An expanded column is a fixed 216 px, its width in the design at
- * 1440 px, where all six fit; collapsing one no longer widens the others.
+ * Column values from Board.dc.html. An expanded column is a fixed 346 px: 1.6 times its width in the
+ * design at 1440 px (216 px), as the user asked, so wider screens show more and the row scrolls sideways
+ * on smaller ones. Collapsing one doesn't widen the others.
  */
 .column {
   display: flex;
-  flex: 0 0 216px;
+  flex: 0 0 346px;
   flex-direction: column;
   gap: 10px;
   min-width: 0;

@@ -1,0 +1,76 @@
+/* A chat message's light Markdown (ChatText.tsx). Single line breaks inside a paragraph stay breaks. */
+.text {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.text p,
+.text li {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.text ul,
+.text ol {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding-left: 22px;
+}
+
+.text strong {
+  font-weight: 600;
+}
+
+.text a {
+  color: var(--blue-lt);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.text a:hover {
+  color: var(--text-1);
+}
+
+.text a:focus-visible {
+  outline: 2px solid var(--blue-lt);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+.text code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  /* Translucent, so it shows on Phil's dark background and on the user's lighter bubble alike. */
+  background: rgba(255, 255, 255, 0.08);
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+}
+
+.text pre {
+  margin: 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  border: 1px solid var(--border-2);
+  border-radius: 8px;
+  background: var(--surface-2);
+  scrollbar-width: thin;
+}
+
+.text pre code {
+  padding: 0;
+  background: none;
+  font-size: 12.5px;
+  white-space: pre;
+}
+
+.text blockquote {
+  margin: 0;
+  padding-left: 12px;
+  border-left: 3px solid var(--border-3);
+  color: var(--text-2);
+}

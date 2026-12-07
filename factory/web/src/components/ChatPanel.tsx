@@ -6,6 +6,7 @@ import { Button } from "../ui/Button";
 import { Chip } from "../ui/Chip";
 import { DotWave } from "../ui/DotWave";
 import styles from "./ChatPanel.module.css";
+import { ChatText } from "./ChatText";
 import { TicketLink } from "./TicketLink";
 
 type Message = { role: "user" | "assistant"; text: string };
@@ -421,7 +422,9 @@ function Phil({ text }: { text: string }) {
   return (
     <div className={styles.phil} data-testid="assistant-message" data-motion="">
       <img src={avatar} alt="" className={styles.avatar} />
-      <div className={styles.philText}>{text}</div>
+      <div className={styles.philText}>
+        <ChatText text={text} />
+      </div>
     </div>
   );
 }
@@ -430,7 +433,7 @@ function Phil({ text }: { text: string }) {
 function Mine({ text }: { text: string }) {
   return (
     <div className={styles.mine} data-testid="user-message" data-bubble="" data-motion="">
-      {text}
+      <ChatText text={text} />
     </div>
   );
 }

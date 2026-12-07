@@ -62,8 +62,6 @@
 .philText {
   min-width: 0;
   color: var(--text-1);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
 }
 
 .mine {
@@ -73,8 +71,6 @@
   border-radius: 14px;
   background: var(--raised-2);
   color: var(--text-1);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
   animation: rise 0.6s ease-out both;
 }
 
