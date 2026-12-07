@@ -163,6 +163,19 @@ export type ModelCall = {
   at: number;
 };
 export type Chat = { id: string; projectId: string; title: string; itemId: string | null; state: string; createdAt: number };
+/** A file attached to a chat message (worker/src/chat/attachments.ts). `lines` is set for text files only. */
+export type AttachmentRef = { id: string; name: string; kind: "text" | "image"; mime: string; size: number; lines: number | null };
+/** One turn of a chat as the socket's history sends it; `attachments` is absent when there are none. */
+export type ChatTurn = { role: "user" | "assistant"; text: string; attachments?: AttachmentRef[] };
+/** The largest paste that goes into the message box; a longer one becomes a text file. */
+export const PASTE_AS_FILE_CHARS = 4000;
+/** The most files one message can carry. */
+export const MAX_ATTACHMENTS = 5;
+
+/** Where an attachment's file is served from (text as text/plain, images as themselves). */
+export function attachmentUrl(id: string): string {
+  return `/api/attachments/${encodeURIComponent(id)}`;
+}
 
 /** The factory budget and email alerts (worker/src/db/budget.ts, budget/ledger.ts). */
 export type BudgetSettings = { weekLimitUsd: number; monthLimitUsd: number; thresholds: number[]; timezone: string };
@@ -275,6 +288,18 @@ export const api = {
   getSpend: () => request<SpendResponse>("GET", "/api/spend"),
   createChat: async (projectId: string) =>
     (await request<{ chat: Chat }>("POST", `/api/projects/${encodeURIComponent(projectId)}/chats`)).chat,
+  /** The raw file is the body (not JSON), so this doesn't go through `request`. A refusal throws an ApiError with the server's message. */
+  uploadAttachment: async (projectId: string, file: Blob, name: string): Promise<AttachmentRef> => {
+    const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/attachments`, {
+      method: "POST",
+      headers: { "X-Filename": encodeURIComponent(name) },
+      body: file,
+      credentials: "same-origin",
+    });
+    const data = (await response.json().catch(() => null)) as { error?: string; attachment?: AttachmentRef } | null;
+    if (!response.ok || !data?.attachment) throw new ApiError(response.status, data?.error ?? `request failed (${response.status})`);
+    return data.attachment;
+  },
 };
 
 export function chatSocketUrl(projectId: string): string {

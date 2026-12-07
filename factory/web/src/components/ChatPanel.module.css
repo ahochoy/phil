@@ -180,10 +180,75 @@
 
 .composer {
   display: flex;
-  align-items: flex-end;
+  flex-direction: column;
   gap: 10px;
   padding: 16px;
   border-top: 1px solid var(--border-2);
+}
+
+.composerRow {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+}
+
+.note {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-3);
+}
+
+.attach {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 54px;
+  height: 54px;
+  border: 1px solid var(--border-3);
+  border-radius: 12px;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.attach:hover:not(:disabled) {
+  background: var(--raised);
+  color: var(--text-1);
+}
+
+.attach:focus-visible {
+  outline: 2px solid var(--blue-lt);
+  outline-offset: 2px;
+}
+
+.attach:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mine .attachments:not(:first-child) {
+  margin-top: 8px;
+}
+
+/* While a file is dragged over the panel, its edge shows where it will land. */
+.panel[data-dragging] {
+  outline: 2px dashed var(--blue-lt);
+  outline-offset: -4px;
 }
 
 .inputRoot {

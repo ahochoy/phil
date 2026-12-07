@@ -1,6 +1,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { api, ApiError, type AttachmentRef } from "../api";
 import { FakeSocket, renderRoute, stubFetch } from "../test/utils";
 import { ChatPanel } from "./ChatPanel";
 
@@ -422,5 +423,169 @@ describe("ChatPanel", () => {
 
     act(() => FakeSocket.last().open());
     expect(FakeSocket.last().sent).toEqual([{ type: "history", chatId: "c1" }]);
+  });
+});
+
+describe("ChatPanel attachments", () => {
+  afterEach(() => vi.restoreAllMocks());
+  const ref = (over: Partial<AttachmentRef> = {}): AttachmentRef => ({
+    id: "att1",
+    name: "build.log",
+    kind: "text",
+    mime: "text/plain",
+    size: 188_416,
+    lines: 2431,
+    ...over,
+  });
+  const attachButton = () => screen.getByRole("button", { name: "Attach a file" });
+  const fileInput = () => screen.getByLabelText("Files to attach") as HTMLInputElement;
+
+  it("uploads a chosen file and shows a chip with its name", async () => {
+    const upload = vi.spyOn(api, "uploadAttachment").mockResolvedValue(ref());
+    await connect();
+    const file = new File(["hello"], "build.log", { type: "text/plain" });
+    await userEvent.upload(fileInput(), file);
+    expect(upload).toHaveBeenCalledWith("p1", file, "build.log");
+    expect(await screen.findByText("build.log")).toBeInTheDocument();
+    expect(attachButton()).toBeInTheDocument();
+  });
+
+  it("disables Send while an upload is pending", async () => {
+    let finish: (a: AttachmentRef) => void = () => {};
+    vi.spyOn(api, "uploadAttachment").mockReturnValue(new Promise((resolve) => (finish = resolve)));
+    await connect();
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText("Message"), "see this");
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+    await user.upload(fileInput(), new File(["x"], "a.txt", { type: "text/plain" }));
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    await act(async () => finish(ref({ name: "a.txt" })));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
+  });
+
+  it("shows the server's message on a refused upload and lets the chip be removed", async () => {
+    vi.spyOn(api, "uploadAttachment").mockRejectedValue(new ApiError(413, "That file is too large."));
+    await connect();
+    await userEvent.upload(fileInput(), new File(["x"], "big.bin"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("That file is too large.");
+    await userEvent.click(screen.getByRole("button", { name: "Remove" }));
+    expect(screen.queryByText("big.bin")).not.toBeInTheDocument();
+  });
+
+  it("sends the ready chips' ids with the message and clears them", async () => {
+    vi.spyOn(api, "uploadAttachment").mockResolvedValue(ref());
+    const socket = await connect();
+    const user = userEvent.setup();
+    await user.upload(fileInput(), new File(["x"], "build.log"));
+    await screen.findByText("build.log");
+    await user.type(screen.getByLabelText("Message"), "why did it fail");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    expect(socket.sent.at(-1)).toEqual({ type: "user", chatId: "c1", text: "why did it fail", attachments: ["att1"] });
+    // The chip left the composer; only the sent message's own attachment line remains.
+    expect(screen.queryByRole("button", { name: "Remove" })).not.toBeInTheDocument();
+  });
+
+  it("can send attachments with no text", async () => {
+    vi.spyOn(api, "uploadAttachment").mockResolvedValue(ref());
+    const socket = await connect();
+    const user = userEvent.setup();
+    await user.upload(fileInput(), new File(["x"], "build.log"));
+    await screen.findByText("build.log");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    expect(socket.sent.at(-1)).toEqual({ type: "user", chatId: "c1", text: "", attachments: ["att1"] });
+  });
+
+  it("allows at most five pending chips", async () => {
+    vi.spyOn(api, "uploadAttachment").mockImplementation(async (_p, _f, name) => ref({ id: name, name }));
+    await connect();
+    const files = Array.from({ length: 6 }, (_, i) => new File(["x"], `f${i}.txt`, { type: "text/plain" }));
+    await userEvent.upload(fileInput(), files);
+    expect(await screen.findByText("f4.txt")).toBeInTheDocument();
+    expect(screen.queryByText("f5.txt")).not.toBeInTheDocument();
+    expect(attachButton()).toBeDisabled();
+    expect(screen.getByText("You can attach up to 5 files per message.")).toBeInTheDocument();
+  });
+
+  it("turns a paste of more than 4,000 characters into a file", async () => {
+    const upload = vi.spyOn(api, "uploadAttachment").mockResolvedValue(ref({ name: "pasted-text-1.txt" }));
+    await connect();
+    const box = screen.getByLabelText("Message");
+    const long = "a".repeat(4001);
+    const proceeded = fireEvent.paste(box, { clipboardData: { getData: () => long, files: [] } });
+    expect(proceeded).toBe(false);
+    expect(box).toHaveValue("");
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+    const [, blob, name] = upload.mock.calls[0];
+    expect(name).toBe("pasted-text-1.txt");
+    expect(await (blob as Blob).text()).toBe(long);
+  });
+
+  it("leaves a paste of 3,999 characters alone", async () => {
+    const upload = vi.spyOn(api, "uploadAttachment");
+    await connect();
+    const box = screen.getByLabelText("Message");
+    const proceeded = fireEvent.paste(box, { clipboardData: { getData: () => "a".repeat(3999), files: [] } });
+    expect(proceeded).toBe(true);
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  it("uploads an image pasted from the clipboard", async () => {
+    const upload = vi.spyOn(api, "uploadAttachment").mockResolvedValue(ref({ name: "shot.png", kind: "image", mime: "image/png", lines: null }));
+    await connect();
+    const image = new File(["png"], "shot.png", { type: "image/png" });
+    fireEvent.paste(screen.getByLabelText("Message"), { clipboardData: { getData: () => "", files: [image] } });
+    await waitFor(() => expect(upload).toHaveBeenCalledWith("p1", image, "shot.png"));
+  });
+
+  it("uploads a file dropped on the panel and highlights the drop target while dragging", async () => {
+    const upload = vi.spyOn(api, "uploadAttachment").mockResolvedValue(ref());
+    await connect();
+    const panel = screen.getByTestId("chat-panel");
+    fireEvent.dragEnter(panel, { dataTransfer: { types: ["Files"], files: [] } });
+    expect(panel).toHaveAttribute("data-dragging", "true");
+    const file = new File(["x"], "build.log", { type: "text/plain" });
+    fireEvent.drop(panel, { dataTransfer: { types: ["Files"], files: [file] } });
+    expect(panel).not.toHaveAttribute("data-dragging");
+    await waitFor(() => expect(upload).toHaveBeenCalledWith("p1", file, "build.log"));
+  });
+
+  it("shows an image attachment from history as a thumbnail link", async () => {
+    const socket = await connect();
+    receive(socket, {
+      type: "history",
+      messages: [{ role: "user", text: "look", attachments: [ref({ id: "img1", name: "shot.png", kind: "image", mime: "image/png", lines: null })] }],
+    });
+    const img = within(screen.getByTestId("user-message")).getByRole("img", { name: "shot.png" });
+    expect(img).toHaveAttribute("src", "/api/attachments/img1");
+    expect(img.closest("a")).toHaveAttribute("target", "_blank");
+  });
+
+  it("shows a text attachment from history as a chip with its line count", async () => {
+    const socket = await connect();
+    receive(socket, { type: "history", messages: [{ role: "user", text: "", attachments: [ref()] }] });
+    const link = within(screen.getByTestId("user-message")).getByRole("link", { name: /build\.log/ });
+    expect(link).toHaveAttribute("href", "/api/attachments/att1");
+    expect(link).toHaveTextContent("2,431 lines");
+  });
+});
+
+describe("api.uploadAttachment", () => {
+  it("posts the raw body with an encoded filename and returns the attachment", async () => {
+    const fetchMock = stubFetch({ "POST /api/projects/p%201/attachments": { status: 201, body: { attachment: { id: "a", name: "é.log" } } } });
+    const blob = new Blob(["x"]);
+    const result = await api.uploadAttachment("p 1", blob, "é.log");
+    expect(result).toEqual({ id: "a", name: "é.log" });
+    const init = fetchMock.mock.calls[0][1] as RequestInit;
+    expect(init.body).toBe(blob);
+    expect(init.credentials).toBe("same-origin");
+    expect(init.headers).toEqual({ "X-Filename": encodeURIComponent("é.log") });
+  });
+
+  it("throws an ApiError carrying the server's message", async () => {
+    stubFetch({ "POST /api/projects/p1/attachments": { status: 415, body: { error: "That kind of file isn't supported." } } });
+    await expect(api.uploadAttachment("p1", new Blob(["x"]), "a.bin")).rejects.toMatchObject({
+      status: 415,
+      message: "That kind of file isn't supported.",
+    });
   });
 });

@@ -1,15 +1,18 @@
 import { Textarea } from "@mantine/core";
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { api, chatSocketUrl } from "../api";
+import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent, type ReactNode } from "react";
+import { api, chatSocketUrl, MAX_ATTACHMENTS, PASTE_AS_FILE_CHARS, type AttachmentRef, type ChatTurn } from "../api";
 import avatar from "../assets/phil-avatar.png";
 import { Button } from "../ui/Button";
 import { Chip } from "../ui/Chip";
 import { DotWave } from "../ui/DotWave";
+import { AttachmentChip, SentAttachment } from "./AttachmentChip";
 import styles from "./ChatPanel.module.css";
 import { ChatText } from "./ChatText";
 import { TicketLink } from "./TicketLink";
 
-type Message = { role: "user" | "assistant"; text: string };
+type Message = ChatTurn;
+/** A file in the composer: uploading, ready (it has the server's reference) or refused (it has the server's message). */
+type Pending = { key: number; name: string; size: number; state: "uploading" | "ready" | "error"; attachment?: AttachmentRef; error?: string };
 type ConfirmCard = {
   match: { externalKey: string; url: string; title: string; author: string; preview: string } | null;
   draft: { title: string; body: string };
@@ -94,6 +97,11 @@ export function ChatPanel({ projectId, title, actions }: { projectId: string; ti
   const [status, setStatus] = useState<Status>("connecting");
   const [text, setText] = useState("");
   const [generation, setGeneration] = useState(0);
+  const [pending, setPending] = useState<Pending[]>([]);
+  const [dragging, setDragging] = useState(false);
+  const nextKey = useRef(1);
+  const pastes = useRef(0);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const socketRef = useRef<WebSocket | null>(null);
   const chatIdRef = useRef<string | null>(null);
   const logRef = useRef<HTMLDivElement | null>(null);
@@ -113,6 +121,7 @@ export function ChatPanel({ projectId, title, actions }: { projectId: string; ti
     setError(null);
     setBusy(false);
     setStatus("connecting");
+    setPending([]);
 
     function handle(raw: unknown) {
       let msg: Record<string, unknown>;
@@ -246,19 +255,68 @@ export function ChatPanel({ projectId, title, actions }: { projectId: string; ti
   // The wave shows while Phil works: a tool's status line, or a sent message with no reply streaming yet.
   const thinking = toolStatus !== "" || (busy && streaming === "");
 
+  const uploading = pending.some((p) => p.state === "uploading");
+  const ready = pending.flatMap((p) => (p.state === "ready" && p.attachment ? [p.attachment] : []));
+  const full = pending.length >= MAX_ATTACHMENTS;
+  const canSend = open && !busy && !uploading && (text.trim() !== "" || ready.length > 0);
+
+  // Each file uploads at once. A chip removed mid-upload drops the result when it lands.
+  function addFiles(files: { blob: Blob; name: string }[]) {
+    const room = Math.max(0, MAX_ATTACHMENTS - pending.length);
+    const taken = files.slice(0, room).map((f) => ({ ...f, key: nextKey.current++ }));
+    if (taken.length === 0) return;
+    setPending((p) => [...p, ...taken.map((f) => ({ key: f.key, name: f.name, size: f.blob.size, state: "uploading" as const }))]);
+    for (const f of taken) {
+      api
+        .uploadAttachment(projectId, f.blob, f.name)
+        .then((attachment) => setPending((p) => p.map((x) => (x.key === f.key ? { ...x, state: "ready", attachment } : x))))
+        .catch((err) =>
+          setPending((p) =>
+            p.map((x) => (x.key === f.key ? { ...x, state: "error", error: err instanceof Error ? err.message : "The upload failed." } : x)),
+          ),
+        );
+    }
+  }
+
+  function onPaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+    const data = event.clipboardData;
+    const images = Array.from(data.files ?? []).filter((f) => f.type.startsWith("image/"));
+    if (images.length > 0) {
+      event.preventDefault();
+      addFiles(images.map((f) => ({ blob: f, name: f.name || "pasted-image.png" })));
+      return;
+    }
+    const pasted = data.getData("text");
+    // A long paste would swamp the message box and the model's prompt; it travels as a file Phil can read in parts.
+    if (pasted.length > PASTE_AS_FILE_CHARS) {
+      event.preventDefault();
+      pastes.current += 1;
+      addFiles([{ blob: new Blob([pasted], { type: "text/plain" }), name: `pasted-text-${pastes.current}.txt` }]);
+    }
+  }
+
+  const carriesFiles = (event: DragEvent) => Array.from(event.dataTransfer?.types ?? []).includes("Files");
+  function onDrop(event: DragEvent) {
+    if (!carriesFiles(event)) return;
+    event.preventDefault();
+    setDragging(false);
+    addFiles(Array.from(event.dataTransfer.files).map((f) => ({ blob: f, name: f.name })));
+  }
+
   function submit(event: FormEvent) {
     event.preventDefault();
     const value = text.trim();
-    if (!value || !open || busy) return;
+    if (!canSend) return;
     pinned.current = true;
-    setMessages((m) => [...m, { role: "user", text: value }]);
+    setMessages((m) => [...m, { role: "user", text: value, ...(ready.length > 0 ? { attachments: ready } : {}) }]);
     setText("");
+    setPending([]);
     setError(null);
     setCard(null);
     // A pending card still waits for Apply; a finished one is old news once the chat moves on.
     setChanges((c) => (c?.mode === "pending" ? c : null));
     setBusy(true);
-    send({ type: "user", text: value });
+    send({ type: "user", text: value, ...(ready.length > 0 ? { attachments: ready.map((a) => a.id) } : {}) });
   }
 
   function choose(choice: "use" | "file_new") {
@@ -286,7 +344,24 @@ export function ChatPanel({ projectId, title, actions }: { projectId: string; ti
   }
 
   return (
-    <div className={styles.panel}>
+    <div
+      className={styles.panel}
+      data-testid="chat-panel"
+      data-dragging={dragging ? "true" : undefined}
+      onDragEnter={(e) => {
+        if (carriesFiles(e)) {
+          e.preventDefault();
+          setDragging(true);
+        }
+      }}
+      onDragOver={(e) => {
+        if (carriesFiles(e)) e.preventDefault();
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false);
+      }}
+      onDrop={onDrop}
+    >
       <div className={styles.head}>
         {typeof title === "string" ? <h2 className={styles.title}>{title}</h2> : title}
         <span className={styles.headEnd}>
@@ -310,7 +385,7 @@ export function ChatPanel({ projectId, title, actions }: { projectId: string; ti
           pinned.current = log.scrollHeight - log.scrollTop - log.clientHeight < NEAR_BOTTOM_PX;
         }}
       >
-        {messages.map((m, i) => (m.role === "user" ? <Mine key={i} text={m.text} /> : <Phil key={i} text={m.text} />))}
+        {messages.map((m, i) => (m.role === "user" ? <Mine key={i} text={m.text} attachments={m.attachments} /> : <Phil key={i} text={m.text} />))}
         {streaming && <Phil text={streaming} />}
         {thinking && (
           <div className={styles.thinking} data-testid="chat-thinking">
@@ -393,25 +468,67 @@ export function ChatPanel({ projectId, title, actions }: { projectId: string; ti
         )}
       </div>
       <form className={styles.composer} onSubmit={submit}>
-        <Textarea
-          unstyled
-          aria-label="Message"
-          placeholder="Ask Phil, or tell him what to start"
-          rows={1}
-          classNames={{ root: styles.inputRoot, input: styles.input }}
-          value={text}
-          disabled={!open}
-          onChange={(e) => setText(e.currentTarget.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              e.currentTarget.form?.requestSubmit();
-            }
-          }}
-        />
-        <Button type="submit" variant="primary" className={styles.send} disabled={!open || busy || !text.trim()}>
-          Send
-        </Button>
+        {pending.length > 0 && (
+          <ul className={styles.chips} aria-label="Files to send">
+            {pending.map((p) => (
+              <AttachmentChip
+                key={p.key}
+                name={p.name}
+                size={p.size}
+                state={p.state}
+                error={p.error}
+                onRemove={() => setPending((list) => list.filter((x) => x.key !== p.key))}
+              />
+            ))}
+          </ul>
+        )}
+        {full && <p className={styles.note}>{`You can attach up to ${MAX_ATTACHMENTS} files per message.`}</p>}
+        <div className={styles.composerRow}>
+          {/* The input is hidden; the button keeps keyboard focus and opens the picker. */}
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            hidden
+            aria-label="Files to attach"
+            onChange={(e) => {
+              addFiles(Array.from(e.currentTarget.files ?? []).map((f) => ({ blob: f, name: f.name })));
+              e.currentTarget.value = "";
+            }}
+          />
+          <button
+            type="button"
+            className={styles.attach}
+            aria-label="Attach a file"
+            title="Attach a file"
+            disabled={full}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+            </svg>
+          </button>
+          <Textarea
+            unstyled
+            aria-label="Message"
+            placeholder="Ask Phil, or tell him what to start"
+            rows={1}
+            classNames={{ root: styles.inputRoot, input: styles.input }}
+            value={text}
+            disabled={!open}
+            onChange={(e) => setText(e.currentTarget.value)}
+            onPaste={onPaste}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                e.currentTarget.form?.requestSubmit();
+              }
+            }}
+          />
+          <Button type="submit" variant="primary" className={styles.send} disabled={!canSend}>
+            Send
+          </Button>
+        </div>
       </form>
     </div>
   );
@@ -430,10 +547,17 @@ function Phil({ text }: { text: string }) {
 }
 
 /** The user's line: a bubble on the right. */
-function Mine({ text }: { text: string }) {
+function Mine({ text, attachments }: { text: string; attachments?: AttachmentRef[] }) {
   return (
     <div className={styles.mine} data-testid="user-message" data-bubble="" data-motion="">
-      <ChatText text={text} />
+      {text !== "" && <ChatText text={text} />}
+      {attachments && attachments.length > 0 && (
+        <div className={styles.attachments}>
+          {attachments.map((a) => (
+            <SentAttachment key={a.id} attachment={a} />
+          ))}
+        </div>
+      )}
     </div>
   );
 }
