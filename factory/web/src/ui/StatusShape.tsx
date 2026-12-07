@@ -21,11 +21,12 @@ const COLOR: Record<Column, string> = {
   done: "var(--done)",
 };
 
-export function StatusShape({ column, size = 14, live = false }: { column: Column; size?: number; live?: boolean }) {
+/** `label` replaces the column's name where the same shape stands for something else (History's Failed). */
+export function StatusShape({ column, size = 14, live = false, label }: { column: Column; size?: number; live?: boolean; label?: string }) {
   return (
     <svg
       role="img"
-      aria-label={COLUMN_LABEL[column]}
+      aria-label={label ?? COLUMN_LABEL[column]}
       width={size}
       height={size}
       viewBox="0 0 14 14"

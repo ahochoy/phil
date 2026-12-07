@@ -1,8 +1,16 @@
-import { Alert, Button, Checkbox, Group, Stack, Table, Text, TextInput, Title } from "@mantine/core";
+import { Checkbox, TextInput } from "@mantine/core";
 import { useCallback, useEffect, useState } from "react";
 import { api, ApiError, NOTIFY_EVENT_KINDS, type NotificationLog, type NotificationSettings as Settings, type NotifyEventKind } from "../api";
-import { SettingsNav } from "../components/SettingsNav";
+import { SettingsLayout } from "../components/SettingsLayout";
+import styles from "../components/SettingsLayout.module.css";
 import { formatTime } from "../format";
+import { FormAlert, monoFieldClasses } from "../projects/fields";
+import { Button } from "../ui/Button";
+import { Chip } from "../ui/Chip";
+import { DotWave } from "../ui/DotWave";
+
+const LEAD = "Where Phil emails you, and what it emails you about.";
+const CHECK_CLASSES = { label: styles.checkLabel };
 
 const EVENT_LABEL: Record<NotifyEventKind, string> = {
   budget_threshold: "Budget thresholds crossed",
@@ -12,6 +20,8 @@ const EVENT_LABEL: Record<NotifyEventKind, string> = {
   build_failed: "A build failed",
   ticket_sync_failed: "Ticket sync failed",
 };
+
+const STATUS_TONE: Record<NotificationLog["status"], "outline" | "neutral" | "needs"> = { sent: "outline", pending: "neutral", failed: "needs" };
 
 export function NotificationSettings() {
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -64,78 +74,106 @@ export function NotificationSettings() {
     }
   }
 
-  if (loadError) return <Alert color="red">{loadError}</Alert>;
-  if (!settings) return <Text c="dimmed">Loading…</Text>;
+  if (loadError) {
+    return (
+      <SettingsLayout current="notifications" title="Notifications" lead={LEAD}>
+        <FormAlert>{loadError}</FormAlert>
+      </SettingsLayout>
+    );
+  }
+  if (!settings) {
+    return (
+      <SettingsLayout current="notifications" title="Notifications" lead={LEAD}>
+        <p className={styles.loading}>
+          <DotWave variant="loading" />
+          Loading…
+        </p>
+      </SettingsLayout>
+    );
+  }
 
   return (
-    <Stack>
-      <SettingsNav current="notifications" />
-      <Title order={2}>Notifications</Title>
-      <Group align="flex-end">
-        <TextInput label="Email to" value={settings.email} onChange={(e) => setSettings({ ...settings, email: e.currentTarget.value })} style={{ flex: 1 }} />
-        <Button variant="default" loading={testing} onClick={() => void sendTest()}>
-          Send test email
-        </Button>
-      </Group>
-      {testResult && (
-        <Text size="sm" c={testResult.ok ? undefined : "red"} role="status">
-          {testResult.text}
-        </Text>
-      )}
-      <Checkbox label="Email me" checked={settings.enabled} onChange={(e) => setSettings({ ...settings, enabled: e.currentTarget.checked })} />
-      <Stack gap="xs">
+    <SettingsLayout current="notifications" title="Notifications" lead={LEAD}>
+      <section className={styles.card}>
+        <div className={styles.cardHead}>
+          <h2 className={styles.cardTitle}>Email</h2>
+          <p className={styles.cardDescription}>Phil sends its emails to this address.</p>
+        </div>
+        <div className={`${styles.row} ${styles.rowLine}`}>
+          <div className={styles.grow}>
+            <TextInput label="Email to" value={settings.email} onChange={(e) => setSettings({ ...settings, email: e.currentTarget.value })} classNames={monoFieldClasses} />
+          </div>
+          <Button variant="outline" disabled={testing} aria-busy={testing} onClick={() => void sendTest()}>
+            Send test email
+          </Button>
+        </div>
+        {testResult && (
+          <div className={styles.row}>
+            <p className={testResult.ok ? styles.line : `${styles.line} ${styles.cellNote}`} role="status">
+              {testResult.text}
+            </p>
+          </div>
+        )}
+        <div className={styles.row}>
+          <Checkbox label="Email me" checked={settings.enabled} onChange={(e) => setSettings({ ...settings, enabled: e.currentTarget.checked })} classNames={CHECK_CLASSES} />
+        </div>
+      </section>
+
+      <section className={styles.card}>
+        <div className={styles.cardHead}>
+          <h2 className={styles.cardTitle}>What to email me about</h2>
+        </div>
         {NOTIFY_EVENT_KINDS.map((kind) => (
-          <Checkbox
-            key={kind}
-            label={EVENT_LABEL[kind]}
-            checked={settings.events[kind]}
-            onChange={(e) => setSettings({ ...settings, events: { ...settings.events, [kind]: e.currentTarget.checked } })}
-          />
+          <div key={kind} className={styles.row}>
+            <Checkbox
+              label={EVENT_LABEL[kind]}
+              checked={settings.events[kind]}
+              onChange={(e) => setSettings({ ...settings, events: { ...settings.events, [kind]: e.currentTarget.checked } })}
+              classNames={CHECK_CLASSES}
+            />
+          </div>
         ))}
-      </Stack>
-      <Group>
-        <Button loading={saving} onClick={() => void save(settings)}>
+      </section>
+
+      <div className={styles.saveBar}>
+        {saveError && <FormAlert>{saveError}</FormAlert>}
+        {saved && (
+          <p className={styles.saved} role="status">
+            Saved.
+          </p>
+        )}
+        <Button variant="primary" className={styles.save} disabled={saving} aria-busy={saving} onClick={() => void save(settings)}>
           Save
         </Button>
-        {saved && (
-          <Text size="sm" role="status">
-            Saved.
-          </Text>
-        )}
-      </Group>
-      {saveError && (
-        <Text c="red" size="sm" role="alert">
-          {saveError}
-        </Text>
-      )}
+      </div>
 
-      <Title order={4}>Recent</Title>
-      {recent === null ? (
-        <Text c="dimmed">Loading…</Text>
-      ) : recent.length === 0 ? (
-        <Text c="dimmed">No emails yet.</Text>
-      ) : (
-        <Table>
-          <Table.Tbody>
-            {recent.map((entry) => (
-              <Table.Tr key={entry.id}>
-                <Table.Td>{formatTime(entry.createdAt)}</Table.Td>
-                <Table.Td>{entry.subject}</Table.Td>
-                <Table.Td>
-                  <Text span c={entry.status === "failed" ? "red" : undefined}>
-                    {entry.status}
-                  </Text>
-                  {entry.status === "failed" && entry.error && (
-                    <Text size="xs" c="dimmed">
-                      {entry.error}
-                    </Text>
-                  )}
-                </Table.Td>
-              </Table.Tr>
-            ))}
-          </Table.Tbody>
-        </Table>
-      )}
-    </Stack>
+      <section className={styles.card}>
+        <div className={styles.cardHead}>
+          <h2 className={styles.cardTitle}>Recent</h2>
+        </div>
+        <div className={styles.row}>
+          {recent === null ? (
+            <p className={`${styles.line} ${styles.muted}`}>Loading…</p>
+          ) : recent.length === 0 ? (
+            <p className={`${styles.line} ${styles.muted}`}>No emails yet.</p>
+          ) : (
+            <table className={styles.table}>
+              <tbody>
+                {recent.map((entry) => (
+                  <tr key={entry.id}>
+                    <td className={styles.cellMono}>{formatTime(entry.createdAt)}</td>
+                    <td>{entry.subject}</td>
+                    <td>
+                      <Chip tone={STATUS_TONE[entry.status]}>{entry.status}</Chip>
+                      {entry.status === "failed" && entry.error && <p className={styles.cellNote}>{entry.error}</p>}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </section>
+    </SettingsLayout>
   );
 }

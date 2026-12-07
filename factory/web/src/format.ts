@@ -92,4 +92,9 @@ export function formatRelative(at: number, now: number): string {
   if (daysAgo < 7) return WEEKDAYS[then.getDay()];
   return `${then.getDate()} ${MONTHS[then.getMonth()]}`;
 }
+/** "6 Dec 2026": a date in the browser's time, written the same way in every locale. */
+export function formatDate(at: number): string {
+  const d = new Date(at);
+  return `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
+}
 export const formatPath = (path: string | null) => (path ? path.replace("_", " ") : "–");

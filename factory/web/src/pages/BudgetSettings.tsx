@@ -1,23 +1,32 @@
-import { Alert, Button, Group, NumberInput, Progress, Select, Stack, Table, Text, TextInput, Title } from "@mantine/core";
+import { NumberInput, Select, TextInput } from "@mantine/core";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, ApiError, type BudgetSettings as Budget, type LimitStatus, type SpendBreakdown, type SpendResponse } from "../api";
-import { SettingsNav } from "../components/SettingsNav";
+import { SettingsLayout } from "../components/SettingsLayout";
+import styles from "../components/SettingsLayout.module.css";
 import { formatReset, formatUsd } from "../format";
+import { FormAlert, fieldClasses, monoFieldClasses } from "../projects/fields";
+import { Button } from "../ui/Button";
+import { Chip } from "../ui/Chip";
+import { DotWave } from "../ui/DotWave";
 
 const LIMITS_NOTE = "Work already running can finish a call past the limit, so a period can end slightly over.";
+const LEAD = "What Phil may spend, and where it has gone.";
 
 function SpendBar({ label, limit, timezone }: { label: string; limit: LimitStatus; timezone: string }) {
   const percent = limit.limitUsd > 0 ? Math.min(100, (limit.spentUsd / limit.limitUsd) * 100) : 0;
   return (
-    <Stack gap={4}>
-      <Text size="sm">
-        <Text span fw={600}>
-          {label}
-        </Text>{" "}
-        {`${formatUsd(limit.spentUsd)} of ${formatUsd(limit.limitUsd)} · resets ${formatReset(limit.resetsAt, timezone)}`}
-      </Text>
-      <Progress value={percent} color={limit.reached ? "red" : "blue"} aria-label={label} />
-    </Stack>
+    <div className={styles.row}>
+      <div className={styles.spendHead}>
+        <p className={styles.line}>
+          <span className={styles.lineStrong}>{label}</span>{" "}
+          {`${formatUsd(limit.spentUsd)} of ${formatUsd(limit.limitUsd)} · resets ${formatReset(limit.resetsAt, timezone)}`}
+        </p>
+        {limit.reached && <Chip tone="needs">Limit reached</Chip>}
+      </div>
+      <div className={styles.bar} role="progressbar" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(percent)}>
+        <div className={limit.reached ? `${styles.barFill} ${styles.barFillReached}` : styles.barFill} style={{ width: `${percent}%` }} />
+      </div>
+    </div>
   );
 }
 
@@ -34,31 +43,35 @@ function WhereItWent({ breakdown }: { breakdown: SpendBreakdown }) {
   const byStep = new Map<string, number>();
   for (const row of breakdown.byStepModel) byStep.set(row.step, (byStep.get(row.step) ?? 0) + row.costUsd);
   return (
-    <Stack gap="xs">
-      <Title order={4}>Where it went (this month)</Title>
+    <section className={styles.card}>
+      <div className={styles.cardHead}>
+        <h2 className={styles.cardTitle}>Where it went (this month)</h2>
+      </div>
       {breakdown.byProject.length === 0 ? (
-        <Text c="dimmed">No spend yet this month.</Text>
+        <div className={styles.row}>
+          <p className={`${styles.line} ${styles.muted}`}>No spend yet this month.</p>
+        </div>
       ) : (
         <>
-          <Table>
-            <Table.Tbody>
-              {breakdown.byProject.map((project) => (
-                <Table.Tr key={project.projectId ?? "none"}>
-                  <Table.Td>{project.name ?? "Not attributed to a project"}</Table.Td>
-                  <Table.Td>{formatUsd(project.costUsd)}</Table.Td>
-                  <Table.Td>
-                    <Text size="sm" c="dimmed">
-                      {stepSplit(project.bySteps)}
-                    </Text>
-                  </Table.Td>
-                </Table.Tr>
-              ))}
-            </Table.Tbody>
-          </Table>
-          <Text size="sm">{`By step: ${stepSplit(Object.fromEntries(byStep))}`}</Text>
+          <div className={styles.row}>
+            <table className={styles.table}>
+              <tbody>
+                {breakdown.byProject.map((project) => (
+                  <tr key={project.projectId ?? "none"}>
+                    <td>{project.name ?? "Not attributed to a project"}</td>
+                    <td className={styles.cellMono}>{formatUsd(project.costUsd)}</td>
+                    <td className={styles.cellMuted}>{stepSplit(project.bySteps)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className={styles.row}>
+            <p className={styles.line}>{`By step: ${stepSplit(Object.fromEntries(byStep))}`}</p>
+          </div>
         </>
       )}
-    </Stack>
+    </section>
   );
 }
 
@@ -132,52 +145,101 @@ export function BudgetSettings() {
     }
   }
 
-  if (loadError) return <Alert color="red">{loadError}</Alert>;
-  if (!saved) return <Text c="dimmed">Loading…</Text>;
+  if (loadError) {
+    return (
+      <SettingsLayout current="budget" title="Budget" lead={LEAD}>
+        <FormAlert>{loadError}</FormAlert>
+      </SettingsLayout>
+    );
+  }
+  if (!saved) {
+    return (
+      <SettingsLayout current="budget" title="Budget" lead={LEAD}>
+        <p className={styles.loading}>
+          <DotWave variant="loading" />
+          Loading…
+        </p>
+      </SettingsLayout>
+    );
+  }
 
   return (
-    <Stack>
-      <SettingsNav current="budget" />
-      <Title order={2}>Budget</Title>
-      {spend ? (
-        <Stack gap="sm">
-          <SpendBar label="This week" limit={spend.status.week} timezone={spend.status.timezone} />
-          <SpendBar label="This month" limit={spend.status.month} timezone={spend.status.timezone} />
-        </Stack>
-      ) : (
-        spendDown && (
-          <Text c="dimmed" role="status">
-            Couldn't reach the budget just now.
-          </Text>
-        )
+    <SettingsLayout current="budget" title="Budget" lead={LEAD}>
+      {(spend || spendDown) && (
+        <section className={styles.card}>
+          <div className={styles.cardHead}>
+            <h2 className={styles.cardTitle}>Spend</h2>
+            <p className={styles.cardDescription}>What has been spent against each limit so far.</p>
+          </div>
+          {spend ? (
+            <>
+              <SpendBar label="This week" limit={spend.status.week} timezone={spend.status.timezone} />
+              <SpendBar label="This month" limit={spend.status.month} timezone={spend.status.timezone} />
+            </>
+          ) : (
+            <div className={styles.row}>
+              <p className={`${styles.line} ${styles.muted}`} role="status">
+                Couldn't reach the budget just now.
+              </p>
+            </div>
+          )}
+        </section>
       )}
 
-      <Group align="flex-start">
-        <NumberInput label="Weekly limit (USD)" value={week} onChange={setWeek} min={0} decimalScale={2} fixedDecimalScale hideControls />
-        <NumberInput label="Monthly limit (USD)" value={month} onChange={setMonth} min={0} decimalScale={2} fixedDecimalScale hideControls />
-        <TextInput label="Alert at (%)" value={thresholds} onChange={(e) => setThresholds(e.currentTarget.value)} />
-        <Select label="Timezone" data={zones} value={timezone} onChange={(value) => value && setTimezone(value)} searchable allowDeselect={false} />
-      </Group>
-      <Text size="sm" c="dimmed">
-        {LIMITS_NOTE}
-      </Text>
-      <Group>
-        <Button loading={saving} onClick={() => void save()}>
+      <section className={styles.card}>
+        <div className={styles.cardHead}>
+          <h2 className={styles.cardTitle}>Limits</h2>
+          <p className={styles.cardDescription}>{LIMITS_NOTE}</p>
+        </div>
+        <div className={styles.row}>
+          <div className={styles.fields}>
+            <NumberInput
+              label="Weekly limit (USD)"
+              value={week}
+              onChange={setWeek}
+              min={0}
+              decimalScale={2}
+              fixedDecimalScale
+              hideControls
+              classNames={monoFieldClasses}
+            />
+            <NumberInput
+              label="Monthly limit (USD)"
+              value={month}
+              onChange={setMonth}
+              min={0}
+              decimalScale={2}
+              fixedDecimalScale
+              hideControls
+              classNames={monoFieldClasses}
+            />
+            <TextInput label="Alert at (%)" value={thresholds} onChange={(e) => setThresholds(e.currentTarget.value)} classNames={monoFieldClasses} />
+            <Select
+              label="Timezone"
+              data={zones}
+              value={timezone}
+              onChange={(value) => value && setTimezone(value)}
+              searchable
+              allowDeselect={false}
+              classNames={fieldClasses}
+            />
+          </div>
+        </div>
+      </section>
+
+      <div className={styles.saveBar}>
+        {formError && <FormAlert>{formError}</FormAlert>}
+        {done && (
+          <p className={styles.saved} role="status">
+            Saved.
+          </p>
+        )}
+        <Button variant="primary" className={styles.save} disabled={saving} aria-busy={saving} onClick={() => void save()}>
           Save
         </Button>
-        {done && (
-          <Text size="sm" role="status">
-            Saved.
-          </Text>
-        )}
-      </Group>
-      {formError && (
-        <Text c="red" size="sm" role="alert">
-          {formError}
-        </Text>
-      )}
+      </div>
 
       {spend && <WhereItWent breakdown={spend.month} />}
-    </Stack>
+    </SettingsLayout>
   );
 }

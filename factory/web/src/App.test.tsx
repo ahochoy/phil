@@ -27,6 +27,9 @@ vi.mock("./projects/ProjectsPage", () => ({
 vi.mock("./pages/ProjectBoardPage", () => ({ ProjectBoardPage: () => <Probe name="Board page" /> }));
 vi.mock("./pages/ItemView", () => ({ ItemView: () => <Probe name="Item view" /> }));
 vi.mock("./home/Home", () => ({ Home: () => <Probe name="Home page" /> }));
+vi.mock("./history/HistoryPage", () => ({
+  HistoryPage: ({ projectId }: { projectId?: string }) => <Probe name={projectId ? `History of ${projectId}` : "History page"} />,
+}));
 
 /** What a project's layout loads around the page it frames. */
 function stubProjectScreens() {
@@ -145,6 +148,22 @@ describe("App routes", () => {
     expect(nav.getByRole("link", { name: "Projects" })).toHaveAttribute("aria-current", "page");
     expect(nav.getByRole("link", { name: "Home" })).not.toHaveAttribute("aria-current");
     expect(nav.getByRole("link", { name: "History" })).not.toHaveAttribute("aria-current");
+  });
+
+  it("/history shows the factory-wide history under the main nav", async () => {
+    renderApp("/history");
+    expect(await screen.findByRole("heading", { name: "History page" })).toBeInTheDocument();
+    const nav = within(screen.getByRole("navigation", { name: "Main" }));
+    expect(nav.getByRole("link", { name: "History" })).toHaveAttribute("aria-current", "page");
+    expect(nav.getByRole("link", { name: "Projects" })).not.toHaveAttribute("aria-current");
+  });
+
+  it("a project's History tab shows its history with the project fixed", async () => {
+    stubProjectScreens();
+    renderApp("/projects/p1/history");
+    expect(await screen.findByRole("heading", { name: "History of p1" })).toBeInTheDocument();
+    const views = within(screen.getByRole("navigation", { name: "Project views" }));
+    expect(views.getByRole("link", { name: "History" })).toHaveAttribute("aria-current", "page");
   });
 
   it("the header links to settings with an icon-only gear", async () => {

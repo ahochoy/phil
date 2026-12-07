@@ -1,3 +1,78 @@
+/* The factory-wide page: a heading over the filters and the list. */
+.screen {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  max-width: 1100px;
+}
+
+.intro {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+}
+
+.heading {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 600;
+}
+
+.lead {
+  margin: 0;
+  font-size: 14px;
+  color: var(--text-3);
+}
+
+.loading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-3);
+}
+
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+}
+
+.filter {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 170px;
+}
+
+.filterLabel {
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.filterInput {
+  box-sizing: border-box;
+  height: 38px;
+  border: 1px solid var(--border-3);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  color: var(--text-1);
+}
+
+.filterInput:focus {
+  border-color: var(--text-3);
+}
+
 .list {
   display: flex;
   flex-direction: column;
@@ -11,7 +86,7 @@
 
 .row {
   display: grid;
-  grid-template-columns: 12px 80px minmax(0, 1fr) minmax(0, 1fr) auto;
+  grid-template-columns: 12px 80px minmax(0, 1fr) minmax(0, 1fr) 90px;
   gap: 14px;
   align-items: center;
   padding: 12px 16px;
@@ -19,16 +94,22 @@
   font-size: 13px;
 }
 
+.withProject {
+  grid-template-columns: 12px 80px minmax(0, 1.4fr) minmax(0, 150px) minmax(0, 1fr) 90px;
+}
+
 .row:first-child {
   border-top: none;
 }
 
-/* Narrow screens: the outcome and date go under the title. */
+/* Narrow screens: the project, outcome and date go under the title. */
 @media (max-width: 899px) {
-  .row {
+  .row,
+  .withProject {
     grid-template-columns: 12px 80px minmax(0, 1fr);
   }
 
+  .project,
   .outcome,
   .when {
     grid-column: 3;
@@ -60,6 +141,20 @@
   outline-offset: 2px;
 }
 
+.project {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  color: var(--text-3);
+}
+
+.projectName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .outcome {
   color: var(--text-3);
 }
@@ -68,6 +163,15 @@
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-4);
+}
+
+.note {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-4);
+  border-radius: var(--radius-control);
+  font-size: 13px;
+  color: var(--yellow);
 }
 
 .empty {

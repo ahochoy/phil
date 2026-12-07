@@ -1,0 +1,292 @@
+/* The card-and-row style of Settings.dc.html, shared by the Budget and Notifications pages. */
+.layout {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 32px;
+  margin-top: 12px;
+}
+
+.nav {
+  display: flex;
+  flex: 1 1 200px;
+  flex-direction: column;
+  gap: 2px;
+  max-width: 220px;
+}
+
+.navTitle {
+  padding: 0 12px 14px;
+  font-size: 28px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.navLink {
+  padding: 9px 12px;
+  border-radius: var(--radius-control);
+  font-size: 14px;
+  color: var(--text-2);
+  text-decoration: none;
+}
+
+.navLink:hover {
+  color: var(--text-1);
+}
+
+.navLink:focus-visible {
+  outline: 2px solid var(--blue-lt);
+  outline-offset: 2px;
+}
+
+.navLink[aria-current="page"] {
+  background: var(--raised);
+  color: var(--text-1);
+  font-weight: 500;
+}
+
+/* Narrow screens: the nav becomes a row above the page. */
+@media (max-width: 899px) {
+  .nav {
+    flex: 1 1 100%;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    max-width: none;
+  }
+
+  .navTitle {
+    flex: 1 1 100%;
+    padding-bottom: 8px;
+  }
+}
+
+.content {
+  display: flex;
+  flex: 999 1 640px;
+  flex-direction: column;
+  gap: 18px;
+  min-width: 0;
+  max-width: 980px;
+}
+
+.intro {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+}
+
+.title {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 600;
+}
+
+.lead {
+  margin: 0;
+  font-size: 14px;
+  color: var(--text-3);
+}
+
+.loading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-3);
+}
+
+.card {
+  overflow: hidden;
+  border: 1px solid var(--border-2);
+  border-radius: 14px;
+  background: var(--surface-1);
+}
+
+.cardHead {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 16px 18px;
+}
+
+.cardTitle {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.cardDescription {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-3);
+}
+
+.row {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 18px;
+  border-top: 1px solid var(--border-1);
+}
+
+.rowLine {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+}
+
+.grow {
+  flex: 1 1 260px;
+}
+
+.fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+@media (max-width: 599px) {
+  .fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* One line of text under a card's head: a spend line, a status, a saved note. */
+.line {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-2);
+}
+
+.lineStrong {
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.muted {
+  color: var(--text-3);
+}
+
+.spendHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bar {
+  height: 6px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--raised-2);
+}
+
+.barFill {
+  height: 100%;
+  border-radius: 3px;
+  background: var(--blue);
+}
+
+.barFillReached {
+  background: var(--red);
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.table td {
+  padding: 10px 0;
+  border-top: 1px solid var(--border-1);
+  vertical-align: top;
+}
+
+.table tr:first-child td {
+  border-top: none;
+}
+
+.table td + td {
+  padding-left: 14px;
+}
+
+/* Narrow screens: each table row becomes a short stack. */
+@media (max-width: 599px) {
+  .table,
+  .table tbody,
+  .table tr,
+  .table td {
+    display: block;
+  }
+
+  .table tr {
+    padding: 10px 0;
+    border-top: 1px solid var(--border-1);
+  }
+
+  .table tr:first-child {
+    border-top: none;
+  }
+
+  .table td,
+  .table td + td {
+    padding: 2px 0;
+    border-top: none;
+  }
+}
+
+.cellMono {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  white-space: nowrap;
+  color: var(--text-3);
+}
+
+.cellMuted {
+  color: var(--text-3);
+}
+
+.cellNote {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--red-lt);
+}
+
+.saveBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  padding: 14px 18px;
+  border: 1px solid var(--border-2);
+  border-radius: 14px;
+  background: var(--surface-modal);
+}
+
+.saveBar > p {
+  flex: 1 1 260px;
+}
+
+.saved {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-2);
+}
+
+.save {
+  padding: 11px 18px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.checkLabel {
+  font-size: 14px;
+  color: var(--text-1);
+}

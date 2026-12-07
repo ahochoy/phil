@@ -23,7 +23,6 @@ function ProjectHistory() {
   return <HistoryPage projectId={id} />;
 }
 
-// Where a screen isn't rebuilt yet, its route renders the page that covers it today.
 export function App() {
   return (
     <AppShell>
@@ -40,7 +39,7 @@ export function App() {
           <Route path="items/:itemId" element={<ItemView />} />
         </Route>
         <Route path="/projects/:id/edit" element={<EditRedirect />} />
-        <Route path="/history" element={<ProjectsPage />} />
+        <Route path="/history" element={<HistoryPage />} />
         <Route path="/settings/budget" element={<BudgetSettings />} />
         <Route path="/settings/notifications" element={<NotificationSettings />} />
         <Route path="/items/:id" element={<ItemRedirect />} />
