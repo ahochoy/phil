@@ -175,6 +175,8 @@ function FactoryHistory() {
   const [projectsError, setProjectsError] = useState<string | null>(null);
   const [items, setItems] = useState<Record<string, QueueItem[]>>({});
   const [failed, setFailed] = useState<Record<string, true>>({});
+  // Loading shows only until the first round has finished; later, a project whose items haven't arrived yet adds nothing.
+  const [firstRoundDone, setFirstRoundDone] = useState(false);
   const live = useRef(true);
 
   useEffect(() => {
@@ -184,33 +186,44 @@ function FactoryHistory() {
     };
   }, []);
 
+  // A round (projects, then each project's items) that is still running makes the next tick skip, so a slow
+  // round can't apply its older answers after a newer one's.
+  const running = useRef(false);
+
   const load = useCallback(async () => {
-    let list: Project[];
+    if (running.current) return;
+    running.current = true;
     try {
-      list = await api.listProjects();
-    } catch (err) {
-      if (live.current) setProjectsError(err instanceof Error ? err.message : "could not load the projects");
-      return;
+      let list: Project[];
+      try {
+        list = await api.listProjects();
+      } catch (err) {
+        if (live.current) setProjectsError(err instanceof Error ? err.message : "could not load the projects");
+        return;
+      }
+      if (!live.current) return;
+      setProjectsError(null);
+      setProjects(list);
+      await Promise.all(
+        list.map(async (project) => {
+          try {
+            const loaded = await api.listItems(project.id);
+            if (!live.current) return;
+            setItems((held) => ({ ...held, [project.id]: loaded }));
+            setFailed((held) => {
+              const rest = { ...held };
+              delete rest[project.id];
+              return rest;
+            });
+          } catch {
+            if (live.current) setFailed((held) => ({ ...held, [project.id]: true }));
+          }
+        }),
+      );
+      if (live.current) setFirstRoundDone(true);
+    } finally {
+      running.current = false;
     }
-    if (!live.current) return;
-    setProjectsError(null);
-    setProjects(list);
-    await Promise.all(
-      list.map(async (project) => {
-        try {
-          const loaded = await api.listItems(project.id);
-          if (!live.current) return;
-          setItems((held) => ({ ...held, [project.id]: loaded }));
-          setFailed((held) => {
-            const rest = { ...held };
-            delete rest[project.id];
-            return rest;
-          });
-        } catch {
-          if (live.current) setFailed((held) => ({ ...held, [project.id]: true }));
-        }
-      }),
-    );
   }, []);
 
   useEffect(() => {
@@ -230,7 +243,7 @@ function FactoryHistory() {
         <p role="alert" className={styles.note}>
           {projectsError}
         </p>
-      ) : projects === null || projects.some((project) => !(project.id in items) && !(project.id in failed)) ? (
+      ) : projects === null || !firstRoundDone ? (
         <p className={styles.loading}>
           <DotWave variant="loading" />
           Loading history

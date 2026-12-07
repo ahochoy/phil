@@ -1,8 +1,8 @@
 import { MantineProvider } from "@mantine/core";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { QueueItem } from "../api";
 import { ProjectLayout } from "../pages/ProjectLayout";
 import { item, project, runSummary, stubFetch } from "../test/utils";
@@ -193,6 +193,71 @@ describe("HistoryPage", () => {
     renderGlobal();
     expect(await screen.findByRole("link", { name: "Old merge" })).toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveTextContent("Couldn't load the items of Acme app.");
+  });
+
+  describe("polling", () => {
+    afterEach(() => vi.useRealTimers());
+
+    const calls = (fetchMock: ReturnType<typeof stubFetch>, path: string) => fetchMock.mock.calls.filter(([url]) => String(url) === path).length;
+
+    it("every 10 seconds runs one more round, once per project", async () => {
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+      const fetchMock = stubTwoProjects(Date.now());
+      renderGlobal();
+      await screen.findByRole("list", { name: "Ended items" });
+      expect([calls(fetchMock, "/api/projects"), calls(fetchMock, "/api/projects/p1/items"), calls(fetchMock, "/api/projects/p2/items")]).toEqual([1, 1, 1]);
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      expect([calls(fetchMock, "/api/projects"), calls(fetchMock, "/api/projects/p1/items"), calls(fetchMock, "/api/projects/p2/items")]).toEqual([2, 2, 2]);
+    });
+
+    it("a slow round makes the next tick skip instead of overlapping it", async () => {
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+      let release: () => void = () => {};
+      const slow = new Promise<void>((resolve) => (release = resolve));
+      let projectCalls = 0;
+      const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL) => {
+          if (String(input) === "/api/projects") {
+            projectCalls += 1;
+            return json({ projects: [project] });
+          }
+          await slow;
+          return json({ items: [queued({ id: "i1", title: "Merged", state: "merged", mergedAt: Date.now() })] });
+        }),
+      );
+      renderGlobal();
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      expect(projectCalls).toBe(1);
+      release();
+      expect(await screen.findByRole("link", { name: "Merged" })).toBeInTheDocument();
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      expect(projectCalls).toBe(2);
+    });
+
+    it("a project that appears between polls doesn't bring the loading text back", async () => {
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+      const newProject = { ...project, id: "p3", name: "Newcomer" };
+      let listed = [project];
+      const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url === "/api/projects") return json({ projects: listed });
+          if (url === "/api/projects/p3/items") return new Promise<Response>(() => {});
+          return json({ items: [queued({ id: "i1", title: "Merged", state: "merged", mergedAt: Date.now() })] });
+        }),
+      );
+      renderGlobal();
+      await screen.findByRole("link", { name: "Merged" });
+      listed = [project, newProject];
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      expect(screen.getByRole("link", { name: "Merged" })).toBeInTheDocument();
+      expect(screen.queryByText("Loading history")).not.toBeInTheDocument();
+      expect(screen.getByRole("option", { name: "Newcomer" })).toBeInTheDocument();
+    });
   });
 
   it("says when the projects can't be loaded", async () => {
