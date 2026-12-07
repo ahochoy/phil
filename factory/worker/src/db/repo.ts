@@ -795,12 +795,15 @@ export async function listModelCalls(db: SqlDb, itemId: string): Promise<ModelCa
 export type RunStatus = "queued" | "running" | "needs_you" | "held" | "stopped" | "failed" | "pr_open";
 export type RunStage = "setup" | "plan" | "build" | "review" | "pr";
 export type PrState = "open" | "merged" | "closed" | "legacy";
+// A build makes the PR; a revision changes the PR a build opened.
+export type RunKind = "build" | "revision";
 
 // One build attempt of an item. `held` means the project is paused.
 export type Run = {
   id: string;
   itemId: string;
   projectId: string;
+  kind: RunKind;
   attempt: number;
   status: RunStatus;
   stage: RunStage;
@@ -833,6 +836,7 @@ type RunRow = {
   id: string;
   item_id: string;
   project_id: string;
+  kind: RunKind;
   attempt: number;
   status: RunStatus;
   stage: RunStage;
@@ -862,6 +866,7 @@ function runFromRow(row: RunRow): Run {
     id: row.id,
     itemId: row.item_id,
     projectId: row.project_id,
+    kind: row.kind,
     attempt: row.attempt,
     status: row.status,
     stage: row.stage,
@@ -887,16 +892,25 @@ function runFromRow(row: RunRow): Run {
   };
 }
 
-// A new run is "queued" with no start time; the run agent sets "running" when it starts.
+// A new run is "queued" with no start time; the run agent sets "running" when it starts. A revision
+// run starts with the number and link of the PR it changes; a build gets its PR later.
 export async function createRun(
   db: SqlDb,
   item: Pick<Item, "id" | "projectId">,
-  input: { attempt: number; budgetUsd: number; branch: string | null },
+  input: {
+    attempt: number;
+    budgetUsd: number;
+    branch: string | null;
+    kind?: RunKind;
+    prNumber?: number | null;
+    prUrl?: string | null;
+  },
 ): Promise<Run> {
   const id = crypto.randomUUID();
   await db.run(
-    "INSERT INTO runs (id, item_id, project_id, attempt, status, stage, branch, budget_usd) VALUES (?, ?, ?, ?, 'queued', 'setup', ?, ?)",
-    [id, item.id, item.projectId, input.attempt, input.branch, input.budgetUsd],
+    `INSERT INTO runs (id, item_id, project_id, kind, attempt, status, stage, branch, pr_number, pr_url, budget_usd)
+     VALUES (?, ?, ?, ?, ?, 'queued', 'setup', ?, ?, ?, ?)`,
+    [id, item.id, item.projectId, input.kind ?? "build", input.attempt, input.branch, input.prNumber ?? null, input.prUrl ?? null, input.budgetUsd],
   );
   return (await getRun(db, id)) as Run;
 }
@@ -1104,4 +1118,123 @@ export async function setChat(db: SqlDb, id: string, patch: Partial<Pick<Chat, "
   if (!current) throw new Error(`chat ${id} not found`);
   const next = { ...current, ...patch };
   await db.run("UPDATE chats SET title = ?, item_id = ?, state = ? WHERE id = ?", [next.title, next.itemId, next.state, id]);
+}
+
+// ---------- Chat attachments ----------
+
+export type AttachmentKind = "text" | "image";
+
+// A file a user attached in the chat; the bytes are in R2 under `r2Key`. A file is uploaded first
+// (`chatId` and `sentAt` null), then claimed by the chat whose message sends it.
+export type Attachment = {
+  id: string;
+  projectId: string;
+  chatId: string | null;
+  name: string;
+  kind: AttachmentKind;
+  mime: string;
+  size: number;
+  // The number of lines in a text file; null for an image.
+  lines: number | null;
+  r2Key: string;
+  createdAt: number;
+  sentAt: number | null;
+};
+
+// What a message and the chat show of an attachment.
+export type AttachmentRef = Pick<Attachment, "id" | "name" | "kind" | "mime" | "size" | "lines">;
+
+type AttachmentRow = {
+  id: string;
+  project_id: string;
+  chat_id: string | null;
+  name: string;
+  kind: AttachmentKind;
+  mime: string;
+  size: number;
+  lines: number | null;
+  r2_key: string;
+  created_at: number;
+  sent_at: number | null;
+};
+
+function attachmentFromRow(row: AttachmentRow): Attachment {
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    chatId: row.chat_id,
+    name: row.name,
+    kind: row.kind,
+    mime: row.mime,
+    size: row.size,
+    lines: row.lines,
+    r2Key: row.r2_key,
+    createdAt: row.created_at,
+    sentAt: row.sent_at,
+  };
+}
+
+// Records an uploaded file, not yet sent.
+export async function insertAttachment(db: SqlDb, a: Omit<Attachment, "chatId" | "sentAt">): Promise<void> {
+  await db.run(
+    `INSERT INTO chat_attachments (id, project_id, chat_id, name, kind, mime, size, lines, r2_key, created_at, sent_at)
+     VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+    [a.id, a.projectId, a.name, a.kind, a.mime, a.size, a.lines, a.r2Key, a.createdAt],
+  );
+}
+
+export async function getAttachment(db: SqlDb, id: string): Promise<Attachment | null> {
+  const row = await db.first<AttachmentRow>("SELECT * FROM chat_attachments WHERE id = ?", [id]);
+  return row ? attachmentFromRow(row) : null;
+}
+
+/**
+ * Claims the files for a chat: each must belong to the project and be unsent or already sent to this chat.
+ * A claimed file gets the chat and the time (a repeat claim keeps the first time). `ok` has the claimed
+ * files in the order given; `refused` has the ids that are unknown, another project's, or another chat's.
+ */
+export async function claimAttachments(
+  db: SqlDb,
+  projectId: string,
+  chatId: string,
+  ids: string[],
+  now: number,
+): Promise<{ ok: AttachmentRef[]; refused: string[] }> {
+  const unique = [...new Set(ids)];
+  if (unique.length === 0) return { ok: [], refused: [] };
+  // Each UPDATE is atomic, so two chats never both claim a file. The batch can't return rows, so the
+  // claimed files are read back after it.
+  await db.batch(
+    unique.map((id) => ({
+      sql: `UPDATE chat_attachments SET chat_id = ?, sent_at = COALESCE(sent_at, ?)
+            WHERE id = ? AND project_id = ? AND (chat_id IS NULL OR chat_id = ?)`,
+      params: [chatId, now, id, projectId, chatId],
+    })),
+  );
+  const rows = await db.all<AttachmentRow>(
+    `SELECT * FROM chat_attachments WHERE project_id = ? AND chat_id = ? AND id IN (${unique.map(() => "?").join(", ")})`,
+    [projectId, chatId, ...unique],
+  );
+  const claimed = new Map(rows.map((row) => [row.id, row]));
+  const ok: AttachmentRef[] = [];
+  const refused: string[] = [];
+  for (const id of unique) {
+    const row = claimed.get(id);
+    if (!row) refused.push(id);
+    else ok.push({ id: row.id, name: row.name, kind: row.kind, mime: row.mime, size: row.size, lines: row.lines });
+  }
+  return { ok, refused };
+}
+
+// Uploads nobody sent, created before `before` (a milliseconds timestamp), oldest first.
+export async function staleUnsentAttachments(db: SqlDb, before: number): Promise<Attachment[]> {
+  const rows = await db.all<AttachmentRow>(
+    "SELECT * FROM chat_attachments WHERE sent_at IS NULL AND created_at < ? ORDER BY created_at, rowid",
+    [before],
+  );
+  return rows.map(attachmentFromRow);
+}
+
+export async function deleteAttachment(db: SqlDb, id: string): Promise<void> {
+  await db.run("DELETE FROM chat_attachments WHERE id = ?", [id]);
 }

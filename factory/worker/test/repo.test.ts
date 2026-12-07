@@ -9,14 +9,18 @@ import {
   appendRunEvent,
   attentionFrom,
   buildBudget,
+  claimAttachments,
   createChat,
   createProject,
   createRun,
+  deleteAttachment,
   findProjectBySource,
+  getAttachment,
   getChat,
   getItem,
   getProject,
   getRun,
+  insertAttachment,
   latestRun,
   listEvents,
   listModelCalls,
@@ -29,6 +33,7 @@ import {
   registryHosts,
   setChat,
   setItem,
+  staleUnsentAttachments,
   updateProject,
   updateRun,
   upsertItem,
@@ -322,4 +327,73 @@ test("chats can be created, read and updated", async () => {
   expect(chat.itemId).toBeNull();
   await setChat(db, chat.id, { title: "Hello", state: "filed" });
   expect(await getChat(db, chat.id)).toMatchObject({ title: "Hello", state: "filed" });
+});
+
+const attachmentInput = (id: string, projectId: string, createdAt = 1000) => ({
+  id,
+  projectId,
+  name: `${id}.txt`,
+  kind: "text" as const,
+  mime: "text/plain",
+  size: 12,
+  lines: 3,
+  r2Key: `${projectId}/${id}`,
+  createdAt,
+});
+
+test("claimAttachments claims unsent files of the project and refuses the rest", async () => {
+  const project = await createProject(db, projectInput({ sourceRef: "acme/att", repo: "acme/att" }));
+  const other = await createProject(db, projectInput({ sourceRef: "acme/att-other", repo: "acme/att-other" }));
+  const chat = await createChat(db, project.id);
+  const otherChat = await createChat(db, project.id);
+  await insertAttachment(db, attachmentInput("att-new", project.id));
+  await insertAttachment(db, attachmentInput("att-foreign", other.id));
+  await insertAttachment(db, attachmentInput("att-taken", project.id));
+  await insertAttachment(db, attachmentInput("att-mine", project.id));
+  expect(await getAttachment(db, "att-new")).toEqual({ ...attachmentInput("att-new", project.id), chatId: null, sentAt: null });
+  expect(await getAttachment(db, "nope")).toBeNull();
+
+  // One earlier chat took att-taken, and this chat already took att-mine.
+  expect((await claimAttachments(db, project.id, otherChat.id, ["att-taken"], 2000)).ok.map((a) => a.id)).toEqual(["att-taken"]);
+  expect((await claimAttachments(db, project.id, chat.id, ["att-mine"], 2500)).ok.map((a) => a.id)).toEqual(["att-mine"]);
+
+  const result = await claimAttachments(db, project.id, chat.id, ["att-new", "att-foreign", "att-taken", "att-mine", "missing"], 3000);
+  expect(result.ok).toEqual([
+    { id: "att-new", name: "att-new.txt", kind: "text", mime: "text/plain", size: 12, lines: 3 },
+    { id: "att-mine", name: "att-mine.txt", kind: "text", mime: "text/plain", size: 12, lines: 3 },
+  ]);
+  expect(result.refused).toEqual(["att-foreign", "att-taken", "missing"]);
+
+  // The claim stamps the chat and the time; a repeat claim keeps the first time.
+  expect(await getAttachment(db, "att-new")).toMatchObject({ chatId: chat.id, sentAt: 3000 });
+  expect(await getAttachment(db, "att-mine")).toMatchObject({ chatId: chat.id, sentAt: 2500 });
+  expect(await getAttachment(db, "att-foreign")).toMatchObject({ chatId: null, sentAt: null });
+  expect(await getAttachment(db, "att-taken")).toMatchObject({ chatId: otherChat.id, sentAt: 2000 });
+  expect((await claimAttachments(db, project.id, chat.id, [], 4000))).toEqual({ ok: [], refused: [] });
+});
+
+test("staleUnsentAttachments returns only unsent files created before the cutoff", async () => {
+  const project = await createProject(db, projectInput({ sourceRef: "acme/stale", repo: "acme/stale" }));
+  const chat = await createChat(db, project.id);
+  await insertAttachment(db, attachmentInput("stale-old", project.id, 100));
+  await insertAttachment(db, attachmentInput("stale-new", project.id, 900));
+  await insertAttachment(db, attachmentInput("stale-sent", project.id, 100));
+  await claimAttachments(db, project.id, chat.id, ["stale-sent"], 150);
+
+  expect((await staleUnsentAttachments(db, 500)).map((a) => a.id)).toEqual(["stale-old"]);
+  await deleteAttachment(db, "stale-old");
+  expect(await getAttachment(db, "stale-old")).toBeNull();
+  expect(await staleUnsentAttachments(db, 500)).toEqual([]);
+});
+
+test("createRun makes a build run unless told it is a revision of a PR", async () => {
+  const project = await createProject(db, projectInput({ sourceRef: "acme/rev", repo: "acme/rev" }));
+  const { item } = await upsertItem(db, project.id, ticket("30"));
+  const build = await createRun(db, item, { attempt: 1, budgetUsd: 5, branch: "phil/#30" });
+  expect(build).toMatchObject({ kind: "build", prNumber: null, prUrl: null });
+  const revision = await createRun(db, item, {
+    attempt: 2, budgetUsd: 5, branch: "phil/#30", kind: "revision", prNumber: 12, prUrl: "https://github.com/acme/rev/pull/12",
+  });
+  expect(revision).toMatchObject({ kind: "revision", prNumber: 12, prUrl: "https://github.com/acme/rev/pull/12" });
+  expect((await listRuns(db, item.id)).map((r) => r.kind)).toEqual(["build", "revision"]);
 });

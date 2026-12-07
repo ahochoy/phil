@@ -233,3 +233,71 @@ test("0010 adds the project UI fields and backfills merged_at", async () => {
   expect(await db.first("SELECT merged_at FROM items WHERE id = 'item-m10a'", [])).toEqual({ merged_at: 1234 });
   expect(await db.first("SELECT merged_at FROM items WHERE id = 'item-m10b'", [])).toEqual({ merged_at: null });
 });
+
+test("0011 adds chat_attachments and runs.kind, and lets chat_changes take the PR kinds", async () => {
+  // Back to before 0011: the table gone, runs.kind dropped (the 0009 test above may have rebuilt runs without it),
+  // chat_changes as 0004 left it with a row. Then 0011 again.
+  await env.DB.prepare("DROP TABLE IF EXISTS chat_attachments").run();
+  const kind = await db.first("SELECT name FROM pragma_table_info('runs') WHERE name = 'kind'", []);
+  if (kind) await env.DB.prepare("ALTER TABLE runs DROP COLUMN kind").run();
+  await db.run(
+    `INSERT INTO projects (id, name, source_kind, source_ref, repo, status, created_at, updated_at)
+     VALUES ('proj-m11', 'p', 'github', 'acme/m11', 'acme/m11', 'active', 1, 1)`,
+    [],
+  );
+  await db.run(
+    `INSERT INTO runs (id, item_id, project_id, attempt, status, stage, branch, budget_usd)
+     VALUES ('run-m11', 'item-m11', 'proj-m11', 1, 'failed', 'build', 'phil/m11', 4)`,
+    [],
+  );
+  await db.run(
+    `INSERT INTO chat_changes (id, chat_id, seq, kind, external_id, external_key, url, title, field, from_value, to_value,
+                               changes_json, status, error, created_at, claimed_at, applied_at)
+     VALUES ('row-m11', 'chat-m11', 1, 'update', 'issue-1', 'HHA-1', 'https://example.test/1', 'A ticket', 'priority', 'Low', 'High',
+             '{"priority":2}', 'applying', NULL, 100, 150, NULL)`,
+    [],
+  );
+  await run(migration("0011"));
+
+  // The table has the columns the spec lists.
+  const columns = await db.all<{ name: string }>("SELECT name FROM pragma_table_info('chat_attachments') ORDER BY cid", []);
+  expect(columns.map((c) => c.name)).toEqual([
+    "id", "project_id", "chat_id", "name", "kind", "mime", "size", "lines", "r2_key", "created_at", "sent_at",
+  ]);
+  await db.run(
+    `INSERT INTO chat_attachments (id, project_id, chat_id, name, kind, mime, size, lines, r2_key, created_at, sent_at)
+     VALUES ('att-m11', 'proj-m11', NULL, 'notes.txt', 'text', 'text/plain', 10, 2, 'proj-m11/att-m11', 5, NULL)`,
+    [],
+  );
+  await expect(
+    db.run(
+      `INSERT INTO chat_attachments (id, project_id, name, kind, mime, size, r2_key, created_at)
+       VALUES ('att-bad', 'proj-m11', 'a.bin', 'binary', 'application/octet-stream', 1, 'k', 1)`,
+      [],
+    ),
+  ).rejects.toThrow();
+  const indexes = await db.all<{ name: string }>(
+    "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('chat_attachments_by_chat', 'chat_attachments_by_unsent', 'chat_changes_chat') ORDER BY name",
+    [],
+  );
+  expect(indexes.map((i) => i.name)).toEqual(["chat_attachments_by_chat", "chat_attachments_by_unsent", "chat_changes_chat"]);
+
+  // Existing runs are builds; the kind is checked.
+  expect(await db.first("SELECT kind FROM runs WHERE id = 'run-m11'", [])).toEqual({ kind: "build" });
+  await db.run("UPDATE runs SET kind = 'revision' WHERE id = 'run-m11'", []);
+  await expect(db.run("UPDATE runs SET kind = 'other' WHERE id = 'run-m11'", [])).rejects.toThrow();
+
+  // chat_changes keeps its rows and takes the two new kinds, and still refuses others.
+  expect(await db.first<Record<string, unknown>>("SELECT * FROM chat_changes WHERE id = 'row-m11'", [])).toMatchObject({
+    chat_id: "chat-m11", seq: 1, kind: "update", external_key: "HHA-1", url: "https://example.test/1", status: "applying", claimed_at: 150,
+    changes_json: '{"priority":2}',
+  });
+  for (const [i, kind] of ["rerun_checks", "revise_pr", "pick_up"].entries()) {
+    await db.run(
+      `INSERT INTO chat_changes (id, chat_id, seq, kind, external_id, external_key, title, field, to_value, changes_json, status, created_at)
+       VALUES (?, 'chat-m11', ?, ?, 'issue-1', 'HHA-1', 'A ticket', 'CI', 'rerun failed', '{}', 'pending', 100)`,
+      [`row-m11-${i}`, i + 2, kind],
+    );
+  }
+  await expect(db.run("UPDATE chat_changes SET kind = 'other' WHERE id = 'row-m11'", [])).rejects.toThrow();
+});
