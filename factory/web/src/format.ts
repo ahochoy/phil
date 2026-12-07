@@ -33,6 +33,21 @@ export function formatDuration(ms: number): string {
 }
 export const formatClock = (ms: number) => new Date(ms).toLocaleTimeString();
 
+const pad = (n: number) => String(n).padStart(2, "0");
+/** A running timer: "14:32", or "1:05:09" past an hour. */
+export function formatTimer(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = seconds % 60;
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+/** "9:05": a feed line's time, in the browser's time. */
+export function formatFeedTime(at: number): string {
+  const d = new Date(at);
+  return `${d.getHours()}:${pad(d.getMinutes())}`;
+}
+
 /** A run still going (or waiting for its turn or for the user): the pages keep polling it. */
 export const isActiveRun = (status: RunStatus) => status === "queued" || status === "running" || status === "needs_you";
 /** A run that hasn't ended: an active one, or one held while its project is paused. It can be stopped (and, once started, nudged). Matches LIVE_STATUSES in the worker's run/contract.ts. */

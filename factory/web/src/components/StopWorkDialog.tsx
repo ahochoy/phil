@@ -1,6 +1,8 @@
-import { Alert, Button, Checkbox, Group, Modal, Select, Stack, Text, Textarea } from "@mantine/core";
+import { Checkbox, Modal, Select, Textarea } from "@mantine/core";
 import { useEffect, useState } from "react";
 import { api, ApiError, type TicketStatus } from "../api";
+import { Button } from "../ui/Button";
+import styles from "./StopWorkDialog.module.css";
 
 type Props = {
   itemId: string;
@@ -67,8 +69,8 @@ export function StopWorkDialog({ itemId, itemKey, opened, onClose, onStopped }: 
   }
 
   return (
-    <Modal opened={opened} onClose={onClose} title={`Stop work on ${itemKey}`}>
-      <Stack>
+    <Modal opened={opened} onClose={onClose} title={`Stop work on ${itemKey}`} classNames={{ content: styles.content, header: styles.header, title: styles.title }}>
+      <div className={styles.body}>
         <Textarea label="Reason" description="Phil posts this on the ticket." required rows={3} resize="vertical" value={reason} onChange={(e) => setReason(e.currentTarget.value)} />
         <Select
           label="Ticket status"
@@ -80,21 +82,28 @@ export function StopWorkDialog({ itemId, itemKey, opened, onClose, onStopped }: 
           clearable
         />
         {statusError && (
-          <Text c="red" size="sm" role="alert">
+          <p role="alert" className={styles.note}>
             {statusError}
-          </Text>
+          </p>
         )}
         <Checkbox label="Keep it in Phil's queue" checked={keepInQueue} onChange={(e) => setKeepInQueue(e.currentTarget.checked)} />
-        {error && <Alert color="red" role="alert">{error}</Alert>}
-        <Group justify="flex-end">
-          <Button variant="default" onClick={onClose}>
+        {error && (
+          <p role="alert" className={styles.error}>
+            <span aria-hidden="true" className={styles.mark}>
+              ▲
+            </span>
+            {error}
+          </p>
+        )}
+        <div className={styles.buttons}>
+          <Button variant="outline" onClick={onClose}>
             Cancel
           </Button>
-          <Button color="red" loading={busy} disabled={loading || reason.trim() === ""} onClick={() => void stop()}>
+          <Button variant="danger" disabled={busy || loading || reason.trim() === ""} aria-busy={busy} onClick={() => void stop()}>
             Stop work
           </Button>
-        </Group>
-      </Stack>
+        </div>
+      </div>
     </Modal>
   );
 }

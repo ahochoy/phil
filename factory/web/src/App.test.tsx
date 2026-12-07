@@ -19,7 +19,6 @@ function Probe({ name }: { name: string }) {
     </div>
   );
 }
-vi.mock("./pages/ItemDetail", () => ({ ItemDetail: () => <Probe name="Item page" /> }));
 vi.mock("./pages/ProjectForm", () => ({ ProjectForm: () => <Probe name="Project form" /> }));
 vi.mock("./pages/Projects", () => ({ Projects: () => <Probe name="Projects page" /> }));
 vi.mock("./pages/ProjectBoardPage", () => ({ ProjectBoardPage: () => <Probe name="Board page" /> }));
@@ -36,11 +35,17 @@ function renderApp(url: string) {
 
 describe("App routes", () => {
   it("an old item link redirects to the item on its project's board", async () => {
-    stubFetch({ "GET /api/items/i1": { body: { item: item({ id: "i1", projectId: "p1" }) } } });
+    stubFetch({
+      "GET /api/items/i1": { body: { item: item({ id: "i1", projectId: "p1" }) } },
+      "GET /api/projects": { body: { projects: [project] } },
+      "GET /api/projects/p1/items": { body: { items: [] } },
+      "GET /api/spend": { body: spendResponse() },
+    });
     renderApp("/items/i1");
-    expect(await screen.findByRole("heading", { name: "Item page" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Board page" })).toBeInTheDocument();
     expect(screen.getByTestId("path")).toHaveTextContent("/projects/p1/items/i1");
-    expect(screen.getByTestId("params")).toHaveTextContent('"id":"i1"');
+    expect(screen.getByTestId("params")).toHaveTextContent('"id":"p1"');
+    expect(screen.getByTestId("params")).toHaveTextContent('"itemId":"i1"');
   });
 
   it("an old item link to a missing item says so", async () => {

@@ -1,0 +1,49 @@
+.content {
+  border: 1px solid var(--border-3);
+  border-radius: var(--radius-panel);
+  background: var(--surface-modal);
+}
+
+.header {
+  background: var(--surface-modal);
+}
+
+.title {
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--red-lt);
+}
+
+.error {
+  display: flex;
+  gap: 8px;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid #3a2420;
+  border-radius: var(--radius-control);
+  background: var(--red-bg);
+  font-size: 13px;
+  color: var(--text-1);
+}
+
+.mark {
+  flex: none;
+  color: var(--red);
+}
+
+.buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}

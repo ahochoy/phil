@@ -1,7 +1,6 @@
 import { Navigate, Route, Routes, useParams } from "react-router";
 import { HistoryPage } from "./history/HistoryPage";
 import { BudgetSettings } from "./pages/BudgetSettings";
-import { ItemDetail } from "./pages/ItemDetail";
 import { ItemRedirect } from "./pages/ItemRedirect";
 import { NotFound } from "./pages/NotFound";
 import { NotificationSettings } from "./pages/NotificationSettings";
@@ -34,8 +33,9 @@ export function App() {
           <Route path="history" element={<ProjectHistory />} />
           {/* Docs and links isn't rebuilt yet; as before, it shows the project's items. */}
           <Route path="links" element={<ProjectBoardPage />} />
+          {/* The board with the item's agent sidebar open beside it. */}
+          <Route path="items/:itemId" element={<ProjectBoardPage />} />
         </Route>
-        <Route path="/projects/:projectId/items/:id" element={<ItemDetail />} />
         <Route path="/projects/:id/settings" element={<ProjectForm />} />
         <Route path="/projects/:id/edit" element={<EditRedirect />} />
         <Route path="/history" element={<Projects />} />

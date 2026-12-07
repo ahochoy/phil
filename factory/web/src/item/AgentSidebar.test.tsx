@@ -2,7 +2,7 @@ import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { call, item, renderRoute, run, runEvent, stubFetch, type Stub } from "../test/utils";
-import { ItemDetail } from "./ItemDetail";
+import { AgentSidebar } from "./AgentSidebar";
 
 const START = Date.parse("2026-12-02T10:00:00Z");
 // 14 min after the run started, 20 s after its last activity.
@@ -32,7 +32,18 @@ function sequence(...stubs: Stub[]) {
   return () => stubs[Math.min(i++, stubs.length - 1)];
 }
 
-describe("ItemDetail", () => {
+function renderSidebar(onClose = vi.fn(), repo?: string) {
+  return renderRoute(<AgentSidebar itemId="i1" onClose={onClose} repo={repo} />, "/", "/");
+}
+
+const feedList = () => screen.getByRole("list", { name: "Activity feed" });
+const planSteps = async () => within(await screen.findByRole("list", { name: "Plan" })).getAllByRole("listitem");
+const openDetails = async (user = userEvent.setup()) => {
+  const toggle = await screen.findByRole("button", { name: "Details" });
+  if (toggle.getAttribute("aria-expanded") !== "true") await user.click(toggle);
+};
+
+describe("AgentSidebar", () => {
   it("lists events and per-step cost", async () => {
     stubFetch({
       "GET /api/items/i1": {
@@ -51,11 +62,13 @@ describe("ItemDetail", () => {
         },
       },
     });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
 
-    expect(await screen.findByText("Add dark mode")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Add dark mode" })).toBeInTheDocument();
+    await openDetails();
     expect(screen.getByText("Which provider?")).toBeInTheDocument();
     expect(screen.getByText("touches auth")).toBeInTheDocument();
+    expect(screen.getByText(/high risk/)).toBeInTheDocument();
 
     const events = screen.getByRole("list", { name: "Events" });
     const entries = within(events).getAllByRole("listitem");
@@ -70,8 +83,8 @@ describe("ItemDetail", () => {
     const triage = screen.getByRole("cell", { name: "triage" }).closest("tr")!;
     expect(within(triage).getByText("$0.0100")).toBeInTheDocument();
     // Nothing to flag on this item, and no run to follow.
-    expect(screen.queryByText("needs attention")).not.toBeInTheDocument();
-    expect(screen.queryByRole("list", { name: "Feed" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByRole("list", { name: "Activity feed" })).not.toBeInTheDocument();
   });
 
   it.each([
@@ -81,12 +94,12 @@ describe("ItemDetail", () => {
     stubFetch({
       "GET /api/items/i1": { body: detail({ item: item({ state: "checking", needsAttention }), run: null }) },
     });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
-    expect(await screen.findByText("needs attention")).toBeInTheDocument();
-    expect(screen.getByRole("alert")).toHaveTextContent(why);
+    renderSidebar();
+    expect(await screen.findByRole("alert")).toHaveTextContent(why);
+    expect(screen.getByText("Needs you")).toBeInTheDocument();
   });
 
-  it("running item shows stages, status line and feed; polls and appends new lines", async () => {
+  it("running item shows the plan, status line and feed; polls and appends new lines", async () => {
     useClock();
     const fetchMock = stubFetch({
       "GET /api/items/i1": { body: detail({ feed: [runEvent(1, "branch phil/eng-1 created"), runEvent(2, "edited a.ts (+3 -1)")] }) },
@@ -95,35 +108,33 @@ describe("ItemDetail", () => {
         body: detail({ run: run({ lastActivityAt: NOW + 1_000 }), feed: [runEvent(2, "edited a.ts (+3 -1)"), runEvent(3, "ran tests: 41 passed")] }),
       },
     });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
 
-    const stages = await screen.findByRole("list", { name: "Stages" });
-    const pills = within(stages).getAllByRole("listitem");
-    expect(pills.map((p) => p.textContent)).toEqual(["✓ Triage", "✓ Ready", "✓ Plan", "Build", "Review", "PR"]);
-    expect(pills[3]).toHaveAttribute("aria-current", "step");
+    const steps = await planSteps();
+    expect(steps.map((s) => s.textContent)).toEqual(["Setupdone", "Plandone", "Build", "Review", "PR"]);
+    expect(steps[2]).toHaveAttribute("aria-current", "step");
     expect(screen.getByText("Running 14 min · last activity 20 s ago")).toBeInTheDocument();
 
-    const feed = screen.getByRole("list", { name: "Feed" });
-    expect(within(feed).getAllByRole("listitem")).toHaveLength(2);
+    expect(within(feedList()).getAllByRole("listitem")).toHaveLength(2);
 
     await act(() => vi.advanceTimersByTimeAsync(2_000));
 
     expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual(["/api/items/i1", "/api/items/i1?after=2"]);
-    const lines = within(screen.getByRole("list", { name: "Feed" })).getAllByRole("listitem");
+    const lines = within(feedList()).getAllByRole("listitem");
     expect(lines.map((l) => l.textContent)).toEqual([
       expect.stringContaining("branch phil/eng-1 created"),
       expect.stringContaining("edited a.ts (+3 -1)"),
       expect.stringContaining("ran tests: 41 passed"),
     ]);
-    // Durations move with each poll, not only when the page loads.
+    // Durations move with each poll, not only when the sidebar loads.
     expect(screen.getByText("Running 14 min · last activity 1 s ago")).toBeInTheDocument();
   });
 
   it("pauses polling while the tab is hidden", async () => {
     useClock();
     const fetchMock = stubFetch({ "GET /api/items/i1": { body: detail() } });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
-    await screen.findByRole("list", { name: "Stages" });
+    renderSidebar();
+    await planSteps();
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
     const visibility = vi.spyOn(document, "visibilityState", "get");
@@ -152,7 +163,7 @@ describe("ItemDetail", () => {
         }),
       },
     });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
 
     expect(await screen.findByText("Finished in 14 min · $1.5000")).toBeInTheDocument();
     const link = screen.getByRole("link", { name: /PR #57/ });
@@ -176,7 +187,7 @@ describe("ItemDetail", () => {
         }),
       },
     });
-    const { container } = renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    const { container } = renderSidebar();
     expect(await screen.findByText("<img src=x onerror=alert(1)>")).toBeInTheDocument();
     expect(container.querySelector("img")).toBeNull();
     expect(screen.queryByRole("link", { name: /PR/ })).not.toBeInTheDocument();
@@ -191,7 +202,7 @@ describe("ItemDetail", () => {
       ),
       "POST /api/items/i1/answer": sequence({ status: 409, body: { error: "The build is not waiting for an answer." } }, { body: { ok: true } }),
     });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
 
     expect(await screen.findByText("Keep or remove the old login tests?")).toBeInTheDocument();
     await user.type(screen.getByRole("textbox", { name: "Your answer" }), "keep them");
@@ -217,7 +228,7 @@ describe("ItemDetail", () => {
       ),
       "POST /api/items/i1/budget": { body: { ok: true } },
     });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
 
     expect(await screen.findByText("Budget reached ($5.00)")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
@@ -247,9 +258,10 @@ describe("ItemDetail", () => {
       "GET /api/items/i1/ticket-statuses": { body: STATUSES },
       "POST /api/items/i1/stop": { body: { ok: true } },
     });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
 
     expect(await screen.findByText(paused)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Settings" })).toHaveAttribute("href", "/settings/budget");
     expect(screen.queryByRole("textbox", { name: "Your answer" })).not.toBeInTheDocument();
     expect(screen.queryByRole("textbox", { name: "New budget (USD)" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Raise budget" })).not.toBeInTheDocument();
@@ -260,6 +272,7 @@ describe("ItemDetail", () => {
     expect(screen.queryByRole("textbox", { name: "Nudge" })).not.toBeInTheDocument();
 
     // One Stop, and it works.
+    expect(screen.getAllByRole("button", { name: "Stop" })).toHaveLength(1);
     await user.click(screen.getByRole("button", { name: "Stop" }));
     await user.type(await screen.findByRole("textbox", { name: /Reason/ }), "Not now");
     await user.click(screen.getByRole("button", { name: "Stop work" }));
@@ -274,7 +287,7 @@ describe("ItemDetail", () => {
       "GET /api/items/i1/ticket-statuses": { body: STATUSES },
       "POST /api/items/i1/stop": { body: { ok: true } },
     });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
 
     await user.click(await screen.findByRole("button", { name: "Stop" }));
     expect(await screen.findByText("Stop work on ENG-1")).toBeInTheDocument();
@@ -286,40 +299,41 @@ describe("ItemDetail", () => {
     const post = fetchMock.mock.calls.find(([, init]) => init?.method === "POST")!;
     expect(JSON.parse(String(post[1]?.body))).toEqual({ reason: "Wrong approach", statusId: "s-backlog", keepInQueue: false });
     await waitFor(() => expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument());
-    expect(screen.getAllByText("stopped").length).toBeGreaterThan(0);
+    expect(screen.getByText("Stopped")).toBeInTheDocument();
   });
 
   it.each(["triaging", "checking", "waiting", "ready", "pr_open"] as const)("a %s item offers Stop", async (state) => {
     stubFetch({ "GET /api/items/i1": { body: detail({ item: item({ state }), run: state === "pr_open" ? run({ status: "pr_open" }) : null }) } });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
     expect(await screen.findByRole("button", { name: "Stop" })).toBeInTheDocument();
   });
 
   it("a merged item shows its state and no Stop or Retry", async () => {
     stubFetch({ "GET /api/items/i1": { body: detail({ item: item({ state: "merged" }), run: run({ status: "pr_open", endedAt: START + 60_000 }) }) } });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
-    expect(await screen.findByText("merged")).toBeInTheDocument();
+    renderSidebar();
+    expect(await screen.findByText("Done")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
   });
 
   it("pr_closed attention says the PR was closed without merging", async () => {
     stubFetch({ "GET /api/items/i1": { body: detail({ item: item({ state: "pr_open", needsAttention: "pr_closed" }), run: run({ status: "pr_open" }) }) } });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
     expect(await screen.findByRole("alert")).toHaveTextContent("PR closed without merging. Retry or stop.");
   });
 
-  it("a failed sync shows the badge, the errors and Retry sync, which posts the sync verb", async () => {
+  it("a failed sync shows the chip, the errors and Retry sync, which posts the sync verb", async () => {
     const user = userEvent.setup();
     const failedSync = { state: "failed", failed: [{ id: "u1", kind: "pr_opened", lastError: "Linear said no", createdAt: START }] };
     const fetchMock = stubFetch({
       "GET /api/items/i1": sequence({ body: detail({ sync: failedSync }) }, { body: detail() }),
       "POST /api/items/i1/sync": { body: { ok: true } },
     });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
 
     expect(await screen.findByText("Ticket sync failed")).toBeInTheDocument();
-    expect(screen.getByText(/Linear said no/)).toBeInTheDocument();
+    await openDetails(user);
+    expect(within(screen.getByRole("list", { name: "Failed ticket updates" })).getByText(/Linear said no/)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Retry sync" }));
 
     await waitFor(() => expect(screen.queryByText("Ticket sync failed")).not.toBeInTheDocument());
@@ -327,10 +341,11 @@ describe("ItemDetail", () => {
     expect(String(fetchMock.mock.calls.find(([, init]) => init?.method === "POST")![0])).toBe("/api/items/i1/sync");
   });
 
-  it("a retrying sync shows a yellow badge and no Retry sync", async () => {
+  it("a retrying sync shows a chip and no Retry sync", async () => {
     stubFetch({ "GET /api/items/i1": { body: detail({ sync: { state: "retrying", failed: [] } }) } });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
     expect(await screen.findByText("Ticket sync retrying")).toBeInTheDocument();
+    await openDetails();
     expect(screen.queryByRole("button", { name: "Retry sync" })).not.toBeInTheDocument();
   });
 
@@ -341,21 +356,21 @@ describe("ItemDetail", () => {
     const later = { id: "e3", itemId: "i1", at: 3, kind: "build_started", detail: {} };
 
     stubFetch({ "GET /api/items/i1": { body: detail({ item: item({ state: "ready", buildQueuedAt: 5 }), run: null, events: [earlier, wait] }) } });
-    const first = renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    const first = renderSidebar();
     expect(await screen.findByText(text)).toBeInTheDocument();
     first.unmount();
 
     // Something happened after the wait.
     stubFetch({ "GET /api/items/i1": { body: detail({ item: item({ state: "ready", buildQueuedAt: 5 }), run: null, events: [wait, later] }) } });
-    const second = renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
-    await screen.findByText("Add dark mode");
+    const second = renderSidebar();
+    await screen.findByRole("heading", { name: "Add dark mode" });
     expect(screen.queryByText(text)).not.toBeInTheDocument();
     second.unmount();
 
     // A build that started since (no event says so) isn't waiting any more.
     stubFetch({ "GET /api/items/i1": { body: detail({ item: item({ state: "building" }), run: run({ status: "running" }), events: [wait] }) } });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
-    await screen.findByText("Add dark mode");
+    renderSidebar();
+    await screen.findByRole("heading", { name: "Add dark mode" });
     expect(screen.queryByText(text)).not.toBeInTheDocument();
   });
 
@@ -364,18 +379,17 @@ describe("ItemDetail", () => {
     stubFetch({
       "GET /api/items/i1": { body: detail({ run: run({ lastActivityAt: NOW - 6 * 60_000 }) }) },
     });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
 
     expect(await screen.findByText("No activity for 6 min.")).toBeInTheDocument();
-    // One Stop: the banner's own.
     expect(screen.getAllByRole("button", { name: "Stop" })).toHaveLength(1);
   });
 
   it("a running build that is quiet only briefly shows no stuck banner but can be stopped", async () => {
     useClock();
     stubFetch({ "GET /api/items/i1": { body: detail() } });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
-    await screen.findByRole("list", { name: "Stages" });
+    renderSidebar();
+    await planSteps();
     expect(screen.queryByText(/No activity for/)).not.toBeInTheDocument();
     expect(screen.getAllByRole("button", { name: "Stop" })).toHaveLength(1);
   });
@@ -386,7 +400,7 @@ describe("ItemDetail", () => {
       "GET /api/items/i1": { body: detail() },
       "POST /api/items/i1/nudge": { body: { ok: true } },
     });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
 
     const box = await screen.findByRole("textbox", { name: "Nudge" });
     await user.type(box, "use the existing Redis client");
@@ -404,7 +418,7 @@ describe("ItemDetail", () => {
       "GET /api/items/i1": { body: detail() },
       "POST /api/items/i1/nudge": { status: 502, body: { error: "Couldn't reach the build. Try again." } },
     });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
     const box = await screen.findByRole("textbox", { name: "Nudge" });
     await user.type(box, "hello");
     await user.click(screen.getByRole("button", { name: "Send" }));
@@ -428,11 +442,12 @@ describe("ItemDetail", () => {
       ),
       "POST /api/items/i1/retry": { body: { ok: true } },
     });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
 
     expect(await screen.findByText("Finished in 14 min · $1.5000")).toBeInTheDocument();
     expect(screen.getByText("The agent produced no changes.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Start build" })).not.toBeInTheDocument();
+    await openDetails(user);
     const earlier = screen.getByRole("list", { name: "Earlier attempts" });
     expect(within(earlier).getByText(/Stopped by you\./)).toBeInTheDocument();
 
@@ -453,7 +468,7 @@ describe("ItemDetail", () => {
       ),
       "POST /api/items/i1/start": { body: { ok: true } },
     });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
 
     await user.click(await screen.findByRole("button", { name: "Start build" }));
     const post = fetchMock.mock.calls.find(([, init]) => init?.method === "POST")!;
@@ -461,28 +476,28 @@ describe("ItemDetail", () => {
     await waitFor(() => expect(screen.queryByRole("button", { name: "Start build" })).not.toBeInTheDocument());
   });
 
-  it("Retry is hidden after a retry is queued behind a busy slot, and Ready is the current stage", async () => {
+  it("Retry is hidden after a retry is queued behind a busy slot, and no step of the old run shows", async () => {
     stubFetch({
       "GET /api/items/i1": {
         body: detail({ item: item({ state: "ready", buildQueuedAt: 5 }), run: run({ status: "failed", stage: "build", endedAt: START + 60_000 }) }),
       },
     });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
-    const stages = await screen.findByRole("list", { name: "Stages" });
+    renderSidebar();
+    const steps = await planSteps();
     expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
-    const pills = within(stages).getAllByRole("listitem");
-    expect(pills[1]).toHaveAttribute("aria-current", "step");
-    expect(pills[3]).not.toHaveAttribute("aria-current");
+    expect(screen.getByText("Queued to build.")).toBeInTheDocument();
+    for (const step of steps) {
+      expect(step).not.toHaveAttribute("aria-current");
+      expect(step).not.toHaveTextContent(/done|failed/);
+    }
   });
 
   it("Retry is not offered for a dropped item, is for a budget pause, and a pr_open item says to close the PR first", async () => {
     stubFetch({
-      "GET /api/items/i1": sequence(
-        { body: detail({ item: item({ state: "dropped" }), run: run({ status: "stopped", endedAt: START + 60_000 }) }) },
-      ),
+      "GET /api/items/i1": sequence({ body: detail({ item: item({ state: "dropped" }), run: run({ status: "stopped", endedAt: START + 60_000 }) }) }),
     });
-    const first = renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
-    await screen.findByRole("list", { name: "Stages" });
+    const first = renderSidebar();
+    await planSteps();
     expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
     first.unmount();
 
@@ -491,7 +506,7 @@ describe("ItemDetail", () => {
         body: detail({ run: run({ status: "needs_you", question: "Budget reached ($5.00)", questionKind: "budget", spentUsd: 5 }) }),
       },
     });
-    const second = renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    const second = renderSidebar();
     await screen.findByText("Budget reached ($5.00)");
     expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
     second.unmount();
@@ -501,15 +516,15 @@ describe("ItemDetail", () => {
         body: detail({ item: item({ state: "pr_open" }), run: run({ status: "pr_open", stage: "pr", endedAt: START + 60_000, prNumber: 4, prUrl: "https://github.com/acme/app/pull/4" }) }),
       },
     });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
     expect(await screen.findByText("Close the PR first, then retry")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
   });
 
-  it("a response slower than the poll interval still updates the page", async () => {
+  it("a response slower than the poll interval still updates the sidebar", async () => {
     useClock();
     let calls = 0;
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const fetchMock = vi.fn(async () => {
       calls += 1;
       const n = calls;
       if (n > 1) await new Promise((resolve) => setTimeout(resolve, 3_000));
@@ -517,7 +532,7 @@ describe("ItemDetail", () => {
       return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
     });
     vi.stubGlobal("fetch", fetchMock);
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
     await screen.findByText("line 1");
 
     // Ticks at 2 s and 4 s: the second finds the first still in flight and waits.
@@ -532,7 +547,7 @@ describe("ItemDetail", () => {
       "GET /api/items/i1": { body: detail({ feed: [runEvent(1, "one"), runEvent(2, "two")] }) },
       "GET /api/items/i1?after=2": sequence({ status: 500, body: { error: "boom" } }, { body: detail({ feed: [runEvent(3, "three")] }) }),
     });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
     await screen.findByText("two");
 
     await act(() => vi.advanceTimersByTimeAsync(2_000));
@@ -547,16 +562,16 @@ describe("ItemDetail", () => {
   it("a request that never answers times out, says it could not refresh, and polling resumes", async () => {
     useClock();
     let calls = 0;
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       calls += 1;
       if (calls === 1) return new Response(JSON.stringify(detail({ feed: [runEvent(1, "one")] })), { status: 200, headers: { "Content-Type": "application/json" } });
-      // The server never answers; only the page's own timeout ends the request.
+      // The server never answers; only the request's own timeout ends it.
       return new Promise<Response>((_resolve, reject) => {
         init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
       });
     });
     vi.stubGlobal("fetch", fetchMock);
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
     await screen.findByText("one");
 
     await act(() => vi.advanceTimersByTimeAsync(2_100)); // the tick that hangs
@@ -569,12 +584,12 @@ describe("ItemDetail", () => {
     expect(fetchMock.mock.calls.length).toBeGreaterThan(before);
   });
 
-  it("a late failure from an older request does not mark the page as failed to refresh", async () => {
+  it("a late failure from an older request does not mark the sidebar as failed to refresh", async () => {
     useClock();
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
     let gets = 0;
     const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       if (init?.method === "POST") return json({ ok: true });
       gets += 1;
       if (gets === 2) {
@@ -585,7 +600,7 @@ describe("ItemDetail", () => {
       return json(detail());
     });
     vi.stubGlobal("fetch", fetchMock);
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
     const box = await screen.findByRole("textbox", { name: "Nudge" });
 
     await act(() => vi.advanceTimersByTimeAsync(2_100)); // the slow poll starts
@@ -604,30 +619,30 @@ describe("ItemDetail", () => {
         body: detail({ run: run({ id: "r2", attempt: 2 }), feed: [runEvent(3, "fresh", { runId: "r2" })], runs: [] }),
       },
     });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
     await screen.findByText("old two");
     await act(() => vi.advanceTimersByTimeAsync(2_000));
-    const lines = within(screen.getByRole("list", { name: "Feed" })).getAllByRole("listitem");
+    const lines = within(feedList()).getAllByRole("listitem");
     expect(lines).toHaveLength(1);
     expect(lines[0]).toHaveTextContent("fresh");
   });
 
-  it("stops polling when the page is left", async () => {
+  it("stops polling when the sidebar closes", async () => {
     useClock();
     const fetchMock = stubFetch({ "GET /api/items/i1": { body: detail() } });
-    const { unmount } = renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
-    await screen.findByRole("list", { name: "Stages" });
+    const { unmount } = renderSidebar();
+    await planSteps();
     unmount();
     await act(() => vi.advanceTimersByTimeAsync(10_000));
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("a held run is polled every 10 s so the page notices the project resuming", async () => {
+  it("a held run is polled every 10 s so the sidebar notices the project resuming", async () => {
     useClock();
     const fetchMock = stubFetch({
       "GET /api/items/i1": { body: detail({ run: run({ status: "held", startedAt: null, lastActivityAt: null }) }) },
     });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
     await screen.findByText("Held while the project is paused");
     await act(() => vi.advanceTimersByTimeAsync(5_000));
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -638,21 +653,21 @@ describe("ItemDetail", () => {
   it.each([
     ["failed", "failed"],
     ["stopped", "stopped"],
-  ] as const)("the stage a %s run ended in is marked, not shown as current", async (status, word) => {
+  ] as const)("the step a %s run ended in is marked, not shown as current", async (status, word) => {
     stubFetch({
       "GET /api/items/i1": { body: detail({ item: item({ state: status }), run: run({ status, stage: "review", endedAt: START + 60_000 }) }) },
     });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
-    const pills = within(await screen.findByRole("list", { name: "Stages" })).getAllByRole("listitem");
-    expect(pills[4]).toHaveTextContent(`✕ Review`);
-    expect(within(pills[4]).getByText(word)).toBeInTheDocument();
-    expect(pills[4]).not.toHaveAttribute("aria-current");
-    expect(pills[3]).toHaveTextContent("✓ Build");
+    renderSidebar();
+    const steps = await planSteps();
+    expect(steps[3]).toHaveTextContent("Review");
+    expect(within(steps[3]).getByText(word)).toBeInTheDocument();
+    expect(steps[3]).not.toHaveAttribute("aria-current");
+    expect(within(steps[2]).getByText("done")).toBeInTheDocument();
   });
 
   it("a held run that had started can still be stopped and nudged", async () => {
     stubFetch({ "GET /api/items/i1": { body: detail({ run: run({ status: "held" }) }) } });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
     await screen.findByText("Held while the project is paused");
     expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
     expect(screen.getByRole("textbox", { name: "Nudge" })).toBeInTheDocument();
@@ -660,7 +675,7 @@ describe("ItemDetail", () => {
 
   it("a held run that never started can be stopped, not nudged", async () => {
     stubFetch({ "GET /api/items/i1": { body: detail({ run: run({ status: "held", startedAt: null, lastActivityAt: null }) }) } });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
     await screen.findByText("Held while the project is paused");
     expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
     expect(screen.queryByRole("textbox", { name: "Nudge" })).not.toBeInTheDocument();
@@ -668,7 +683,7 @@ describe("ItemDetail", () => {
 
   it("no nudge box for a run that is queued and has not started", async () => {
     stubFetch({ "GET /api/items/i1": { body: detail({ run: run({ status: "queued", stage: "setup", startedAt: null, lastActivityAt: null }) }) } });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
     await screen.findByText("Queued");
     expect(screen.queryByRole("textbox", { name: "Nudge" })).not.toBeInTheDocument();
   });
@@ -681,11 +696,11 @@ describe("ItemDetail", () => {
       return new Response(JSON.stringify(detail({ feed: page(after + 1) })), { status: 200, headers: { "Content-Type": "application/json" } });
     });
     vi.stubGlobal("fetch", fetchMock);
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
+    renderSidebar();
     await screen.findByText("line 500");
     expect(screen.queryByText("Older lines hidden")).not.toBeInTheDocument();
     await act(() => vi.advanceTimersByTimeAsync(8_100)); // four more pages: 2,500 lines
-    const lines = within(screen.getByRole("list", { name: "Feed" })).getAllByRole("listitem");
+    const lines = within(feedList()).getAllByRole("listitem");
     expect(lines).toHaveLength(2_000);
     expect(lines[0]).toHaveTextContent("line 501");
     expect(lines.at(-1)).toHaveTextContent("line 2500");
@@ -694,8 +709,124 @@ describe("ItemDetail", () => {
 
   it("Start build is hidden once the item is queued", async () => {
     stubFetch({ "GET /api/items/i1": { body: detail({ item: item({ state: "ready", buildQueuedAt: 5 }), run: null }) } });
-    renderRoute(<ItemDetail />, "/items/:id", "/items/i1");
-    await screen.findByText("Add dark mode");
+    renderSidebar();
+    await screen.findByRole("heading", { name: "Add dark mode" });
     expect(screen.queryByRole("button", { name: "Start build" })).not.toBeInTheDocument();
+  });
+
+  // New with the sidebar.
+
+  it("the plan bar marks done steps and the current one", async () => {
+    stubFetch({ "GET /api/items/i1": { body: detail({ run: run({ stage: "review" }) }) } });
+    renderSidebar();
+    const steps = await planSteps();
+    expect(steps).toHaveLength(5);
+    for (const [i, name] of ["Setup", "Plan", "Build", "Review", "PR"].entries()) expect(steps[i]).toHaveTextContent(name);
+    for (const done of steps.slice(0, 3)) {
+      expect(within(done).getByText("done")).toBeInTheDocument();
+      expect(done).not.toHaveAttribute("aria-current");
+    }
+    expect(steps[3]).toHaveAttribute("aria-current", "step");
+    expect(within(steps[3]).queryByText("done")).not.toBeInTheDocument();
+    expect(steps[4]).not.toHaveAttribute("aria-current");
+    expect(within(steps[4]).queryByText("done")).not.toBeInTheDocument();
+  });
+
+  it("the tiles show agent, running time and cost; there is no changes tile", async () => {
+    useClock();
+    stubFetch({ "GET /api/items/i1": { body: detail() } });
+    renderSidebar();
+    const tiles = within(await screen.findByRole("group", { name: "Run" }));
+    expect(tiles.getByText("Agent")).toBeInTheDocument();
+    expect(tiles.getByText("Pi")).toBeInTheDocument();
+    expect(tiles.getByText("Running")).toBeInTheDocument();
+    expect(tiles.getByText("14:00")).toBeInTheDocument();
+    expect(tiles.getByText("Cost")).toBeInTheDocument();
+    expect(tiles.getByText("$1.50 of $5.00")).toBeInTheDocument();
+    expect(screen.queryByText(/changes/i)).not.toBeInTheDocument();
+  });
+
+  it("feed lines carry their kind, and the newest line of an active run is labelled now", async () => {
+    stubFetch({
+      "GET /api/items/i1": {
+        body: detail({
+          feed: [
+            runEvent(1, "Stage: Build", { kind: "phil" }),
+            runEvent(2, "Reading the ticket", { kind: "agent" }),
+            runEvent(3, "Tests failed", { kind: "error" }),
+            runEvent(4, "Use the Redis client", { kind: "user" }),
+            runEvent(5, "Moved the ticket to In Progress", { kind: "ticket" }),
+          ],
+        }),
+      },
+    });
+    renderSidebar();
+    await screen.findByText("Stage: Build");
+    const lines = within(feedList()).getAllByRole("listitem");
+    expect(lines[0]).toHaveTextContent("φ");
+    expect(lines[1]).toHaveTextContent("◇");
+    expect(lines[2]).toHaveTextContent("▲");
+    expect(lines[3]).toHaveTextContent("you");
+    expect(lines[4]).toHaveTextContent("#");
+    expect(within(lines[4]).getByText("now")).toBeInTheDocument();
+    for (const line of lines.slice(0, 4)) expect(within(line).queryByText("now")).not.toBeInTheDocument();
+  });
+
+  it("the newest line of a finished run is not labelled now", async () => {
+    stubFetch({
+      "GET /api/items/i1": {
+        body: detail({ item: item({ state: "failed" }), run: run({ status: "failed", endedAt: START + 60_000 }), feed: [runEvent(1, "gave up", { kind: "error" })] }),
+      },
+    });
+    renderSidebar();
+    await screen.findByText("gave up");
+    expect(within(feedList()).queryByText("now")).not.toBeInTheDocument();
+  });
+
+  it("Details are collapsed until opened", async () => {
+    const user = userEvent.setup();
+    stubFetch({ "GET /api/items/i1": { body: detail({ modelCalls: [call({ step: "build", costUsd: 0.5 })] }) } });
+    renderSidebar();
+    const toggle = await screen.findByRole("button", { name: "Details" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("cell", { name: "build" })).toBeInTheDocument();
+    await user.click(toggle);
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+  });
+
+  it("there is no Pause", async () => {
+    stubFetch({ "GET /api/items/i1": { body: detail() } });
+    renderSidebar();
+    await planSteps();
+    expect(screen.queryByRole("button", { name: /Pause/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Files/ })).not.toBeInTheDocument();
+  });
+
+  it("the header shows the status, links the ticket and a pushed branch, and closes", async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    stubFetch({ "GET /api/items/i1": { body: detail({ run: run({ branchPushed: true }) }) } });
+    renderSidebar(onClose, "acme/app");
+    expect(await screen.findByText("In progress")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Linear" })).toHaveAttribute("href", "https://linear.app/acme/issue/ENG-1");
+    expect(screen.getByRole("link", { name: "Branch" })).toHaveAttribute("href", "https://github.com/acme/app/tree/phil/eng-1");
+    await user.click(screen.getByRole("button", { name: "Close agent detail" }));
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it("no branch link before the branch is pushed", async () => {
+    stubFetch({ "GET /api/items/i1": { body: detail({ run: run({ branchPushed: false }) }) } });
+    renderSidebar(vi.fn(), "acme/app");
+    await planSteps();
+    expect(screen.queryByRole("link", { name: "Branch" })).not.toBeInTheDocument();
+  });
+
+  it("an item that can't be loaded says why", async () => {
+    stubFetch({ "GET /api/items/i1": { status: 404, body: { error: "not found" } } });
+    renderSidebar();
+    expect(await screen.findByRole("alert")).toHaveTextContent("not found");
   });
 });

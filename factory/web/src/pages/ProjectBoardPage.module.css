@@ -1,0 +1,27 @@
+/* The board with the agent sidebar on its right. On narrow screens the sidebar takes the full width. */
+.withSidebar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 500px);
+  gap: 20px;
+  align-items: start;
+}
+
+.board {
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.withSidebar > aside {
+  position: sticky;
+  top: 16px;
+}
+
+@media (max-width: 899px) {
+  .withSidebar {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .board {
+    display: none;
+  }
+}

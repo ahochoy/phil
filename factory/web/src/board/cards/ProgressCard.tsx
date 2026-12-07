@@ -1,38 +1,11 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { QueueItem } from "../../api";
-import { STAGE_LABEL } from "../../format";
+import { formatFeedTime, formatTimer, STAGE_LABEL } from "../../format";
 import { Button } from "../../ui/Button";
+import { useNow } from "../../useNow";
 import type { LiveLine } from "../useLiveLines";
 import styles from "./Card.module.css";
 import { CardNotes } from "./CardNotes";
-
-const pad = (n: number) => String(n).padStart(2, "0");
-
-/** "14:32", or "1:05:09" past an hour. */
-function formatTimer(ms: number): string {
-  const seconds = Math.max(0, Math.floor(ms / 1000));
-  const h = Math.floor(seconds / 3600);
-  const m = Math.floor((seconds % 3600) / 60);
-  const s = seconds % 60;
-  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
-}
-
-/** "9:05": the feed's time column, in the browser's time. */
-function formatFeedTime(at: number): string {
-  const d = new Date(at);
-  return `${d.getHours()}:${pad(d.getMinutes())}`;
-}
-
-/** The current time, moving every second while `ticking`. */
-function useNow(ticking: boolean): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!ticking) return;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [ticking]);
-  return ticking ? now : Date.now();
-}
 
 /** What the run is doing, when its feed has nothing to say. */
 function statusLine(item: QueueItem): string {
