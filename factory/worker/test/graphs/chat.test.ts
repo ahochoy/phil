@@ -1184,6 +1184,23 @@ describe("what the model sees of attachments", { timeout: 30_000 }, () => {
     expect(out.reply).toBeUndefined();
   });
 
+  test("after a refused image the chat carries on: later turns don't send it again, and say it couldn't be read", async () => {
+    const t = setup({ converse: [{ fail: "400 Bad Request: this model does not support image input" }, { text: "It's a checkout page." }, OPEN] });
+    const chat = await createChat(db, project.id);
+    const shot = await seedAttachment(db, project.id, chat.id, "shot.png", PNG);
+
+    const first = await t.turn(chat.id, { text: "What's wrong here?", attachments: [shot] });
+    expect(first.out.error).toBe("This chat's model can't read images. Choose one that can in the project's settings, or describe the image.");
+
+    const { out } = await t.turn(chat.id, { text: "Describe the image." });
+    expect(out.error).toBeUndefined();
+    expect(out.reply).toBe("It's a checkout page.");
+    // The second converse prompt (the first failed; the last is the record step).
+    const prompt = t.converse.prompts[1];
+    expect(prompt.flatMap((m) => images(m))).toEqual([]);
+    expect(prompt.map((m) => textOf(m)).join("\n")).toContain(`[Image "shot.png" couldn't be read by this chat's model; ask the user to describe it if you need it.]`);
+  });
+
   test("an error that mentions images without any in the prompt is the usual error", async () => {
     const t = setup({ converse: [{ fail: "image service down" }] });
     const chat = await createChat(db, project.id);

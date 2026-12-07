@@ -190,6 +190,12 @@ const ChatState = Annotation.Root({
     reducer: (old, added) => [...old, ...added.filter((n, i) => !old.includes(n) && added.indexOf(n) === i)],
     default: () => [],
   }),
+  // Image attachments the model refused; they are never sent again, so one refused image doesn't break
+  // every later turn. It only grows, and a thread checkpointed before it existed starts it empty.
+  imagesRefused: Annotation<string[]>({
+    reducer: (old, added) => [...old, ...added.filter((id, i) => !old.includes(id) && added.indexOf(id) === i)],
+    default: () => [],
+  }),
 });
 type S = typeof ChatState.State;
 
@@ -254,6 +260,8 @@ const earlierImageLine = (a: AttachmentRef) =>
   `[Image "${quotedName(a.name)}" was shown earlier and is no longer attached; ask the user to attach it again if you need it.]`;
 const unreadableImageLine = (a: AttachmentRef) =>
   `[Image "${quotedName(a.name)}" couldn't be loaded; ask the user to attach it again if you need it.]`;
+const refusedImageLine = (a: AttachmentRef) =>
+  `[Image "${quotedName(a.name)}" couldn't be read by this chat's model; ask the user to describe it if you need it.]`;
 
 // An image as a data URL, or null when it can't be read (its record or its object is gone).
 async function imageUrl(env: Env, db: SqlDb, ref: AttachmentRef): Promise<string | null> {
@@ -268,10 +276,12 @@ async function imageUrl(env: Env, db: SqlDb, ref: AttachmentRef): Promise<string
 
 // The images the prompt sends: from the newest IMAGE_TURNS turns that have images, newest first, while
 // their recorded sizes fit in IMAGE_BUDGET_BYTES. The first that doesn't fit ends it: it and every older
-// image are left out, so what is sent is always the newest run of images.
-function imagesToSend(turns: ChatTurn[]): Set<string> {
-  const imageTurns = turns.filter((t) => t.role === "user" && t.attachments?.some((a) => a.kind === "image")).slice(-IMAGE_TURNS);
-  const newestFirst = imageTurns.flatMap((t) => (t.attachments ?? []).filter((a) => a.kind === "image")).reverse();
+// image are left out, so what is sent is always the newest run of images. An image the model refused
+// is never sent, and doesn't count as one.
+function imagesToSend(turns: ChatTurn[], refused: ReadonlySet<string>): Set<string> {
+  const sendable = (t: ChatTurn) => (t.attachments ?? []).filter((a) => a.kind === "image" && !refused.has(a.id));
+  const imageTurns = turns.filter((t) => t.role === "user" && sendable(t).length > 0).slice(-IMAGE_TURNS);
+  const newestFirst = imageTurns.flatMap(sendable).reverse();
   const send = new Set<string>();
   let bytes = 0;
   for (const a of newestFirst) {
@@ -284,7 +294,14 @@ function imagesToSend(turns: ChatTurn[]): Set<string> {
 
 // A user turn with attachments: one text part (the words, a line for each file, small text files whole),
 // then the turn's images that are sent. A turn without attachments stays a string.
-async function userMessage(env: Env, db: SqlDb, turn: ChatTurn, prefix: string, send: Set<string>): Promise<HumanMessage> {
+async function userMessage(
+  env: Env,
+  db: SqlDb,
+  turn: ChatTurn,
+  prefix: string,
+  send: Set<string>,
+  refused: ReadonlySet<string>,
+): Promise<HumanMessage> {
   if (!turn.attachments?.length) return new HumanMessage(prefix + turn.text);
   const images = turn.attachments.filter((a) => a.kind === "image");
   // The reads for one turn run together.
@@ -293,6 +310,7 @@ async function userMessage(env: Env, db: SqlDb, turn: ChatTurn, prefix: string, 
   );
   const lineFor = (a: AttachmentRef) => {
     if (a.kind !== "image") return attachmentLine(a);
+    if (refused.has(a.id)) return refusedImageLine(a);
     if (!send.has(a.id)) return earlierImageLine(a);
     return urls.get(a.id) ? attachmentLine(a) : unreadableImageLine(a);
   };
@@ -307,15 +325,23 @@ async function userMessage(env: Env, db: SqlDb, turn: ChatTurn, prefix: string, 
 /**
  * The conversation as chat messages. The project context and the chat state ride in the first user
  * message, so the system prompt stays static (the cache prefix). Attachments are read here: small text
- * files go in whole, and the newest images within the budget (imagesToSend) go in as image parts.
+ * files go in whole, and the newest images within the budget (imagesToSend) go in as image parts. An
+ * image the model refused (`refused`, by attachment id) is never sent; a line says it couldn't be read.
  */
-export async function promptMessages(turns: ChatTurn[], ctx: ProjectContext, chatState: string, env: Env, db: SqlDb): Promise<BaseMessage[]> {
+export async function promptMessages(
+  turns: ChatTurn[],
+  ctx: ProjectContext,
+  chatState: string,
+  env: Env,
+  db: SqlDb,
+  refused: ReadonlySet<string> = new Set(),
+): Promise<BaseMessage[]> {
   const context = `<project_context>\n${contextText(ctx)}\n</project_context>\n\n<chat_state>\n${chatState}\n</chat_state>\n\n`;
-  const send = imagesToSend(turns);
+  const send = imagesToSend(turns, refused);
   const messages: BaseMessage[] = [];
   // One turn at a time, so only one turn's images are being read and encoded at once.
   for (const [i, t] of turns.entries()) {
-    messages.push(t.role === "user" ? await userMessage(env, db, t, i === 0 ? context : "", send) : new AIMessage(t.text));
+    messages.push(t.role === "user" ? await userMessage(env, db, t, i === 0 ? context : "", send, refused) : new AIMessage(t.text));
   }
   return [new SystemMessage({ content: [{ type: "text", text: conversePrompt, cache_control: { type: "ephemeral" } }] }), ...messages];
 }
@@ -327,6 +353,15 @@ export function messageChars(m: BaseMessage): number {
     if (part.type === "image_url") return n + IMAGE_CHARS;
     return n + ("text" in part && typeof part.text === "string" ? part.text.length : 0);
   }, 0);
+}
+
+// The images a refusal is put down to: those the prompt sent with the user's newest message, or every image
+// it sent when that message sent none.
+function refusedImages(turns: ChatTurn[], refused: ReadonlySet<string>): string[] {
+  const send = imagesToSend(turns, refused);
+  const lastUser = turns.filter((t) => t.role === "user").at(-1);
+  const newest = (lastUser?.attachments ?? []).filter((a) => send.has(a.id)).map((a) => a.id);
+  return newest.length ? newest : [...send];
 }
 
 // Whether a prompt sends any image to the model.
@@ -398,10 +433,11 @@ function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { on
       const prsSeen = () => [...tools.prsSeen];
       const chatState = chatStateText(mode, state.surfaced, await changesThisChat(db, chatId));
       const model = modelFor("converse", project.settings);
+      const refused = new Set(state.imagesRefused);
       let prompt: BaseMessage[] = [];
       let result: Awaited<ReturnType<typeof runToolLoop>>;
       try {
-        prompt = await promptMessages(state.messages, projectContext, chatState, deps.env, db);
+        prompt = await promptMessages(state.messages, projectContext, chatState, deps.env, db, refused);
         // One hold for the turn, settled with the turn's recorded cost (the row is written first).
         result = await withFactoryHold(
           deps.ledger ?? ledgerFor(deps.env),
@@ -427,8 +463,11 @@ function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { on
         // No capability table: a provider that refuses the images says so in its error, and only a
         // prompt that held images can be refused for them.
         if (err instanceof FactoryBudgetUnavailableError) out.error = BUDGET_UNAVAILABLE_TEXT;
-        else if (hasImages(prompt) && /image/i.test(errorMessage(err))) out.error = IMAGE_REFUSAL_TEXT;
-        else out.error = "I couldn't reply just now. Send that again and I'll pick it up.";
+        else if (hasImages(prompt) && /image/i.test(errorMessage(err))) {
+          out.error = IMAGE_REFUSAL_TEXT;
+          // The refused images are never sent again, so the next turn can go on without them.
+          return { goal: null, failed: true, surfaced: tools.surfaced, prsSeen: prsSeen(), imagesRefused: refusedImages(state.messages, refused) };
+        } else out.error = "I couldn't reply just now. Send that again and I'll pick it up.";
         return { goal: null, failed: true, surfaced: tools.surfaced, prsSeen: prsSeen() };
       }
       // Pending while anything in the chat waits for Apply, older rows included, with this turn's
