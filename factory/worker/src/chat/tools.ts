@@ -677,9 +677,18 @@ export function chatTools(ctx: ToolContext): ChatTool[] {
       const target = await prTarget(ctx, args, "I can only revise Phil's pull requests.");
       if ("refusal" in target) return `Error: ${target.refusal}`;
       const { item, prNumber } = target;
-      // What Phil already knows refuses at once; Apply asks GitHub whether the PR is still open.
+      // What Phil already knows refuses at once; then GitHub is asked whether the PR is still open (Apply
+      // asks again). When GitHub can't be asked, the row is proposed and Apply's own check decides.
       if (item.state === "merged") return `Error: PR #${prNumber} is merged; there's nothing to revise.`;
       if (item.state === "building") return "Error: a revision or build is already running";
+      if (ctx.code) {
+        try {
+          const state = await ctx.code.prState(prNumber);
+          if (state !== "open") return `Error: PR #${prNumber} is ${state}; there's nothing to revise.`;
+        } catch (err) {
+          console.warn("chat.pr_state_failed", { prNumber, error: err instanceof Error ? err.message : String(err) });
+        }
+      }
       const instruction = args.instruction;
       return propose(ctx, { named: target.named, what: "pull request" }, [
         {

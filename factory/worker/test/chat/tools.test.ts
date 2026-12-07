@@ -82,6 +82,7 @@ function fakeCode() {
     search: async () => "",
     prChecks: async (n) => `checks of #${n}`,
     failedChecks: async () => ["test", "lint"],
+    prState: async () => "open",
     rerunChecks: async (n, which) => {
       reruns.push([n, which]);
       return { rerun: ["CI"], skipped: [], inProgress: [] };
@@ -469,6 +470,9 @@ describe("chat tools", () => {
       failedChecks: async () => {
         throw new NotInstalledError("acme/tools");
       },
+      prState: async () => {
+        throw new NotInstalledError("acme/tools");
+      },
       rerunChecks: async () => {
         throw new NotInstalledError("acme/tools");
       },
@@ -633,6 +637,19 @@ describe("revise_pr", () => {
     expect(await run("revise_pr", { pr: 84, instruction: "Fix it" })).toBe("Error: a revision or build is already running");
     expect(await run("revise_pr", { pr: 85, instruction: "Fix it" })).toBe("Error: PR #85 is merged; there's nothing to revise.");
     expect(await changesThisChat(db, ctx.chatId)).toEqual([]);
+  });
+
+  test("asks GitHub at proposal time: a PR closed or merged there is refused, an open one proposed", async () => {
+    const closed = await philsPr(67, 86);
+    const merged = await philsPr(68, 87);
+    const open = await philsPr(69, 88);
+    const { code } = fakeCode();
+    code.prState = async (n) => (n === 86 ? "closed" : n === 87 ? "merged" : "open");
+    const { run, ctx } = setup({ code, userText: ["revise PR #86, PR #87 and PR #88"], tickets: [closed.ticket, merged.ticket, open.ticket] });
+    expect(await run("revise_pr", { pr: 86, instruction: "Fix it" })).toBe("Error: PR #86 is closed; there's nothing to revise.");
+    expect(await run("revise_pr", { pr: 87, instruction: "Fix it" })).toBe("Error: PR #87 is merged; there's nothing to revise.");
+    expect(await changesThisChat(db, ctx.chatId)).toEqual([]);
+    expect(await run("revise_pr", { pr: 88, instruction: "Fix it" })).toMatch(/^Proposed/);
   });
 });
 

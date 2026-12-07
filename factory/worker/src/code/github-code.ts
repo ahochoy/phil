@@ -1,6 +1,6 @@
 import type { Env } from "../env";
 import { githubRepoApi, NotInstalledError, sanitizeSearchText } from "../tickets/github";
-import { failedChecks, prChecks, type RerunResult, type RerunWhich, rerunChecks } from "./github-prs";
+import { failedChecks, prChecks, pullState, type RerunResult, type RerunWhich, rerunChecks } from "./github-prs";
 
 export { NotInstalledError };
 
@@ -13,6 +13,8 @@ export type CodeReader = {
   prChecks(prNumber: number): Promise<string>;
   /** The names of a pull request's failed checks on its head commit. */
   failedChecks(prNumber: number): Promise<string[]>;
+  /** Whether a pull request is open, closed or merged, as GitHub says now. */
+  prState(prNumber: number): Promise<"open" | "closed" | "merged">;
   /** Reruns a pull request's checks (code/github-prs.ts); throws GithubPermissionError for a missing permission. */
   rerunChecks(prNumber: number, which: RerunWhich): Promise<RerunResult>;
 };
@@ -92,6 +94,7 @@ export function codeReader(env: Env, repo: string, fetchImpl: typeof fetch = fet
 
     prChecks: (prNumber) => prChecks(env, repo, prNumber, fetchImpl),
     failedChecks: (prNumber) => failedChecks(env, repo, prNumber, fetchImpl),
+    prState: (prNumber) => pullState(env, repo, prNumber, fetchImpl),
     rerunChecks: (prNumber, which) => rerunChecks(env, repo, prNumber, which, fetchImpl),
   };
 }

@@ -392,6 +392,7 @@ function lazyCodeReader(env: Env, repo: string): CodeReader | null {
     search: (query) => get().search(query),
     prChecks: (n) => get().prChecks(n),
     failedChecks: (n) => get().failedChecks(n),
+    prState: (n) => get().prState(n),
     rerunChecks: (n, which) => get().rerunChecks(n, which),
   };
 }

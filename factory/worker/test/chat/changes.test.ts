@@ -343,6 +343,7 @@ function rerunCode(rerun: CodeReader["rerunChecks"]) {
     search: async () => "",
     prChecks: async () => "",
     failedChecks: async () => [],
+    prState: async () => "open",
     rerunChecks: async (prNumber, which) => {
       calls.push([prNumber, which]);
       return rerun(prNumber, which);

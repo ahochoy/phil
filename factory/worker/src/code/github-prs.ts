@@ -219,6 +219,12 @@ function prsSuite(suite: CheckSuite, pr: Pull): boolean {
   return !suite.pull_requests?.length || suite.pull_requests.some((p) => p.number === pr.number);
 }
 
+/** Whether the PR is open, closed or merged, as GitHub says now. */
+export async function pullState(env: Env, repo: string, prNumber: number, fetchImpl: typeof fetch = fetch): Promise<"open" | "closed" | "merged"> {
+  const pr = await getPull(githubRepoApi(env, repo, fetchImpl), repo, prNumber);
+  return pr.merged ? "merged" : pr.state === "open" ? "open" : "closed";
+}
+
 /** The names of the PR head's failed check runs, for the rerun row's "from". Empty when Checks can't be read. */
 export async function failedChecks(env: Env, repo: string, prNumber: number, fetchImpl: typeof fetch = fetch): Promise<string[]> {
   const gh = githubRepoApi(env, repo, fetchImpl);
