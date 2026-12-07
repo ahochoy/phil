@@ -39,16 +39,26 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 18px 22px 16px;
+  padding: 2px 22px 16px;
   border-bottom: 1px solid var(--border-2);
 }
 
+/*
+ * Status, links and the close button. When the sidebar sits in a scrolling pane (the item view) this row
+ * stays pinned to the pane's top, above the feed, so Close is always in reach.
+ */
 .topRow {
+  position: sticky;
+  top: 0;
+  z-index: 2;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  padding: 18px 22px 10px;
+  border-radius: var(--radius-panel) var(--radius-panel) 0 0;
+  background: var(--surface-2);
 }
 
 .status {

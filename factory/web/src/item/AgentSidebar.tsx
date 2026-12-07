@@ -180,33 +180,34 @@ export function AgentSidebar({ itemId, onClose, repo, onChanged }: { itemId: str
 
   return (
     <aside aria-label={`Agent detail, ${item.externalKey}`} className={styles.sidebar}>
-      <div className={styles.head}>
-        <div className={styles.topRow}>
-          <span className={styles.status}>
-            {column && <StatusShape column={column} size={10} live={column === "progress" && run?.status === "running"} />}
-            <span>{statusLabel}</span>
-            <span aria-hidden="true">·</span>
-            <span>{item.externalKey}</span>
-          </span>
-          <div className={styles.links}>
-            {ticketHref && (
-              <a className={styles.link} href={ticketHref} target="_blank" rel="noopener noreferrer">
-                {SOURCE_LABEL[item.sourceKind]}
-              </a>
-            )}
-            {branchHref && (
-              <a className={styles.link} href={branchHref} target="_blank" rel="noopener noreferrer">
-                Branch
-              </a>
-            )}
-            {run && prHref && (
-              <a className={styles.link} href={prHref} target="_blank" rel="noopener noreferrer">
-                {run.prNumber === null ? "Pull request" : `PR #${run.prNumber}`}
-              </a>
-            )}
-            {closeButton}
-          </div>
+      {/* The top row sits outside .head so it can stay pinned while the rest of the sidebar scrolls. */}
+      <div className={styles.topRow}>
+        <span className={styles.status}>
+          {column && <StatusShape column={column} size={10} live={column === "progress" && run?.status === "running"} />}
+          <span>{statusLabel}</span>
+          <span aria-hidden="true">·</span>
+          <span>{item.externalKey}</span>
+        </span>
+        <div className={styles.links}>
+          {ticketHref && (
+            <a className={styles.link} href={ticketHref} target="_blank" rel="noopener noreferrer">
+              {SOURCE_LABEL[item.sourceKind]}
+            </a>
+          )}
+          {branchHref && (
+            <a className={styles.link} href={branchHref} target="_blank" rel="noopener noreferrer">
+              Branch
+            </a>
+          )}
+          {run && prHref && (
+            <a className={styles.link} href={prHref} target="_blank" rel="noopener noreferrer">
+              {run.prNumber === null ? "Pull request" : `PR #${run.prNumber}`}
+            </a>
+          )}
+          {closeButton}
         </div>
+      </div>
+      <div className={styles.head}>
         <h2 className={styles.title}>{item.title}</h2>
         {(run?.draft || sync.state !== "in_sync") && (
           <div className={styles.chips}>

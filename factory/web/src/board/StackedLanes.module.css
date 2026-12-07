@@ -103,7 +103,8 @@
 .current,
 .current:hover {
   border-color: var(--blue);
-  background: #0f1422;
+  /* The design's #0f1422 is not a token; --surface-modal (#0f1014) is the closest surface. */
+  background: var(--surface-modal);
 }
 
 .key {
