@@ -822,8 +822,13 @@ export function revisionChatReport(ended: RevisionEnded): string {
     case "failed":
       return `The revision of PR #${ended.prNumber} failed: ${inSentence(ended.reason ?? "unknown")}.`;
     case "stopped":
-      return `The revision of PR #${ended.prNumber} was stopped.`;
+      return revisionStoppedReport(ended.prNumber);
   }
+}
+
+/** What the chat that asked a revision hears when it is stopped, under way or still waiting for the slot. */
+export function revisionStoppedReport(prNumber: number): string {
+  return `The revision of PR #${prNumber} was stopped.`;
 }
 
 /** The chat rebuilt from its thread's checkpoint, for a page that (re)connects. */

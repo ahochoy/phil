@@ -104,6 +104,7 @@ import {
   revisionBudgetReport,
   revisionChatReport,
   revisionDroppedReport,
+  revisionStoppedReport,
   runChatTurn,
 } from "./graphs/chat";
 import { runTriage } from "./graphs/triage";
@@ -802,6 +803,10 @@ export class ProjectAgent extends DurableObject<Env> {
         await this.deliverUpdates(projectId);
         await this.scheduleNext(projectId);
       },
+      revisionEnded: (projectId, ended) => this.onRevisionEnded(this.builds(), projectId, ended),
+      // Keyed by the attempt the request followed, as a drop is, so the stop is told once.
+      waitingRevisionStopped: (projectId, itemId, request) =>
+        this.reportToChat(projectId, request.chatId, revisionStoppedReport(request.prNumber), `revision:${itemId}:${request.after}:stopped`, { itemId }),
     };
   }
 

@@ -107,6 +107,12 @@ export type BuildDeps = {
   settled: () => Promise<void>;
   // Delivers the project's due ticket updates now (the ProjectAgent's delivery; never throws).
   deliverTicketUpdates: (projectId: string) => Promise<void>;
+  // A revision run ended here, without its RunAgent (stopped before it started): handled as the RunAgent's
+  // own report of the ending would be (the ProjectAgent's runFinished: endRevision and the chat report).
+  // Left out, only endRevision runs.
+  revisionEnded?: (projectId: string, ended: RevisionEnded) => Promise<void>;
+  // A revision still waiting for the slot was stopped: the chat that asked is told (best effort, never throws).
+  waitingRevisionStopped?: (projectId: string, itemId: string, request: RevisionRequest) => Promise<void>;
 };
 
 // Ticket text is untrusted: what reaches the agent from the ticket is kept short.
@@ -301,6 +307,8 @@ async function newRun(d: BuildDeps, project: Project, item: Item): Promise<Run> 
   const attempt = (earlier.at(-1)?.attempt ?? 0) + 1;
   const revision = item.state === "pr_open" ? await d.storage.get<RevisionRequest>(REVISION + item.id) : undefined;
   if (revision) {
+    // The run that opened the PR: a draft PR stays a draft in the revision's summary.
+    const opened = earlier.filter((r) => r.prNumber === revision.prNumber).at(-1);
     const run = await createRun(d.db, item, {
       attempt,
       budgetUsd: buildBudget(project),
@@ -310,6 +318,7 @@ async function newRun(d: BuildDeps, project: Project, item: Item): Promise<Run> 
       prUrl: revision.prUrl,
       // The PR was open when the revision was queued; ticket sync records a merge or close after that.
       prState: "open",
+      draft: opened?.draft ?? false,
     });
     await setItem(d.db, item.id, { state: "building", buildQueuedAt: null });
     await appendEvent(d.db, item.id, "revision_started", { runId: run.id, attempt, prNumber: revision.prNumber });
@@ -423,6 +432,11 @@ export async function queueRevision(d: BuildDeps, projectId: string, itemId: str
     await d.storage.delete(REVISION + item.id);
     waiting = undefined;
   }
+  // An item Phil isn't working on (stopped, failed, dropped) isn't waiting on its PR: its state is named,
+  // rather than the item called busy. One building or queued (in triage or for the slot) is busy.
+  if (!WORKING_STATES.has(item.state)) {
+    return refuse(409, `PR #${ask.prNumber}'s item is ${item.state} in Phil; I can only revise a pull request Phil is waiting on.`);
+  }
   if (item.state !== "pr_open" || live || waiting) return refuse(409, ALREADY_RUNNING);
   let pr: Awaited<ReturnType<PrClient["getPullRequest"]>>;
   try {
@@ -500,7 +514,9 @@ const STOP_NOTICE = "Couldn't reach this build to stop it; retrying";
 // True if the stop reached the run (or none was needed); false if it is left pending.
 async function endRun(d: BuildDeps, run: Run, reason: StopReason): Promise<boolean> {
   if (run.startedAt === null) {
-    await endInDatabase(d, run, reason);
+    // No RunAgent will report this ending, so a revision's is handled here: its request forgotten, the
+    // ticket's comment, and the chat that asked told.
+    if ((await endInDatabase(d, run, reason)) && run.kind === "revision") await endUnstartedRevision(d, run, reason);
     return true;
   }
   try {
@@ -519,10 +535,31 @@ async function endRun(d: BuildDeps, run: Run, reason: StopReason): Promise<boole
 // Only a live run is ended here, in one statement: an ending the run reached meanwhile (a PR opened,
 // a failure, its own stop) is never overwritten, and then nor is its item's state. A revision's item
 // goes back to its open PR (if it is still building), whatever stopped it.
-async function endInDatabase(d: BuildDeps, run: Run, reason: StopReason): Promise<void> {
+// True if it ended the run here.
+async function endInDatabase(d: BuildDeps, run: Run, reason: StopReason): Promise<boolean> {
   const ended = await updateRun(d.db, run.id, { status: "stopped", outcome: STOP_OUTCOMES[reason], endedAt: d.now() }, [...LIVE_STATUSES]);
   if (ended && run.kind === "revision") await setItemStateFrom(d.db, run.itemId, "building", "pr_open");
   else if (ended && reason === "user") await setItemStateUnlessDropped(d.db, run.itemId, "stopped");
+  return Boolean(ended);
+}
+
+// A revision run that never started ended here: its ending is the one its RunAgent would have reported, a
+// stop with this reason, carrying the instruction and the chat from its request.
+async function endUnstartedRevision(d: BuildDeps, run: Run, reason: StopReason): Promise<void> {
+  if (run.prNumber === null) return;
+  const request = await d.storage.get<RevisionRequest>(REVISION + run.itemId);
+  const ended: RevisionEnded = {
+    runId: run.id,
+    itemId: run.itemId,
+    attempt: run.attempt,
+    prNumber: run.prNumber,
+    instruction: request?.instruction ?? "",
+    chatId: request?.chatId ?? "",
+    outcome: "stopped",
+    reason: STOP_OUTCOMES[reason],
+  };
+  if (d.revisionEnded) await d.revisionEnded(run.projectId, ended);
+  else await endRevision(d, run.projectId, ended);
 }
 
 // True if a stop still can't reach its run.
@@ -669,7 +706,7 @@ export type StopWork = {
  *
  * The user's Stop on a pr_open item whose revision still waits for the slot stops only the revision: the
  * request goes, the item leaves the build queue and stays pr_open (a revision never strands an open PR),
- * and the ticket hears "Revision stopped.", with no status or label change. Any other stop also forgets a
+ * the ticket hears "Revision stopped.", with no status or label change, and the chat that asked is told. Any other stop also forgets a
  * waiting revision, so it can't block the next one. A stop (not an ending of the ticket) of a revision
  * under way likewise stops only that run; its RunAgent's ending does the rest.
  */
@@ -678,9 +715,9 @@ export async function stopWork(d: BuildDeps, projectId: string, itemId: string, 
   if (!item || item.projectId !== projectId) return refuse(404, "No such item");
   if (!WORKING_STATES.has(item.state)) return refuse(409, "Only an item Phil is working on can be stopped");
   const run = await latestRun(d.db, item.id);
-  const waitingRevision =
-    item.state === "pr_open" && !(run && LIVE_STATUSES.has(run.status)) && (await d.storage.get<RevisionRequest>(REVISION + item.id)) !== undefined;
-  if (waitingRevision && s.by === "user" && !s.ended) {
+  const request = item.state === "pr_open" && !(run && LIVE_STATUSES.has(run.status)) ? await d.storage.get<RevisionRequest>(REVISION + item.id) : undefined;
+  const waitingRevision = request !== undefined;
+  if (request && s.by === "user" && !s.ended) {
     const now = d.now();
     await d.db.batch([
       { sql: "UPDATE items SET build_queued_at = NULL, updated_at = ? WHERE id = ?", params: [Date.now(), item.id] },
@@ -689,6 +726,7 @@ export async function stopWork(d: BuildDeps, projectId: string, itemId: string, 
     ]);
     await d.storage.delete(REVISION + item.id);
     await d.deliverTicketUpdates(projectId);
+    await d.waitingRevisionStopped?.(projectId, item.id, request);
     return ok();
   }
   if (waitingRevision) await d.storage.delete(REVISION + item.id);

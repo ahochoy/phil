@@ -1899,6 +1899,54 @@ describe("ProjectAgent: PR revisions", { timeout: 30_000 }, () => {
     expect(await t.runsOf(t.item.id)).toHaveLength(2);
   });
 
+  test.each(["stopped", "failed"] as const)("a %s item whose PR is still open is refused truthfully", async (state) => {
+    const t = await revisionSetup();
+    await setItem(db, t.item.id, { state });
+    expect(await t.apply()).toMatchObject({
+      status: "failed",
+      error: `PR #7's item is ${state} in Phil; I can only revise a pull request Phil is waiting on.`,
+    });
+    expect(await t.runsOf(t.item.id)).toHaveLength(1);
+  });
+
+  test("a revision of a draft PR is a draft run too, so the PR's summary still says Draft", async () => {
+    const t = await revisionSetup();
+    const [opened] = await t.runsOf(t.item.id);
+    await updateRun(db, opened.id, { draft: true });
+    expect(await t.apply()).toMatchObject({ status: "applied" });
+    const [, revision] = await t.runsOf(t.item.id);
+    expect(revision).toMatchObject({ kind: "revision", draft: true });
+  });
+
+  test("a revision stopped before its agent started ends as a reported stop: ticket, chat and entry", async () => {
+    const t = await revisionSetup();
+    // Its agent can't be reached to start it: the run stays queued, never started.
+    t.runs.faults.start = 1;
+    expect(await t.apply()).toMatchObject({ status: "applied" });
+    const [, revision] = await t.runsOf(t.item.id);
+    expect(revision).toMatchObject({ kind: "revision", status: "queued", startedAt: null });
+
+    expect(await t.stub.stopWork(t.project.id, t.item.id, KEEP_STOP)).toEqual({ ok: true });
+    expect(await getRun(db, revision.id)).toMatchObject({ status: "stopped", outcome: "Stopped by you" });
+    expect(await getItem(db, t.item.id)).toMatchObject({ state: "pr_open" });
+    expect(await t.entry()).toBeUndefined();
+    expect((await t.updates()).at(-1)).toMatchObject({ kind: "comment", payload_json: JSON.stringify({ body: "Revision stopped." }) });
+    expect((await t.chatLines()).at(-1)).toBe("The revision of PR #7 was stopped.");
+    expect(await t.reportsArrive(1)).toEqual([{ type: "reply", chatId: t.chat.id, text: "The revision of PR #7 was stopped." }]);
+  });
+
+  test("Stop on a waiting revision tells the chat that asked, once", async () => {
+    const t = await revisionSetup();
+    const pid = t.project.id;
+    const busy = await t.existing("ready");
+    await t.stub.requestBuild(pid, busy.id);
+    expect(await t.apply()).toMatchObject({ status: "applied" });
+
+    expect(await t.stub.stopWork(pid, t.item.id, KEEP_STOP)).toEqual({ ok: true });
+    expect((await t.chatLines()).at(-1)).toBe("The revision of PR #7 was stopped.");
+    expect(await t.reportsArrive(1)).toEqual([{ type: "reply", chatId: t.chat.id, text: "The revision of PR #7 was stopped." }]);
+  });
+
   test("Stop on a waiting revision stops only the revision; the item stays pr_open and can be revised again", async () => {
     const t = await revisionSetup();
     const pid = t.project.id;

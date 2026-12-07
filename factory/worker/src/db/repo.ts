@@ -910,12 +910,13 @@ export async function createRun(
     prNumber?: number | null;
     prUrl?: string | null;
     prState?: PrState | null;
+    draft?: boolean;
   },
 ): Promise<Run> {
   const id = crypto.randomUUID();
   await db.run(
-    `INSERT INTO runs (id, item_id, project_id, kind, attempt, status, stage, branch, pr_number, pr_url, pr_state, budget_usd)
-     VALUES (?, ?, ?, ?, ?, 'queued', 'setup', ?, ?, ?, ?, ?)`,
+    `INSERT INTO runs (id, item_id, project_id, kind, attempt, status, stage, branch, pr_number, pr_url, pr_state, budget_usd, draft)
+     VALUES (?, ?, ?, ?, ?, 'queued', 'setup', ?, ?, ?, ?, ?, ?)`,
     [
       id,
       item.id,
@@ -927,6 +928,7 @@ export async function createRun(
       input.prUrl ?? null,
       input.prState ?? null,
       input.budgetUsd,
+      input.draft ? 1 : 0,
     ],
   );
   return (await getRun(db, id)) as Run;
