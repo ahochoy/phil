@@ -15,7 +15,21 @@ import {
 } from "../../src/db/repo";
 import { d1Sql } from "../../src/db/sql";
 import type { Env } from "../../src/env";
-import { type ChatDeps, type ChatInput, type ChatOutput, chatHistory, chatStateText, runChatTurn } from "../../src/graphs/chat";
+import {
+  type ChatDeps,
+  type ChatInput,
+  type ChatOutput,
+  IMAGE_CHARS,
+  IMAGE_TURNS,
+  chatHistory,
+  chatStateText,
+  messageChars,
+  promptMessages,
+  runChatTurn,
+} from "../../src/graphs/chat";
+import { HumanMessage, type BaseMessage } from "@langchain/core/messages";
+import type { ChatTurn } from "../../src/judge/judge";
+import { PNG, numberedLines, seedAttachment } from "../support/attachments";
 import { FactoryBudgetError } from "../../src/budget/hold";
 import type { JudgeDeps, Match, SettledGoal } from "../../src/judge/judge";
 import type { PlanningOptions, Ticket, TicketAdapter, TicketChanges } from "../../src/tickets/types";
@@ -1031,5 +1045,113 @@ describe("chat graph", { timeout: 30_000 }, () => {
     const history = await chatHistory(t.deps, chat.id);
     expect(history.messages.at(-1)).toEqual({ role: "assistant", text: "Which ticket should be urgent?" });
     expect(history.filed).toEqual(filed);
+  });
+});
+
+describe("what the model sees of attachments", { timeout: 30_000 }, () => {
+  const ctx = { sections: [] };
+  const testEnv = env as unknown as Env;
+  type Part = { type: string; text?: string; image_url?: { url: string } };
+  const parts = (m: BaseMessage): Part[] => (typeof m.content === "string" ? [{ type: "text", text: m.content }] : (m.content as Part[]));
+  const textOf = (m: BaseMessage) =>
+    parts(m)
+      .filter((p) => p.type === "text")
+      .map((p) => p.text)
+      .join("");
+  const images = (m: BaseMessage) => parts(m).filter((p) => p.type === "image_url");
+
+  test("a small text file goes in whole, after the user's words and its line", async () => {
+    const chat = await createChat(db, project.id);
+    const body = "The checkout button is grey on Safari; it should be green like everywhere else. Thanks!!";
+    const notes = await seedAttachment(db, project.id, chat.id, "notes.txt", body.padEnd(100, "."));
+    const turns: ChatTurn[] = [{ role: "user", text: "See the notes.", attachments: [notes] }];
+
+    const [, user] = await promptMessages(turns, ctx, "state", testEnv, db);
+    const text = textOf(user);
+    expect(text).toContain("See the notes.");
+    expect(text).toContain(`[Attached text file "notes.txt" (id ${notes.id}, 1 line, 100 bytes). Read it with read_attachment or search_attachment.]`);
+    expect(text).toContain('<attachment name="notes.txt">');
+    expect(text).toContain(body);
+    // The project context still leads the first message.
+    expect(text.indexOf("<project_context>")).toBe(0);
+  });
+
+  test("a large text file is only referenced", async () => {
+    const chat = await createChat(db, project.id);
+    const big = await seedAttachment(db, project.id, chat.id, "build.log", "x".repeat(9_999) + "\n");
+    const turns: ChatTurn[] = [
+      { role: "user", text: "Hi." },
+      { role: "assistant", text: "Hello." },
+      { role: "user", text: "", attachments: [big] },
+    ];
+
+    const messages = await promptMessages(turns, ctx, "state", testEnv, db);
+    const last = messages.at(-1) as BaseMessage;
+    // A turn of only files: no empty text part before the lines.
+    expect(parts(last)[0]).toEqual({
+      type: "text",
+      text: `[Attached text file "build.log" (id ${big.id}, 1 line, 10 KB). Read it with read_attachment or search_attachment.]`,
+    });
+    expect(textOf(last)).not.toContain("<attachment");
+    expect(textOf(last)).not.toContain("xxxx");
+  });
+
+  test(`images go to the model on the newest ${IMAGE_TURNS} turns with images; older ones become a line`, async () => {
+    const chat = await createChat(db, project.id);
+    const turns: ChatTurn[] = [];
+    for (const n of [1, 2, 3, 4]) {
+      const shot = await seedAttachment(db, project.id, chat.id, `shot-${n}.png`, PNG);
+      turns.push({ role: "user", text: `Screenshot ${n}.`, attachments: [shot] });
+      turns.push({ role: "assistant", text: `Seen ${n}.` });
+    }
+
+    const messages = await promptMessages(turns, ctx, "state", testEnv, db);
+    const users = messages.filter((m) => m instanceof HumanMessage);
+    expect(users.map((m) => images(m).length)).toEqual([0, 1, 1, 1]);
+    expect(images(users[3])[0].image_url?.url).toMatch(/^data:image\/png;base64,/);
+    expect(textOf(users[3])).toContain(`[Attached image "shot-4.png" (id ${turns[6].attachments?.[0].id}, 12 bytes).]`);
+    expect(textOf(users[0])).toContain(
+      '[Image "shot-1.png" was shown earlier and is no longer attached; ask the user to attach it again if you need it.]',
+    );
+  });
+
+  test(`the budget estimate counts each image as ${IMAGE_CHARS} characters`, () => {
+    const message = new HumanMessage({
+      content: [
+        { type: "text", text: "hi" },
+        { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } },
+        { type: "image_url", image_url: { url: "data:image/png;base64,BBBB" } },
+      ],
+    });
+    expect(messageChars(message)).toBe(6_402);
+  });
+
+  test("a model that refuses images gets the reply that says so", async () => {
+    const t = setup({ converse: [{ fail: "400 Bad Request: this model does not support image input" }] });
+    const chat = await createChat(db, project.id);
+    const shot = await seedAttachment(db, project.id, chat.id, "shot.png", PNG);
+
+    const { out } = await t.turn(chat.id, { text: "What's wrong here?", attachments: [shot] });
+    expect(out.error).toBe("This chat's model can't read images. Choose one that can in the project's settings, or describe the image.");
+    expect(out.reply).toBeUndefined();
+  });
+
+  test("an error that mentions images without any in the prompt is the usual error", async () => {
+    const t = setup({ converse: [{ fail: "image service down" }] });
+    const chat = await createChat(db, project.id);
+
+    const { out } = await t.turn(chat.id, { text: "Hello." });
+    expect(out.error).toBe("I couldn't reply just now. Send that again and I'll pick it up.");
+  });
+
+  test("a read_attachment call in a turn reads the chat's file", async () => {
+    const chat = await createChat(db, project.id);
+    const log = await seedAttachment(db, project.id, chat.id, "build.log", numberedLines(20));
+    const t = setup({ converse: [{ calls: [{ name: "read_attachment", args: { id: log.id, fromLine: 19 } }] }, { text: "Line 20 says it." }, OPEN] });
+
+    const { out } = await t.turn(chat.id, { text: "What's at the end?", attachments: [log] });
+    expect(out.reply).toBe("Line 20 says it.");
+    const toolResult = t.converse.prompts[1].at(-1) as BaseMessage;
+    expect(String(toolResult.content)).toContain("20: line 20");
   });
 });

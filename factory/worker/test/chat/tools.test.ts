@@ -4,9 +4,11 @@ import { beforeAll, describe, expect, test } from "vitest";
 import { changesThisChat, pendingChanges, type PickUp } from "../../src/chat/changes";
 import { chatTools, namedKeys, type ToolContext } from "../../src/chat/tools";
 import { NotInstalledError, type CodeReader } from "../../src/code/github-code";
-import { createProject, createRun, listEvents, type Project, updateRun, upsertItem } from "../../src/db/repo";
+import { createChat, createProject, createRun, listEvents, type Project, updateRun, upsertItem } from "../../src/db/repo";
 import { d1Sql } from "../../src/db/sql";
+import type { Env } from "../../src/env";
 import type { ChatTool } from "../../src/model/tool-loop";
+import { PNG, numberedLines, seedAttachment } from "../support/attachments";
 import { ChangeRefusedError, type Ticket } from "../../src/tickets/types";
 import { FakeTicketAdapter, linearTicket } from "../support/fake-ticket-adapter";
 
@@ -38,6 +40,7 @@ function setup(opts: { mode?: "cautious" | "trusted"; userText?: string[]; code?
     return { started: true, state: "triaging" };
   };
   const ctx: ToolContext = {
+    env: env as unknown as Env,
     db,
     project,
     adapter,
@@ -81,6 +84,8 @@ describe("chat tools", () => {
       "get_pr_checks",
       "update_ticket",
       "pick_up",
+      "read_attachment",
+      "search_attachment",
     ]);
     const status = (name: string, args: unknown) => tools.find((t) => t.name === name)!.status(args);
     expect(status("search_tickets", { query: "rate limit" })).toBe('Searching tickets for "rate limit"…');
@@ -454,5 +459,84 @@ describe("chat tools", () => {
     await createRun(db, item, { ...runInput, attempt: 3 });
     expect(await run("get_pr_checks", { key: ticket.externalKey })).toBe("checks of #41");
     expect(await run("get_pr_checks", { key: "NOPE-1" })).toMatch(/NOPE-1/);
+  });
+});
+
+describe("attachment tools", () => {
+  // A 500-line log, each line long enough that the whole file doesn't fit in one read.
+  const LOG = numberedLines(500, (n) => `step ${n}: ${"ok ".repeat(10)}`);
+
+  test("read_attachment reads from the top, stops at about 7,000 characters, and says where to go on", async () => {
+    const { run, ctx } = setup();
+    const log = await seedAttachment(db, project.id, ctx.chatId, "build.log", LOG);
+
+    const result = await run("read_attachment", { id: log.id });
+    expect(result.startsWith("1: step 1: ")).toBe(true);
+    const note = /\n\[lines 1–(\d+) of 500; continue with fromLine (\d+)\]$/.exec(result);
+    expect(note).not.toBeNull();
+    const last = Number(note?.[1]);
+    expect(last).toBeLessThan(500);
+    expect(Number(note?.[2])).toBe(last + 1);
+    expect(result).toContain(`\n${last}: step ${last}: `);
+    expect(result.length).toBeLessThanOrEqual(7_000);
+  });
+
+  test("read_attachment from line 499 reads to the end, with no note", async () => {
+    const { run, ctx } = setup();
+    const log = await seedAttachment(db, project.id, ctx.chatId, "build.log", LOG);
+
+    expect(await run("read_attachment", { id: log.id, fromLine: 499 })).toBe(`499: step 499: ${"ok ".repeat(10)}\n500: step 500: ${"ok ".repeat(10)}`);
+    expect(await run("read_attachment", { id: log.id, fromLine: 3, toLine: 4 })).toBe(
+      `3: step 3: ${"ok ".repeat(10)}\n4: step 4: ${"ok ".repeat(10)}\n[lines 3–4 of 500; continue with fromLine 5]`,
+    );
+    expect(await run("read_attachment", { id: log.id, fromLine: 501 })).toBe("Error: build.log has 500 lines; fromLine 501 is past the end.");
+  });
+
+  test("the tools read only this chat's files", async () => {
+    const { run } = setup();
+    const otherChat = await createChat(db, project.id);
+    const elsewhere = await seedAttachment(db, project.id, otherChat.id, "notes.txt", "secret\n");
+    const NOT_HERE = "That attachment isn't in this chat.";
+    expect(await run("read_attachment", { id: elsewhere.id })).toBe(NOT_HERE);
+    expect(await run("search_attachment", { id: elsewhere.id, query: "secret" })).toBe(NOT_HERE);
+    expect(await run("read_attachment", { id: crypto.randomUUID() })).toBe(NOT_HERE);
+  });
+
+  test("search_attachment finds lines in any case, with their neighbours", async () => {
+    const { run, ctx } = setup();
+    const text = ["start", "compiling", "ERROR: missing semicolon", "at app.ts:3", "done", "more", "an Error again", "end"].join("\n");
+    const log = await seedAttachment(db, project.id, ctx.chatId, "build.log", text);
+
+    expect(await run("search_attachment", { id: log.id, query: "error", context: 1 })).toBe(
+      [
+        '2 matches for "error" (matching lines marked with >):',
+        "2: compiling",
+        "3> ERROR: missing semicolon",
+        "4: at app.ts:3",
+        "--",
+        "6: more",
+        "7> an Error again",
+        "8: end",
+      ].join("\n"),
+    );
+    expect(await run("search_attachment", { id: log.id, query: "nothing like it" })).toBe('No lines match "nothing like it".');
+  });
+
+  test("search_attachment stops at 40 matches and gives the total", async () => {
+    const { run, ctx } = setup();
+    const log = await seedAttachment(db, project.id, ctx.chatId, "build.log", numberedLines(60, (n) => `error ${n}`));
+
+    const result = await run("search_attachment", { id: log.id, query: "error", context: 0 });
+    expect(result.split("\n")[0]).toBe('60 matches for "error"; 40 of 60 matches shown (matching lines marked with >):');
+    expect(result).toContain("40> error 40");
+    expect(result).not.toContain("41> error 41");
+  });
+
+  test("an image can't be read or searched as text", async () => {
+    const { run, ctx } = setup();
+    const shot = await seedAttachment(db, project.id, ctx.chatId, "shot.png", PNG);
+    const IMAGE = "That attachment is an image; it's already in the conversation.";
+    expect(await run("read_attachment", { id: shot.id })).toBe(IMAGE);
+    expect(await run("search_attachment", { id: shot.id, query: "x" })).toBe(IMAGE);
   });
 });

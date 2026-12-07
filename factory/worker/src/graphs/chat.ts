@@ -42,6 +42,7 @@ import {
   changesThisChat,
   pendingChanges,
 } from "../chat/changes";
+import { attachmentLine, quotedName, readAttachmentDataUrl, turnWithAttachments } from "../chat/attachments";
 import { type Surfaced, type ToolContext, chatTools } from "../chat/tools";
 import { D1CheckpointSaver } from "../checkpoint/d1-saver";
 import { type CodeReader, codeReader } from "../code/github-code";
@@ -55,6 +56,7 @@ import {
   type Step,
   actionMode,
   appendEvent,
+  getAttachment,
   getChat,
   getItem,
   getItemByExternal,
@@ -230,21 +232,81 @@ export function chatStateText(mode: ActionMode, surfaced: Surfaced, changes: Cha
   return `${MODE_LINES[mode]}\n\nTickets in this chat:\n${tickets}\n\nChanges in this chat:\n${rows}`;
 }
 
-// The conversation as chat messages. The project context and the chat state ride in the first user
-// message, so the system prompt stays static (the cache prefix).
-function promptMessages(turns: ChatTurn[], ctx: ProjectContext, chatState: string): BaseMessage[] {
-  const context = `<project_context>\n${contextText(ctx)}\n</project_context>\n\n<chat_state>\n${chatState}\n</chat_state>\n\n`;
-  return [
-    new SystemMessage({ content: [{ type: "text", text: conversePrompt, cache_control: { type: "ephemeral" } }] }),
-    ...turns.map((t, i) => (t.role === "user" ? new HumanMessage(i === 0 ? context + t.text : t.text) : new AIMessage(t.text))),
-  ];
+/** Images go to the model from this many of the user's most recent turns that have images. */
+export const IMAGE_TURNS = 3;
+/** What an image counts for in the budget's hold estimate, in characters (about 1,600 tokens). */
+export const IMAGE_CHARS = 3200;
+
+const IMAGE_REFUSAL_TEXT = "This chat's model can't read images. Choose one that can in the project's settings, or describe the image.";
+
+const earlierImageLine = (a: AttachmentRef) =>
+  `[Image "${quotedName(a.name)}" was shown earlier and is no longer attached; ask the user to attach it again if you need it.]`;
+const unreadableImageLine = (a: AttachmentRef) =>
+  `[Image "${quotedName(a.name)}" couldn't be loaded; ask the user to attach it again if you need it.]`;
+
+// An image as a data URL, or null when it can't be read (its record or its object is gone).
+async function imageUrl(env: Env, db: SqlDb, ref: AttachmentRef): Promise<string | null> {
+  try {
+    const a = await getAttachment(db, ref.id);
+    return a ? await readAttachmentDataUrl(env, a) : null;
+  } catch (err) {
+    console.error("chat.image_read_failed", { attachmentId: ref.id, error: errorMessage(err) });
+    return null;
+  }
 }
 
-// A message's text length, for the factory budget's hold estimate.
-function messageChars(m: BaseMessage): number {
-  if (typeof m.content === "string") return m.content.length;
-  return m.content.reduce((n, part) => n + ("text" in part && typeof part.text === "string" ? part.text.length : 0), 0);
+// A user turn with attachments: one text part (the words, a line for each file, small text files whole),
+// then the turn's images when it is one of the recent ones. A turn without attachments stays a string.
+async function userMessage(env: Env, db: SqlDb, turn: ChatTurn, prefix: string, sendImages: boolean): Promise<HumanMessage> {
+  if (!turn.attachments?.length) return new HumanMessage(prefix + turn.text);
+  const images = turn.attachments.filter((a) => a.kind === "image");
+  // The reads for one turn run together.
+  const urls = new Map(
+    await Promise.all(images.map(async (a) => [a.id, sendImages ? await imageUrl(env, db, a) : null] as const)),
+  );
+  const lineFor = (a: AttachmentRef) => {
+    if (a.kind !== "image") return attachmentLine(a);
+    if (!sendImages) return earlierImageLine(a);
+    return urls.get(a.id) ? attachmentLine(a) : unreadableImageLine(a);
+  };
+  const text = prefix + (await turnWithAttachments(env, db, turn.text, turn.attachments, lineFor));
+  const imageParts = images.flatMap((a) => {
+    const url = urls.get(a.id);
+    return url ? [{ type: "image_url" as const, image_url: { url } }] : [];
+  });
+  return new HumanMessage({ content: [{ type: "text", text }, ...imageParts] });
 }
+
+/**
+ * The conversation as chat messages. The project context and the chat state ride in the first user
+ * message, so the system prompt stays static (the cache prefix). Attachments are read here: small text
+ * files go in whole, and images on the newest IMAGE_TURNS turns that have them go in as image parts.
+ */
+export async function promptMessages(turns: ChatTurn[], ctx: ProjectContext, chatState: string, env: Env, db: SqlDb): Promise<BaseMessage[]> {
+  const context = `<project_context>\n${contextText(ctx)}\n</project_context>\n\n<chat_state>\n${chatState}\n</chat_state>\n\n`;
+  const withImages = turns
+    .map((t, i) => (t.role === "user" && t.attachments?.some((a) => a.kind === "image") ? i : -1))
+    .filter((i) => i >= 0);
+  const recent = new Set(withImages.slice(-IMAGE_TURNS));
+  const messages = await Promise.all(
+    turns.map((t, i) =>
+      t.role === "user" ? userMessage(env, db, t, i === 0 ? context : "", recent.has(i)) : Promise.resolve(new AIMessage(t.text)),
+    ),
+  );
+  return [new SystemMessage({ content: [{ type: "text", text: conversePrompt, cache_control: { type: "ephemeral" } }] }), ...messages];
+}
+
+/** A message's size for the factory budget's hold estimate: its text length, and IMAGE_CHARS for each image. */
+export function messageChars(m: BaseMessage): number {
+  if (typeof m.content === "string") return m.content.length;
+  return m.content.reduce((n, part) => {
+    if (part.type === "image_url") return n + IMAGE_CHARS;
+    return n + ("text" in part && typeof part.text === "string" ? part.text.length : 0);
+  }, 0);
+}
+
+// Whether a prompt sends any image to the model.
+const hasImages = (prompt: BaseMessage[]) => prompt.some((m) => typeof m.content !== "string" && m.content.some((p) => p.type === "image_url"));
 
 function card(values: Partial<S>): ConfirmCard {
   const match = values.match ?? null;
@@ -282,6 +344,7 @@ function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { on
       const projectContext = await loadProjectContext(project);
       const mode = actionMode(project);
       const tools: ToolContext = {
+        env: deps.env,
         db,
         project,
         adapter,
@@ -298,9 +361,10 @@ function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { on
       };
       const chatState = chatStateText(mode, state.surfaced, await changesThisChat(db, chatId));
       const model = modelFor("converse", project.settings);
-      const prompt = promptMessages(state.messages, projectContext, chatState);
+      let prompt: BaseMessage[] = [];
       let result: Awaited<ReturnType<typeof runToolLoop>>;
       try {
+        prompt = await promptMessages(state.messages, projectContext, chatState, deps.env, db);
         // One hold for the turn, settled with the turn's recorded cost (the row is written first).
         result = await withFactoryHold(
           deps.ledger ?? ledgerFor(deps.env),
@@ -323,8 +387,11 @@ function buildGraph(deps: ChatDeps, chatId: string, out: ChatOutput, hooks: { on
         // Changes made before the failure are still reported.
         await logFailure("converse", err);
         if (tools.turnChanges.length) out.changes = await changesCard(db, chatId, tools.turnChanges);
-        out.error =
-          err instanceof FactoryBudgetUnavailableError ? BUDGET_UNAVAILABLE_TEXT : "I couldn't reply just now. Send that again and I'll pick it up.";
+        // No capability table: a provider that refuses the images says so in its error, and only a
+        // prompt that held images can be refused for them.
+        if (err instanceof FactoryBudgetUnavailableError) out.error = BUDGET_UNAVAILABLE_TEXT;
+        else if (hasImages(prompt) && /image/i.test(errorMessage(err))) out.error = IMAGE_REFUSAL_TEXT;
+        else out.error = "I couldn't reply just now. Send that again and I'll pick it up.";
         return { goal: null, failed: true, surfaced: tools.surfaced };
       }
       // Pending while anything in the chat waits for Apply, older rows included, with this turn's

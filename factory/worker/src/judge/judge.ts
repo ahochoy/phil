@@ -6,6 +6,7 @@ import { type AIMessage, HumanMessage, SystemMessage } from "@langchain/core/mes
 import { z } from "zod";
 import { ledgerFor, withFactoryHold } from "../budget/hold";
 import type { LedgerPort } from "../budget/ledger";
+import { turnWithAttachments } from "../chat/attachments";
 import { goalBody } from "../comments";
 import type { ProjectContext } from "../context";
 import { type AttachmentRef, type Path, type Project, type Step, recordModelCall } from "../db/repo";
@@ -389,9 +390,16 @@ export async function matchTicket(deps: JudgeDeps, goal: string, candidates: Tic
  * reply included. The body always has the acceptance criteria, constraints and non-goals.
  */
 export async function settleGoal(deps: JudgeDeps, ctx: ProjectContext, turns: ChatTurn[]): Promise<SettledGoal> {
-  const conversation = turns
-    .map((t) => (t.role === "user" ? `<user>\n${t.text}\n</user>` : `<phil>\n${t.text}\n</phil>`))
-    .join("\n\n");
+  // A user turn's attachments are their lines, with small text files whole, as in the chat prompt. The
+  // record step can't read large files or images: the reply before it says what matters in them.
+  const blocks = await Promise.all(
+    turns.map(async (t) =>
+      t.role === "user"
+        ? `<user>\n${await turnWithAttachments(deps.env, deps.db, t.text, t.attachments)}\n</user>`
+        : `<phil>\n${t.text}\n</phil>`,
+    ),
+  );
+  const conversation = blocks.join("\n\n");
   const verdict = await judge<Settled>(deps, {
     step: "converse",
     name: "record_goal",

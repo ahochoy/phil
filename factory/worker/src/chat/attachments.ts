@@ -5,6 +5,7 @@ import {
   type Attachment,
   type AttachmentRef,
   deleteAttachment,
+  getAttachment,
   insertAttachment,
   staleUnsentAttachments,
 } from "../db/repo";
@@ -163,6 +164,67 @@ export async function readAttachmentDataUrl(env: Env, a: Attachment): Promise<st
   // In pieces, so a large image doesn't overflow the argument limit of fromCharCode.
   for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   return `data:${a.mime};base64,${btoa(binary)}`;
+}
+
+// ---------- What the model reads ----------
+
+/** A size as people read it: bytes under 1 KB, whole KB under 1 MB, then MB with one decimal. */
+export function sizeLabel(bytes: number): string {
+  if (bytes < 1024) return `${bytes} bytes`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return megabytes(bytes);
+}
+
+// A file name inside a quoted name or a tag attribute: it can't end the quote or open a tag.
+export function quotedName(name: string): string {
+  return name.replace(/"/g, "'").replace(/</g, "‹").replace(/>/g, "›");
+}
+
+/** The line that stands for an attachment in a user turn, for the model and for the record step. */
+export function attachmentLine(a: AttachmentRef): string {
+  if (a.kind === "image") return `[Attached image "${quotedName(a.name)}" (id ${a.id}, ${sizeLabel(a.size)}).]`;
+  const lines = a.lines ?? 0;
+  const count = `${lines.toLocaleString("en-US")} ${lines === 1 ? "line" : "lines"}`;
+  return `[Attached text file "${quotedName(a.name)}" (id ${a.id}, ${count}, ${sizeLabel(a.size)}). Read it with read_attachment or search_attachment.]`;
+}
+
+/**
+ * A small text attachment as an `<attachment>` block holding the whole file, or null when it is an image,
+ * longer than INLINE_TEXT_CHARS, or can't be read. The file's text is data; it can't close the block.
+ */
+export async function inlineAttachment(env: Env, db: SqlDb, ref: AttachmentRef): Promise<string | null> {
+  // A UTF-8 character is at most 4 bytes, so a larger file can't be short enough and isn't read.
+  if (ref.kind !== "text" || ref.size > INLINE_TEXT_CHARS * 4) return null;
+  try {
+    const a = await getAttachment(db, ref.id);
+    if (!a) return null;
+    const text = await readAttachmentText(env, a);
+    if (text.length > INLINE_TEXT_CHARS) return null;
+    return `<attachment name="${quotedName(a.name)}">\n${text.replace(/<\/attachment/gi, "<\\/attachment")}\n</attachment>`;
+  } catch (err) {
+    console.error("attachments.inline_failed", { attachmentId: ref.id, error: describeError(err) });
+    return null;
+  }
+}
+
+/**
+ * A user turn as text: the user's words, then each attachment's line, with a small text file whole under
+ * its line. `lineFor` lets the chat prompt say something else for an image. Empty words leave no gap.
+ */
+export async function turnWithAttachments(
+  env: Env,
+  db: SqlDb,
+  text: string,
+  attachments: AttachmentRef[] | undefined,
+  lineFor: (a: AttachmentRef) => string = attachmentLine,
+): Promise<string> {
+  const pieces = await Promise.all(
+    (attachments ?? []).map(async (a) => {
+      const inline = await inlineAttachment(env, db, a);
+      return inline ? `${lineFor(a)}\n${inline}` : lineFor(a);
+    }),
+  );
+  return [text, ...pieces].filter((piece) => piece !== "").join("\n\n");
 }
 
 /**

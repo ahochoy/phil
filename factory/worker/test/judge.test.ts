@@ -3,7 +3,7 @@ import { env } from "cloudflare:workers";
 import type { BaseMessage } from "@langchain/core/messages";
 import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import type { ProjectContext } from "../src/context";
-import type { Project, Step } from "../src/db/repo";
+import { createChat, createProject, type Project, type Step } from "../src/db/repo";
 import { d1Sql } from "../src/db/sql";
 import {
   BudgetReachedError,
@@ -14,6 +14,7 @@ import {
   type Note,
   readiness,
   review,
+  settleGoal,
   ticketText,
   triage,
   type JudgeDeps,
@@ -25,6 +26,7 @@ import readinessPrompt from "../src/judge/prompts/readiness.md";
 import { FactoryBudgetError, FactoryBudgetUnavailableError } from "../src/budget/hold";
 import { FAKE_USAGE, ScriptedChatModel, type Scripted } from "./support/fake-chat-model";
 import { type FakeLedger, WEEK_REFUSAL, fakeLedger } from "./support/fake-ledger";
+import { PNG, numberedLines, seedAttachment } from "./support/attachments";
 
 const db = d1Sql(env.DB);
 
@@ -619,6 +621,46 @@ describe("matchTicket", () => {
     const { deps, steps } = fakeDeps([]);
     expect(await matchTicket(deps, "Fix checkout", [])).toEqual({ externalId: null, why: "There were no candidate tickets." });
     expect(steps).toEqual([]);
+  });
+});
+
+describe("settleGoal", () => {
+  test("the record step sees attachments as their lines, small text files whole, and never an empty user turn", async () => {
+    const owner = await createProject(db, {
+      name: "Record",
+      sourceKind: "github",
+      sourceRef: "acme/record",
+      repo: "acme/record",
+      status: "active",
+      specMd: "",
+      contextMd: "",
+      policyMd: "",
+      settings: {},
+    });
+    const chat = await createChat(db, owner.id);
+    const notes = await seedAttachment(db, owner.id, chat.id, "notes.txt", "Gift wrap must be free.\n");
+    const shot = await seedAttachment(db, owner.id, chat.id, "shot.png", PNG);
+    const big = await seedAttachment(db, owner.id, chat.id, "build.log", numberedLines(2_000));
+    const { deps, model } = fakeDeps([{ args: { settled: false, goal: null } }]);
+
+    await settleGoal({ ...deps, project: owner }, ctx, [
+      { role: "user", text: "Here are the notes.", attachments: [notes] },
+      { role: "assistant", text: "Thanks." },
+      { role: "user", text: "", attachments: [shot, big] },
+      { role: "assistant", text: "Got them." },
+    ]);
+
+    const input = text(model.prompts[0][1]);
+    expect(input).toContain(
+      `<user>\nHere are the notes.\n\n[Attached text file "notes.txt" (id ${notes.id}, 1 line, 24 bytes). Read it with read_attachment or search_attachment.]\n` +
+        '<attachment name="notes.txt">\nGift wrap must be free.\n\n</attachment>\n</user>',
+    );
+    expect(input).toContain(
+      `<user>\n[Attached image "shot.png" (id ${shot.id}, 12 bytes).]\n\n` +
+        `[Attached text file "build.log" (id ${big.id}, 2,000 lines, 18 KB). Read it with read_attachment or search_attachment.]\n</user>`,
+    );
+    expect(input).not.toContain("<user>\n\n</user>");
+    expect(input).not.toContain("line 1999");
   });
 });
 
