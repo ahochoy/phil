@@ -22,6 +22,7 @@ const EVENT_LABEL: Record<NotifyEventKind, string> = {
 };
 
 const STATUS_TONE: Record<NotificationLog["status"], "outline" | "neutral" | "needs"> = { sent: "outline", pending: "neutral", failed: "needs" };
+const STATUS_LABEL: Record<NotificationLog["status"], string> = { sent: "Sent", pending: "Pending", failed: "Failed" };
 
 export function NotificationSettings() {
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -164,7 +165,7 @@ export function NotificationSettings() {
                     <td className={styles.cellMono}>{formatTime(entry.createdAt)}</td>
                     <td>{entry.subject}</td>
                     <td>
-                      <Chip tone={STATUS_TONE[entry.status]}>{entry.status}</Chip>
+                      <Chip tone={STATUS_TONE[entry.status]}>{STATUS_LABEL[entry.status]}</Chip>
                       {entry.status === "failed" && entry.error && <p className={styles.cellNote}>{entry.error}</p>}
                     </td>
                   </tr>

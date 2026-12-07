@@ -68,6 +68,7 @@ export function ProjectLayout() {
   const itemView = useMatch("/projects/:id/items/:itemId") !== null;
   const settingsView = useMatch("/projects/:id/settings/*") !== null;
   const linksView = useMatch("/projects/:id/links/*") !== null;
+  // A project's History renders HistoryView without the global page's "History" h1, so it keeps this one.
   const ownHeading = settingsView || linksView;
   const [project, setProject] = useState<Project | null>(null);
   const [projectError, setProjectError] = useState<string | null>(null);

@@ -13,6 +13,7 @@ describe("formatTime", () => {
   it("adds a 24-hour time to the date, the same way in every locale", () => {
     expect(formatTime(new Date(2026, 11, 3, 21, 14).getTime())).toBe("3 Dec 2026 21:14");
     expect(formatTime(new Date(2027, 0, 14, 9, 5).getTime())).toBe("14 Jan 2027 09:05");
+    expect(formatTime(new Date(2027, 0, 14, 9, 5, 7).getTime(), { seconds: true })).toBe("14 Jan 2027 09:05:07");
   });
 });
 

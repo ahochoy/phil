@@ -90,14 +90,21 @@ export function formatRelative(at: number, now: number): string {
   if (daysAgo < 7) return WEEKDAYS[then.getDay()];
   return `${then.getDate()} ${MONTHS[then.getMonth()]}`;
 }
+
 /** "6 Dec 2026": a date in the browser's time, written the same way in every locale. */
 export function formatDate(at: number): string {
   const d = new Date(at);
   return `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
 }
-/** "6 Dec 2026 21:14": a date and 24-hour time in the browser's time, written the same way in every locale. */
-export function formatTime(at: number): string {
+
+/**
+ * "6 Dec 2026 21:14": a date and 24-hour time in the browser's time, written the same way in every locale.
+ * `seconds` adds them ("21:14:05"), for timelines where events land in the same minute.
+ */
+export function formatTime(at: number, { seconds = false }: { seconds?: boolean } = {}): string {
   const d = new Date(at);
-  return `${formatDate(at)} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const time = `${pad(d.getHours())}:${pad(d.getMinutes())}${seconds ? `:${pad(d.getSeconds())}` : ""}`;
+  return `${formatDate(at)} ${time}`;
 }
-export const formatPath =(path: string | null) => (path ? path.replace("_", " ") : "–");
+
+export const formatPath = (path: string | null) => (path ? path.replace("_", " ") : "–");

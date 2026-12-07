@@ -66,7 +66,7 @@ export function ItemDetails({ detail }: { detail: ItemDetailResponse }) {
             </div>
             <div>
               <dt>Last activity</dt>
-              <dd>{formatTime(item.updatedAt)}</dd>
+              <dd>{formatTime(item.updatedAt, { seconds: true })}</dd>
             </div>
           </dl>
 
@@ -148,7 +148,7 @@ export function ItemDetails({ detail }: { detail: ItemDetailResponse }) {
               <ul aria-label="Events" className={styles.events}>
                 {events.map((event) => (
                   <li key={event.id}>
-                    <span className={styles.eventKind}>{event.kind}</span> <span className={styles.eventTime}>{formatTime(event.at)}</span>
+                    <span className={styles.eventKind}>{event.kind}</span> <span className={styles.eventTime}>{formatTime(event.at, { seconds: true })}</span>
                     <pre className={styles.eventDetail}>{JSON.stringify(event.detail)}</pre>
                   </li>
                 ))}

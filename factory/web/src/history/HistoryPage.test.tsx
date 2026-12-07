@@ -109,6 +109,8 @@ describe("HistoryPage", () => {
     // The project is fixed, so there is no project filter, and no other project is loaded.
     expect(screen.queryByLabelText("Project")).not.toBeInTheDocument();
     expect(screen.getByLabelText("Outcome")).toBeInTheDocument();
+    // A project's history has one h1: the layout's (visually hidden) project name. The view adds none.
+    expect(screen.getAllByRole("heading", { level: 1 }).map((h) => h.textContent)).toEqual([expect.any(String)]);
   });
 
   it("history lists ended items newest first across projects, archived ones too", async () => {

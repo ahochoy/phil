@@ -36,6 +36,13 @@ const changeChipTone: Record<ChangeRow["status"], "needs" | "review" | "outline"
   failed: "needs",
   cancelled: "neutral",
 };
+const changeChipLabel: Record<ChangeRow["status"], string> = {
+  pending: "Pending",
+  applying: "Applying",
+  applied: "Applied",
+  failed: "Failed",
+  cancelled: "Cancelled",
+};
 
 // A done card with nothing on it has nothing to show.
 function visibleChanges(card: ChangesCard | null | undefined): ChangesCard | null {
@@ -320,7 +327,7 @@ export function ChatPanel({ projectId, title, actions }: { projectId: string; ti
                     {/* A row without a url (an old one) shows the key as plain text. */}
                     <TicketLink url={row.url ?? ""} label={row.externalKey} />
                     <span className={styles.strong}>{row.title}</span>
-                    <Chip tone={changeChipTone[row.status]}>{row.status}</Chip>
+                    <Chip tone={changeChipTone[row.status]}>{changeChipLabel[row.status]}</Chip>
                   </span>
                   <span className={styles.line}>
                     <span>{row.field}</span>

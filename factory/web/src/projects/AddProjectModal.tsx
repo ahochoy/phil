@@ -108,13 +108,15 @@ export function AddProjectModal({ opened, onClose, onCreated }: Props) {
       title="Add project"
       size={980}
       classNames={{ content: styles.content, header: styles.header, title: styles.title, body: styles.body, close: styles.close }}
-      closeButtonProps={{ "aria-label": "Close" }}
+      // The design's close is a small ×, not Mantine's 16 px icon.
+      closeButtonProps={{ "aria-label": "Close", iconSize: 12 }}
     >
       <form onSubmit={submit} noValidate>
         <div className={styles.columns}>
           <div className={styles.fields}>
             <div className={styles.pair}>
-              <TextInput label="Name" classNames={fieldClasses} value={values.name} onChange={(e) => set("name", e.currentTarget.value)} />
+              {/* data-autofocus: the modal opens on its first field, not on the close button. */}
+              <TextInput label="Name" data-autofocus classNames={fieldClasses} value={values.name} onChange={(e) => set("name", e.currentTarget.value)} />
               <TextInput
                 label="Repository"
                 description="owner/name"

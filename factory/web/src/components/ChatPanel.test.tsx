@@ -242,7 +242,7 @@ describe("ChatPanel", () => {
     expect(within(card).getByText("Fix login")).toBeInTheDocument();
     expect(within(card).getByText("priority")).toBeInTheDocument();
     expect(within(card).getByText("medium → high")).toBeInTheDocument();
-    expect(within(card).getByText("pending")).toBeInTheDocument();
+    expect(within(card).getByText("Pending")).toBeInTheDocument();
 
     const user = userEvent.setup();
     await user.click(within(card).getByRole("button", { name: "Apply" }));
@@ -252,7 +252,7 @@ describe("ChatPanel", () => {
 
     receive(socket, { type: "changes", mode: "done", rows: [{ ...pendingRow, status: "applied" }] });
     const done = screen.getByTestId("changes-card");
-    expect(within(done).getByText("applied")).toBeInTheDocument();
+    expect(within(done).getByText("Applied")).toBeInTheDocument();
     expect(within(done).queryByRole("button", { name: "Apply" })).not.toBeInTheDocument();
     expect(within(done).queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
   });
@@ -358,7 +358,7 @@ describe("ChatPanel", () => {
       ],
     });
     const card = screen.getByTestId("changes-card");
-    expect(within(card).getByText("failed")).toBeInTheDocument();
+    expect(within(card).getByText("Failed")).toBeInTheDocument();
     expect(within(card).getByText("Linear said no")).toBeInTheDocument();
     expect(within(card).getByText("off → on")).toBeInTheDocument();
     expect(within(card).getByRole("button", { name: "Apply" })).toBeEnabled();

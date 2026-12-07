@@ -4,6 +4,8 @@
   flex-wrap: wrap;
   gap: 32px;
   margin-top: 12px;
+  /* Settings.dc.html sets no line height (the browser's ~1.2), where Mantine's body has 1.55. */
+  line-height: 1.25;
 }
 
 .nav {

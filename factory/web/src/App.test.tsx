@@ -77,7 +77,7 @@ describe("App routes", () => {
     stubFetch({ "GET /api/items/i1": { status: 500, body: { error: "database down" } } });
     renderApp("/items/i1");
     const main = within(await screen.findByRole("main"));
-    expect(await main.findByText("Couldn't open this item: database down")).toBeInTheDocument();
+    expect(await main.findByRole("alert")).toHaveTextContent("Couldn't open this item: database down");
     expect(main.getByRole("link", { name: "Home" })).toHaveAttribute("href", "/");
   });
 
